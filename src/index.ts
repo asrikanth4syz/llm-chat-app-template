@@ -7371,6 +7371,8 @@ export default {
       if (path.match(/^\/api\/billing\/rules\/[^/]+$/)           && method==="PUT")  return handleUpdateBillingRule(request,env,path);
       if (path==="/api/billing/generate"                         && method==="POST") return handleGenerateBilling(request,env);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/add-dcs$/)&& method==="POST") return handleAddDcsToTask(request,env,path);
+      if (path==="/api/billing/invoices/reassign"                && method==="POST") return handleBulkReassignBilling(request,env);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/reassign$/)&& method==="POST") return handleReassignBillingTask(request,env,path);
       if (path==="/api/billing/my-tasks"                         && method==="GET")  return handleMyBillingTasks(request,env);
       if (path==="/api/billing/run-reminders"                    && method==="POST") return handleRunBillingReminders(request,env);
       if (path.match(/^\/api\/clients\/[^/]+\/locations$/) && method==="POST") return handleAddClientLocation(request,env,path);
@@ -14106,6 +14108,52 @@ async function handleMyBillingTasks(request: Request, env: Env): Promise<Respons
   const counts = { overdue: 0, due_today: 0, upcoming: 0, completed: 0 };
   for (const t of tasks) counts[t.bucket]++;
   return json({ tasks, counts });
+}
+
+// Reassign one task's owner (manager action). Returns an error string or null.
+async function reassignOne(env: Env, user: JWTPayload, id: string, newOwner: string, reason: string): Promise<string | null> {
+  const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!inv) return "Task not found";
+  if (String(inv.status) === "Cancelled") return "Cancelled task can't be reassigned";
+  const u = await env.DB.prepare("SELECT name, active FROM users WHERE id=?").bind(newOwner).first() as { name?: string; active?: number } | null;
+  if (!u) return "Unknown user";
+  if (!Number(u.active)) return "That user is inactive";
+  const oldName = inv.owner_name ? String(inv.owner_name) : "(unassigned)";
+  await env.DB.prepare("UPDATE billing_invoices SET owner=?, owner_name=?, updated_by=?, updated_at=datetime('now') WHERE id=?")
+    .bind(newOwner, String(u.name || ""), user.sub, id).run();
+  // Let the new owner get the "assigned" nudge again on the next reminder pass.
+  await env.DB.prepare("DELETE FROM billing_reminder_log WHERE invoice_id=? AND kind='assigned'").bind(id).run().catch(() => {});
+  await audit(env, user, "BILLING_REASSIGN", "billing_invoice", id, oldName, `${u.name}: ${reason}`);
+  const cli = await env.DB.prepare("SELECT c.name FROM billing_invoices bi LEFT JOIN clients c ON bi.client_id=c.id WHERE bi.id=?").bind(id).first() as { name?: string } | null;
+  await pushNotification(env, null, `Billing task reassigned to you: ${cli?.name || ""}${inv.category ? " · " + inv.category : ""}`, newOwner).catch(() => {});
+  return null;
+}
+// POST /api/billing/invoices/:id/reassign { owner, reason }
+async function handleReassignBillingTask(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBillingManager(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const id = path.split("/")[4];
+  const b = await request.json().catch(() => ({})) as { owner?: string; reason?: string };
+  const owner = String(b.owner || ""); const reason = String(b.reason || "").trim();
+  if (!owner) return json({ error: "Select an owner." }, 400);
+  if (!reason) return json({ error: "A reason for the reassignment is required." }, 400);
+  const err = await reassignOne(env, user!, id, owner, reason);
+  if (err) return json({ error: err }, 400);
+  return json({ ok: true });
+}
+// POST /api/billing/invoices/reassign { ids, owner, reason } — bulk reassign.
+async function handleBulkReassignBilling(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBillingManager(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const b = await request.json().catch(() => ({})) as { ids?: string[]; owner?: string; reason?: string };
+  const ids = Array.isArray(b.ids) ? b.ids.map(String).filter(Boolean) : [];
+  const owner = String(b.owner || ""); const reason = String(b.reason || "").trim();
+  if (!ids.length) return json({ error: "Select at least one task." }, 400);
+  if (!owner) return json({ error: "Select an owner." }, 400);
+  if (!reason) return json({ error: "A reason for the reassignment is required." }, 400);
+  let done = 0; const errors: string[] = [];
+  for (const id of ids) { const e = await reassignOne(env, user!, id, owner, reason); if (e) errors.push(`${id}: ${e}`); else done++; }
+  return json({ ok: true, reassigned: done, errors });
 }
 
 // Reminder + escalation pass for billing tasks. Idempotent via billing_reminder_log.

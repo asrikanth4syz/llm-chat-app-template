@@ -353,6 +353,9 @@ function btRegRender(body) {
   if (s.page >= pages) s.page = pages - 1;
   const pageRows = rows.slice(s.page * PAGE, s.page * PAGE + PAGE);
   const vis = btVisibleCols();
+  const mgr = btIsManager(); APP._bt.regSel = APP._bt.regSel || new Set();
+  const selTh = mgr ? '<th style="width:30px"></th>' : '';
+  const selTd = i => mgr ? `<td style="width:30px"><input type="checkbox" ${dataAct('btRegToggleSel', i.id)} ${APP._bt.regSel.has(i.id) ? 'checked' : ''}></td>` : '';
   const th = c => `<th class="${c.right ? 'u-right' : ''}" ${dataAct('btRegSort', c.key)}>${h(c.label)}${s.sort.key === c.key ? ` <span class="ar">${s.sort.dir === 'asc' ? '▲' : '▼'}</span>` : ''}</th>`;
   body.innerHTML = `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
@@ -364,10 +367,11 @@ function btRegRender(body) {
       <button class="btn btn-secondary btn-sm" ${dataAct('btExportCsv')}>⬇ CSV</button>
     </div>
     <div class="card" style="padding:0"><div class="table-wrap" style="max-height:62vh;overflow:auto"><table class="table btreg">
-      <thead><tr>${vis.map(th).join('')}</tr></thead>
-      <tbody>${pageRows.map(i => `<tr ${dataAct('btOpen', i.id)} style="cursor:pointer">${vis.map(c => `<td class="${c.right ? 'u-right' : ''}" style="${c.right ? 'font-variant-numeric:tabular-nums' : ''}">${c.get(i)}</td>`).join('')}</tr>`).join('')
-      || `<tr><td colspan="${vis.length}" class="u-empty">No invoices match. Create one under To Be Billed.</td></tr>`}</tbody>
+      <thead><tr>${selTh}${vis.map(th).join('')}</tr></thead>
+      <tbody>${pageRows.map(i => `<tr ${dataAct('btOpen', i.id)} style="cursor:pointer">${selTd(i)}${vis.map(c => `<td class="${c.right ? 'u-right' : ''}" style="${c.right ? 'font-variant-numeric:tabular-nums' : ''}">${c.get(i)}</td>`).join('')}</tr>`).join('')
+      || `<tr><td colspan="${vis.length + (mgr ? 1 : 0)}" class="u-empty">No invoices match. Create one under To Be Billed.</td></tr>`}</tbody>
     </table></div></div>
+    <div id="bt-bulkbar"></div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;flex-wrap:wrap;gap:8px">
       <span class="u-muted" style="font-size:.82rem">${total} task${total === 1 ? '' : 's'} · Estimated <b>${fmt(est)}</b> · Actual <b>${fmt(act)}</b></span>
       ${pages > 1 ? `<span style="display:flex;gap:6px;align-items:center"><button class="btn btn-sm btn-secondary" ${dataAct('btRegPage', -1)} ${s.page === 0 ? 'disabled' : ''}>‹ Prev</button><span class="u-muted" style="font-size:.8rem">Page ${s.page + 1} / ${pages}</span><button class="btn btn-sm btn-secondary" ${dataAct('btRegPage', 1)} ${s.page >= pages - 1 ? 'disabled' : ''}>Next ›</button></span>` : ''}
@@ -375,6 +379,7 @@ function btRegRender(body) {
   const bind = (id, k) => { const e = document.getElementById(id); if (e) e.onchange = () => { s[k] = e.value; s.page = 0; btRegRender(); }; };
   const q = document.getElementById('reg-q'); if (q) q.oninput = () => { s.q = q.value; s.page = 0; clearTimeout(APP._bt._qt); APP._bt._qt = setTimeout(() => btRegRender(), 200); };
   bind('reg-status', 'status'); bind('reg-owner', 'owner'); bind('reg-freq', 'freq');
+  btBulkBarRender();
 }
 function btRegSort(key) { const s = btRegState(); if (s.sort.key === key) s.sort.dir = s.sort.dir === 'asc' ? 'desc' : 'asc'; else s.sort = { key, dir: 'asc' }; btRegRender(); }
 function btRegPage(delta) { const s = btRegState(); s.page = Math.max(0, s.page + delta); btRegRender(); }
@@ -457,7 +462,8 @@ function btDrawerTabHtml() {
     ${kv('Invoice target', i.invoice_target_date ? fmtDate(i.invoice_target_date) : '—')}
     ${kv('Submission target', i.submission_target_date ? fmtDate(i.submission_target_date) : '—')}
     ${kv('PO', h(i.po_number || '—'))}
-    ${kv('Remarks', h(i.remarks || '—'))}`;
+    ${kv('Remarks', h(i.remarks || '—'))}
+    ${btIsManager() && i.status !== 'Cancelled' ? `<div style="margin-top:12px"><button class="btn btn-sm btn-secondary" ${dataAct('btReassignForm', i.id)}>↪ Reassign owner</button></div>` : ''}`;
   if (tab === 'dcs') {
     const dcs = i.dcs || [];
     return `<div class="table-wrap"><table class="table"><thead><tr><th>DC #</th><th class="u-right">Value</th></tr></thead>
@@ -719,3 +725,57 @@ function btReportCsv(title) {
   a.download = `billing-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${new Date().toISOString().slice(0, 10)}.csv`; a.click(); URL.revokeObjectURL(a.href);
   showToast('Exported.');
 }
+
+// ── Ownership reassignment (FR-008) ───────────────────────────────────────────
+function btReassignForm(id) {
+  const owners = APP._bt.users || [];
+  openModal('Reassign owner',
+    `<div class="form-group"><label>New owner <span style="color:var(--danger)">*</span></label>
+       <select id="rg-owner"><option value="">Select…</option>${owners.map(u => `<option value="${h(u.id)}">${h(u.name)}</option>`).join('')}</select></div>
+     <div class="form-group"><label>Reason <span style="color:var(--danger)">*</span></label><textarea id="rg-reason" rows="2" placeholder="Why is this being reassigned?"></textarea></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-primary" ${dataAct('btReassignSubmit', id)}>Reassign</button>`);
+}
+async function btReassignSubmit(id) {
+  const owner = document.getElementById('rg-owner')?.value || '';
+  const reason = (document.getElementById('rg-reason')?.value || '').trim();
+  if (!owner) { showToast('Select an owner', 'error'); return; }
+  if (!reason) { showToast('A reason is required', 'error'); return; }
+  const r = await api(`/billing/invoices/${id}/reassign`, { method: 'POST', body: JSON.stringify({ owner, reason }) });
+  if (!r) return; closeModal(); showToast('Owner reassigned — new owner notified.'); btDrawerReload();
+}
+// Bulk reassign from the register selection.
+function btBulkReassignForm() {
+  const ids = [...(APP._bt.regSel || new Set())];
+  if (!ids.length) { showToast('Select tasks first', 'error'); return; }
+  const owners = APP._bt.users || [];
+  openModal(`Reassign ${ids.length} task${ids.length > 1 ? 's' : ''}`,
+    `<div class="form-group"><label>New owner <span style="color:var(--danger)">*</span></label>
+       <select id="rg-owner"><option value="">Select…</option>${owners.map(u => `<option value="${h(u.id)}">${h(u.name)}</option>`).join('')}</select></div>
+     <div class="form-group"><label>Reason <span style="color:var(--danger)">*</span></label><textarea id="rg-reason" rows="2"></textarea></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-primary" ${dataAct('btBulkReassignSubmit')}>Reassign ${ids.length}</button>`);
+}
+async function btBulkReassignSubmit() {
+  const ids = [...(APP._bt.regSel || new Set())];
+  const owner = document.getElementById('rg-owner')?.value || '';
+  const reason = (document.getElementById('rg-reason')?.value || '').trim();
+  if (!owner) { showToast('Select an owner', 'error'); return; }
+  if (!reason) { showToast('A reason is required', 'error'); return; }
+  const r = await api('/billing/invoices/reassign', { method: 'POST', body: JSON.stringify({ ids, owner, reason }) });
+  if (!r) return; closeModal(); APP._bt.regSel = new Set();
+  showToast(`${r.reassigned} task${r.reassigned === 1 ? '' : 's'} reassigned${r.errors && r.errors.length ? `, ${r.errors.length} skipped` : ''}.`);
+  btInvoices(document.getElementById('bt-body'));
+}
+function btRegToggleSel(id) {
+  APP._bt.regSel = APP._bt.regSel || new Set();
+  if (APP._bt.regSel.has(id)) APP._bt.regSel.delete(id); else APP._bt.regSel.add(id);
+  const bar = document.getElementById('bt-bulkbar'); if (bar) btBulkBarRender();
+}
+function btBulkBarRender() {
+  const bar = document.getElementById('bt-bulkbar'); if (!bar) return;
+  const n = (APP._bt.regSel || new Set()).size;
+  bar.innerHTML = n ? `<div style="position:sticky;bottom:10px;margin-top:10px;background:var(--navy);color:#fff;border-radius:12px;padding:10px 14px;display:flex;gap:12px;align-items:center;justify-content:space-between">
+    <span><b>${n}</b> selected</span>
+    <span style="display:flex;gap:8px"><button class="btn btn-sm" ${dataAct('btRegClearSel')} style="border-color:#fff;background:transparent;color:#fff">Clear</button>
+    <button class="btn btn-sm btn-primary" ${dataAct('btBulkReassignForm')}>↪ Reassign selected</button></span></div>` : '';
+}
+function btRegClearSel() { APP._bt.regSel = new Set(); btInvoices(document.getElementById('bt-body')); }

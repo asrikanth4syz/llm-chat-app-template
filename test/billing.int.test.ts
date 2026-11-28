@@ -57,6 +57,7 @@ beforeAll(async () => {
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sa','sa@sp.test','SEED:pw123','super_admin','Root','SP','R',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-om','om@sp.test','SEED:pw123','ops_manager','Omar','SP','O',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-oa','oa@sp.test','SEED:pw123','ops_admin','Asha','SP','A',1,NULL)").run();
+  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-dead','dead@sp.test','SEED:pw123','finance_admin','Gone','SP','G',0,NULL)").run();
   finTok = await login("fin@sp.test", "pw123"); cuTok = await login("cu@sp.test", "pw123"); saTok = await login("sa@sp.test", "pw123"); omTok = await login("om@sp.test", "pw123"); oaTok = await login("oa@sp.test", "pw123");
 });
 
@@ -294,5 +295,28 @@ describe("reports + role split (phase 2 slice 4)", () => {
     expect((await post("/api/billing/generate", { client_id: "cCh" }, oaTok)).status).toBe(403);
     // finance_admin manager can
     expect((await post("/api/billing/rules", { client_id: "cCh", rule_name: "ok", frequency: "Monthly" }, finTok)).status).toBe(201);
+  });
+});
+
+describe("ownership reassignment (phase 2)", () => {
+  it("manager reassigns (audited, notified); ops_admin cannot; reason + active target enforced; bulk works", async () => {
+    const EFF = new Date(Date.now() - 20 * 86400000).toISOString().slice(0, 10);
+    await post("/api/billing/rules", { client_id: "cCh", rule_name: "Monthly", frequency: "Monthly", primary_owner: "u-fin", effective_start: EFF }, finTok);
+    await post("/api/billing/generate", { client_id: "cCh" }, finTok);
+    const t = await db().prepare("SELECT id FROM billing_invoices WHERE client_id='cCh' AND owner='u-fin' LIMIT 1").first() as any;
+    // ops_admin (write, not manager) cannot reassign
+    expect((await post(`/api/billing/invoices/${t.id}/reassign`, { owner: "u-oa", reason: "x" }, oaTok)).status).toBe(403);
+    // reason required
+    expect((await post(`/api/billing/invoices/${t.id}/reassign`, { owner: "u-oa" }, finTok)).status).toBe(400);
+    // inactive target blocked
+    expect((await post(`/api/billing/invoices/${t.id}/reassign`, { owner: "u-dead", reason: "x" }, finTok)).status).toBe(400);
+    // manager reassigns ok
+    expect((await post(`/api/billing/invoices/${t.id}/reassign`, { owner: "u-oa", reason: "cover leave" }, finTok)).status).toBe(200);
+    expect((await db().prepare("SELECT owner,owner_name FROM billing_invoices WHERE id=?").bind(t.id).first() as any).owner).toBe("u-oa");
+    const aud = await db().prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE action='BILLING_REASSIGN' AND entity_id=?").bind(t.id).first() as any;
+    expect(Number(aud.n)).toBeGreaterThan(0);
+    // bulk reassign back
+    const b = await (await post("/api/billing/invoices/reassign", { ids: [t.id], owner: "u-fin", reason: "back" }, finTok)).json() as any;
+    expect(b.reassigned).toBe(1);
   });
 });
