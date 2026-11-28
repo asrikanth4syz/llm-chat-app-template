@@ -13,7 +13,7 @@ const put = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { m
 const get = (p: string, t?: string) => SELF.fetch(`${BASE}${p}`, { headers: hdr(t) });
 async function login(e: string, pw: string): Promise<string> { return (await (await post("/api/auth/login", { email: e, password: pw })).json() as { token: string }).token; }
 const db = () => env.DB as D1Database;
-let finTok: string, cuTok: string, saTok: string;
+let finTok: string, cuTok: string, saTok: string, omTok: string, oaTok: string;
 const TODAY = new Date().toISOString().slice(0, 10);
 const MONTH = TODAY.slice(0, 7);
 
@@ -55,7 +55,9 @@ beforeAll(async () => {
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-fin','fin@sp.test','SEED:pw123','finance_admin','Meera','SP','M',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cu','cu@sp.test','SEED:pw123','client_user','Sana','Chaayos','S',1,'cCh')").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sa','sa@sp.test','SEED:pw123','super_admin','Root','SP','R',1,NULL)").run();
-  finTok = await login("fin@sp.test", "pw123"); cuTok = await login("cu@sp.test", "pw123"); saTok = await login("sa@sp.test", "pw123");
+  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-om','om@sp.test','SEED:pw123','ops_manager','Omar','SP','O',1,NULL)").run();
+  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-oa','oa@sp.test','SEED:pw123','ops_admin','Asha','SP','A',1,NULL)").run();
+  finTok = await login("fin@sp.test", "pw123"); cuTok = await login("cu@sp.test", "pw123"); saTok = await login("sa@sp.test", "pw123"); omTok = await login("om@sp.test", "pw123"); oaTok = await login("oa@sp.test", "pw123");
 });
 
 async function currentPeriodId(): Promise<string> {
@@ -255,5 +257,42 @@ describe("register + history (phase 2 slice 3)", () => {
     expect(row.invoice_no).toBe("INV-H1");
     const hist = await (await get(`/api/billing/invoices/${t.id}/history`, finTok)).json() as any;
     expect(hist.history.length).toBeGreaterThan(0); // add-dcs + record audited
+  });
+});
+
+describe("reports + role split (phase 2 slice 4)", () => {
+  async function seedRecorded() {
+    const EFF = new Date(Date.now() - 40 * 86400000).toISOString().slice(0, 10);
+    await post("/api/billing/rules", { client_id: "cCh", rule_name: "Monthly", frequency: "Monthly", primary_owner: "u-fin", effective_start: EFF }, finTok);
+    await post("/api/billing/generate", { client_id: "cCh" }, finTok);
+    const t = await db().prepare("SELECT id FROM billing_invoices WHERE client_id='cCh' AND lifecycle='To Be Billed' LIMIT 1").first() as any;
+    await post(`/api/billing/invoices/${t.id}/add-dcs`, { dc_ids: ["dc1"] }, finTok);
+    await post(`/api/billing/invoices/${t.id}/record`, { invoice_no: "INV-R1", invoice_date: TODAY, total_amount: 10000 }, finTok);
+    return t.id;
+  }
+  it("reports returns KPIs and grouped datasets", async () => {
+    await seedRecorded();
+    const r = await (await get("/api/billing/reports", finTok)).json() as any;
+    expect(r.kpis.generated_count).toBeGreaterThanOrEqual(1);
+    expect(r.kpis).toHaveProperty("submission_completion_pct");
+    expect(r.reports.by_client.some((g: any) => g.actual >= 10000)).toBe(true);
+    expect(Array.isArray(r.reports.overdue)).toBe(true);
+  });
+  it("ops_manager is read-only: can view overview/reports, cannot create or record", async () => {
+    expect((await get("/api/billing/overview", omTok)).status).toBe(200);
+    expect((await get("/api/billing/reports", omTok)).status).toBe(200);
+    expect((await post("/api/billing/invoices", { client_id: "cCh", dc_ids: ["dc1"] }, omTok)).status).toBe(403);
+    expect((await post("/api/billing/rules", { client_id: "cCh", rule_name: "x" }, omTok)).status).toBe(403);
+  });
+  it("ops_admin can bill but not manage rules; finance_admin (manager) can", async () => {
+    // ops_admin: write allowed (create a draft), rules forbidden
+    const pid = (await (await get("/api/billing/clients/cCh/periods", oaTok)).json() as any);
+    const cur = pid.periods.find((p: any) => p.period_key === pid.current_key);
+    const c = await post("/api/billing/invoices", { client_id: "cCh", period_id: cur.id, dc_ids: ["dc1"] }, oaTok);
+    expect(c.status).toBe(201);
+    expect((await post("/api/billing/rules", { client_id: "cCh", rule_name: "nope", frequency: "Monthly" }, oaTok)).status).toBe(403);
+    expect((await post("/api/billing/generate", { client_id: "cCh" }, oaTok)).status).toBe(403);
+    // finance_admin manager can
+    expect((await post("/api/billing/rules", { client_id: "cCh", rule_name: "ok", frequency: "Monthly" }, finTok)).status).toBe(201);
   });
 });

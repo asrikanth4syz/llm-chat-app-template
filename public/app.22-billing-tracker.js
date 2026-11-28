@@ -52,6 +52,7 @@ function btRender() {
       ${btSubtab('tobill', 'To Be Billed')}
       ${btSubtab('invoices', 'Invoices')}
       ${btSubtab('rules', 'Billing Rules')}
+      ${btSubtab('reports', 'Reports')}
     </div>
     <div id="bt-body"><div class="u-muted" style="padding:16px">Loading…</div></div>`;
   btBody();
@@ -65,7 +66,12 @@ async function btBody() {
   if (APP._bt.tab === 'tobill') return btToBill(body);
   if (APP._bt.tab === 'invoices') return btInvoices(body);
   if (APP._bt.tab === 'rules') return btRules(body);
+  if (APP._bt.tab === 'reports') return btReports(body);
 }
+// Billing write access (Super Admin / Accounts Manager / Accounts User / Operations).
+// ops_manager is read-only (Management). Backend enforces this too.
+function btCanWrite() { return ['super_admin', 'finance_admin', 'ops_admin'].includes(APP.user?.role); }
+function btIsManager() { return ['super_admin', 'finance_admin'].includes(APP.user?.role); }
 
 async function btMyTasks(body) {
   const r = await api('/billing/my-tasks'); if (!r) return;
@@ -112,7 +118,7 @@ async function btGenerate() {
 async function btOverview(body) {
   const o = await api('/billing/overview'); if (!o) return;
   body.innerHTML = `
-    <div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn btn-secondary btn-sm" ${dataAct('btGenerate')} title="Create billing cycles and tasks for all active rules">↻ Generate billing now</button></div>
+    ${btIsManager() ? `<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn btn-secondary btn-sm" ${dataAct('btGenerate')} title="Create billing cycles and tasks for all active rules">↻ Generate billing now</button></div>` : ''}
     <div class="tile-grid" style="grid-template-columns:repeat(auto-fill,minmax(180px,1fr));margin-bottom:18px">
       ${tileHtml({ label: 'Unbilled DCs', value: o.unbilled_dcs, sub: `${fmt(o.unbilled_value)} to bill`, accent: o.unbilled_dcs ? 'var(--warning)' : 'var(--success)', act: dataAct('btGo', 'tobill') })}
       ${tileHtml({ label: 'Drafts', value: o.drafts, sub: `${fmt(o.draft_value)} reserved`, accent: 'var(--navy)', act: dataAct('btGo', 'invoices') })}
@@ -136,7 +142,7 @@ async function btToBill(body) {
           ${clients.map(c => `<option value="${h(c.id)}" ${APP._bt.clientId === c.id ? 'selected' : ''}>${h(c.name)}</option>`).join('')}
         </select></div>
       <div id="bt-period-wrap"></div>
-      <div style="margin-left:auto">${APP._bt.clientId ? `<button class="btn btn-secondary btn-sm" ${dataAct('btConfig')}>⚙ Billing setup</button>` : ''}</div>
+      <div style="margin-left:auto">${APP._bt.clientId && btIsManager() ? `<button class="btn btn-secondary btn-sm" ${dataAct('btConfig')}>⚙ Billing setup</button>` : ''}</div>
     </div></div>
     <div id="bt-unbilled"></div>`;
   const sel = document.getElementById('bt-client');
@@ -210,7 +216,7 @@ function btSelBar() {
         <option value="">Owner: unassigned</option>
         ${owners.map(u => `<option value="${h(u.id)}" ${defOwner === u.id ? 'selected' : ''}>${h(u.name)}</option>`).join('')}
       </select>
-      <button class="btn btn-sm btn-primary" ${dataAct('btCreateInvoice')}>Create invoice →</button>
+      ${btCanWrite() ? `<button class="btn btn-sm btn-primary" ${dataAct('btCreateInvoice')}>Create invoice →</button>` : '<span class="u-muted" style="font-size:.76rem">Read-only</span>'}
     </span></div>`;
 }
 
@@ -457,13 +463,14 @@ function btDrawerTabHtml() {
     return `<div class="table-wrap"><table class="table"><thead><tr><th>DC #</th><th class="u-right">Value</th></tr></thead>
       <tbody>${dcs.map(x => `<tr><td><b>${h(x.dc_number || x.dc_id)}</b></td><td class="u-right">${fmt(x.dc_value)}</td></tr>`).join('') || '<tr><td colspan="2" class="u-empty">No DCs yet</td></tr>'}</tbody>
       <tfoot><tr><td><b>Total</b></td><td class="u-right"><b>${fmt(i.allocated_value)}</b></td></tr></tfoot></table></div>
-      ${isDraft ? `<div style="margin-top:10px;display:flex;gap:8px"><button class="btn btn-sm btn-secondary" ${dataAct('btAddDcsForm', i.id, i.client_id)}>＋ Add DCs</button></div>` : ''}`;
+      ${isDraft && btCanWrite() ? `<div style="margin-top:10px;display:flex;gap:8px"><button class="btn btn-sm btn-secondary" ${dataAct('btAddDcsForm', i.id, i.client_id)}>＋ Add DCs</button></div>` : ''}`;
   }
   if (tab === 'invoice') {
     if (isRec) return `<div style="font-size:.9rem;line-height:1.9">
       ${kv('Invoice number', '<b>' + h(i.invoice_no) + '</b>')}${kv('Invoice date', fmtDate(i.invoice_date))}
       ${kv('Taxable', fmt(i.taxable_amount))}${kv('GST', fmt(i.gst_amount))}${kv('Total (incl tax)', '<b>' + fmt(i.total_amount) + '</b>')}
       ${Math.abs(Number(i.total_amount || 0) - Number(i.allocated_value || 0)) > 0.5 ? `<div style="color:var(--danger);font-size:.8rem;margin-top:6px">⚠ Differs from allocated DC value (${fmt(i.allocated_value)}) by ${fmt(Math.abs(Number(i.total_amount) - Number(i.allocated_value)))}</div>` : ''}</div>`;
+    if (!btCanWrite()) return `<p class="u-muted" style="font-size:.85rem">This invoice is not yet recorded. You have read-only billing access.</p>`;
     return `<p class="u-muted" style="font-size:.85rem">Enter the actual invoice from your accounting system. This marks the ${(i.dcs || []).length} DC${(i.dcs || []).length === 1 ? '' : 's'} as billed.</p>
       <div class="form-group"><label>Invoice number <span style="color:var(--danger)">*</span></label><input type="text" id="ri-no" placeholder="e.g. INV-2026-0142"></div>
       <div class="form-group"><label>Invoice date <span style="color:var(--danger)">*</span></label><input type="date" id="ri-date" value="${new Date().toISOString().slice(0, 10)}"></div>
@@ -475,6 +482,7 @@ function btDrawerTabHtml() {
   }
   if (tab === 'submission') {
     if (!isRec) return `<p class="u-muted" style="font-size:.85rem">Submission opens once the invoice is recorded.</p>`;
+    if (!btCanWrite()) return `<div class="u-muted" style="font-size:.84rem">Submission status: <b>${h(i.submission_status)}</b>${i.submitted_date ? ' · submitted ' + fmtDate(i.submitted_date) : ''}. You have read-only billing access.</div>`;
     const req = [i.req_email && 'Email', i.req_portal && 'Portal', i.req_hardcopy && 'Hard copy'].filter(Boolean).join(' · ') || 'None required';
     return `<div class="u-muted" style="font-size:.78rem;margin-bottom:8px">Required: ${req}</div>
       <div style="display:grid;gap:8px">
@@ -572,7 +580,7 @@ async function btRules(body) {
   body.innerHTML = `
     <div style="display:flex;gap:10px;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap">
       <span class="u-muted" style="font-size:.84rem">Rules drive the schedule: each active rule auto-generates a billing task per period.</span>
-      <span style="display:flex;gap:8px"><button class="btn btn-secondary btn-sm" ${dataAct('btGenerate')}>↻ Generate now</button><button class="btn btn-primary btn-sm" ${dataAct('btRuleForm', '')}>＋ New rule</button></span>
+      ${btIsManager() ? `<span style="display:flex;gap:8px"><button class="btn btn-secondary btn-sm" ${dataAct('btGenerate')}>↻ Generate now</button><button class="btn btn-primary btn-sm" ${dataAct('btRuleForm', '')}>＋ New rule</button></span>` : '<span class="u-muted" style="font-size:.76rem">Read-only</span>'}
     </div>
     <div class="card"><div class="table-wrap"><table class="table">
       <thead><tr><th>Rule</th><th>Client</th><th>Category</th><th>Frequency</th><th>Owner</th><th>Targets (prep/sub)</th><th>Effective</th><th>Status</th><th></th></tr></thead>
@@ -585,7 +593,7 @@ async function btRules(body) {
         <td>${x.prep_target_days}d / ${x.submission_target_days}d${x.use_working_days ? ' <span class="u-subtiny">(working)</span>' : ''}</td>
         <td>${x.effective_start ? fmtDate(x.effective_start) : '—'}${x.effective_end ? ' → ' + fmtDate(x.effective_end) : ''}</td>
         <td><span class="badge ${x.active ? 'badge-success' : ''}" style="${x.active ? '' : 'background:var(--bg);border:1px solid var(--border)'}">${x.active ? 'Active' : 'Inactive'}</span></td>
-        <td style="white-space:nowrap"><button class="btn btn-sm btn-secondary" ${dataAct('btRuleForm', x.id)}>Edit</button> <button class="btn btn-sm btn-secondary" ${dataAct('btToggleRule', x.id, x.active ? 0 : 1)}>${x.active ? 'Deactivate' : 'Activate'}</button></td>
+        <td style="white-space:nowrap">${btIsManager() ? `<button class="btn btn-sm btn-secondary" ${dataAct('btRuleForm', x.id)}>Edit</button> <button class="btn btn-sm btn-secondary" ${dataAct('btToggleRule', x.id, x.active ? 0 : 1)}>${x.active ? 'Deactivate' : 'Activate'}</button>` : '—'}</td>
       </tr>`).join('') || '<tr><td colspan="9" class="u-empty">No billing rules yet. Create one to start the schedule.</td></tr>'}
       </tbody></table></div></div>`;
 }
@@ -653,4 +661,61 @@ async function btRuleSave(id) {
 async function btToggleRule(id, active) {
   const r = await api(`/billing/rules/${id}`, { method: 'PUT', body: JSON.stringify({ active: !!active }) });
   if (!r) return; showToast(active ? 'Rule activated.' : 'Rule deactivated.'); btRender();
+}
+
+// ── Reports (FR-014 KPIs + FR-015 reports) ────────────────────────────────────
+async function btReports(body) {
+  const r = await api('/billing/reports'); if (!r) return;
+  const k = r.kpis || {}, R = r.reports || {};
+  const tile = (label, value, sub, accent) => tileHtml({ label, value, sub: sub || '', accent: accent || 'var(--navy)' });
+  const money = v => fmt(v || 0);
+  // Grouped table: client / category / owner / PO
+  const grp = (title, data, labelHead) => `<div class="card" style="margin-bottom:12px"><div class="card-header"><span>${title}</span><button class="btn btn-sm btn-secondary" ${dataAct('btReportCsv', title)}>⬇ CSV</button></div>
+    <div class="table-wrap"><table class="table"><thead><tr><th>${labelHead}</th><th class="u-right">Tasks</th><th class="u-right">Estimated</th><th class="u-right">Generated</th><th class="u-right">Actual</th><th class="u-right">Submitted</th><th class="u-right">Overdue</th></tr></thead>
+    <tbody>${(data || []).map(g => `<tr><td><b>${h(g.label)}</b></td><td class="u-right">${g.tasks}</td><td class="u-right">${money(g.estimated)}</td><td class="u-right">${g.generated}</td><td class="u-right">${money(g.actual)}</td><td class="u-right">${g.submitted}</td><td class="u-right">${g.overdue ? `<span style="color:var(--danger);font-weight:700">${g.overdue}</span>` : '0'}</td></tr>`).join('') || `<tr><td colspan="7" class="u-empty">No data</td></tr>`}</tbody></table></div></div>`;
+  const overdueTbl = `<div class="card" style="margin-bottom:12px"><div class="card-header"><span>Overdue (${(R.overdue || []).length})</span><button class="btn btn-sm btn-secondary" ${dataAct('btReportCsv', 'Overdue')}>⬇ CSV</button></div>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Client</th><th>Category</th><th>Owner</th><th>Milestone</th><th>Target</th><th class="u-right">Days</th><th class="u-right">Amount</th></tr></thead>
+    <tbody>${(R.overdue || []).map(x => `<tr ${dataAct('btOpen', x.id)} style="cursor:pointer"><td><b>${h(x.client)}</b></td><td>${h(x.category || '—')}</td><td>${h(x.owner || '—')}</td><td>${h(x.milestone)}</td><td>${x.target ? fmtDate(x.target) : '—'}</td><td class="u-right" style="color:var(--danger);font-weight:700">${x.days}d</td><td class="u-right">${money(x.amount)}</td></tr>`).join('') || `<tr><td colspan="7" class="u-empty">Nothing overdue 🎉</td></tr>`}</tbody></table></div></div>`;
+  const pendTbl = `<div class="card" style="margin-bottom:12px"><div class="card-header"><span>Pending submission (${(R.pending_submission || []).length})</span><button class="btn btn-sm btn-secondary" ${dataAct('btReportCsv', 'Pending submission')}>⬇ CSV</button></div>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Client</th><th>Invoice</th><th>Owner</th><th>Status</th><th>Target</th><th class="u-right">Amount</th></tr></thead>
+    <tbody>${(R.pending_submission || []).map(x => `<tr ${dataAct('btOpen', x.id)} style="cursor:pointer"><td><b>${h(x.client)}</b></td><td>${h(x.invoice_no || '—')}</td><td>${h(x.owner || '—')}</td><td>${btSubBadge(x.submission_status)}</td><td>${x.target ? fmtDate(x.target) : '—'}</td><td class="u-right">${money(x.amount)}</td></tr>`).join('') || `<tr><td colspan="6" class="u-empty">All submitted</td></tr>`}</tbody></table></div></div>`;
+  const hcTbl = `<div class="card" style="margin-bottom:12px"><div class="card-header"><span>Hard copy pending (${(R.hardcopy_pending || []).length})</span><button class="btn btn-sm btn-secondary" ${dataAct('btReportCsv', 'Hard copy pending')}>⬇ CSV</button></div>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Client</th><th>Invoice</th><th>Submission target</th></tr></thead>
+    <tbody>${(R.hardcopy_pending || []).map(x => `<tr ${dataAct('btOpen', x.id)} style="cursor:pointer"><td><b>${h(x.client)}</b></td><td>${h(x.invoice_no || '—')}</td><td>${x.target ? fmtDate(x.target) : '—'}</td></tr>`).join('') || `<tr><td colspan="3" class="u-empty">None pending</td></tr>`}</tbody></table></div></div>`;
+  APP._bt._reports = R;
+  body.innerHTML = `
+    <div class="tile-grid" style="grid-template-columns:repeat(auto-fill,minmax(160px,1fr));margin-bottom:18px">
+      ${tile('Unbilled DCs', k.unbilled_dcs || 0, money(k.unbilled_value) + ' to bill', (k.unbilled_dcs ? 'var(--warning)' : 'var(--success)'))}
+      ${tile('Pending tasks', k.pending_tasks || 0, 'not yet invoiced')}
+      ${tile('Generated', money(k.generated_value), (k.generated_count || 0) + ' invoices', 'var(--success)')}
+      ${tile('Pending submission', money(k.pending_submission_value), (k.pending_submission_count || 0) + ' invoices', (k.pending_submission_count ? '#B5731A' : 'var(--success)'))}
+      ${tile('Submission %', (k.submission_completion_pct || 0) + '%', 'completed')}
+      ${tile('On-time %', (k.on_time_pct || 0) + '%', 'by target')}
+      ${tile('Overdue', k.overdue_count || 0, 'invoice or submission', (k.overdue_count ? 'var(--danger)' : 'var(--success)'))}
+      ${tile('Turnaround', (k.turnaround_days || 0) + 'd', 'invoice → submitted')}
+    </div>
+    ${overdueTbl}
+    ${grp('By client', R.by_client, 'Client')}
+    ${grp('By category', R.by_category, 'Category')}
+    ${grp('By owner (workload)', R.by_owner, 'Owner')}
+    ${pendTbl}
+    ${hcTbl}
+    ${grp('By PO', R.po_wise, 'PO')}`;
+}
+function btReportCsv(title) {
+  const R = APP._bt._reports || {};
+  const sets = {
+    'By client': R.by_client, 'By category': R.by_category, 'By owner (workload)': R.by_owner, 'By PO': R.po_wise,
+  };
+  let header, lines = [];
+  const esc = v => { const s = String(v == null ? '' : v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  if (sets[title]) { header = ['Label', 'Tasks', 'Estimated', 'Generated', 'Actual', 'Submitted', 'Overdue']; lines = (sets[title] || []).map(g => [g.label, g.tasks, g.estimated, g.generated, g.actual, g.submitted, g.overdue]); }
+  else if (title === 'Overdue') { header = ['Client', 'Category', 'Owner', 'Milestone', 'Target', 'Days', 'Amount']; lines = (R.overdue || []).map(x => [x.client, x.category, x.owner, x.milestone, x.target, x.days, x.amount]); }
+  else if (title === 'Pending submission') { header = ['Client', 'Invoice', 'Owner', 'Status', 'Target', 'Amount']; lines = (R.pending_submission || []).map(x => [x.client, x.invoice_no, x.owner, x.submission_status, x.target, x.amount]); }
+  else if (title === 'Hard copy pending') { header = ['Client', 'Invoice', 'Submission target']; lines = (R.hardcopy_pending || []).map(x => [x.client, x.invoice_no, x.target]); }
+  else return;
+  const csv = [header.map(esc).join(',')].concat(lines.map(r => r.map(esc).join(','))).join('\n');
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = `billing-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${new Date().toISOString().slice(0, 10)}.csv`; a.click(); URL.revokeObjectURL(a.href);
+  showToast('Exported.');
 }

@@ -7353,6 +7353,7 @@ export default {
       if (path==="/api/budget-po/reports"                        && method==="GET")  return handleBudgetPoReports(request,env);
       // Billing & Invoice Tracker
       if (path==="/api/billing/overview"                         && method==="GET")  return handleBillingOverview(request,env);
+      if (path==="/api/billing/reports"                          && method==="GET")  return handleBillingReports(request,env);
       if (path==="/api/billing/invoices"                         && method==="GET")  return handleListBillingInvoices(request,env);
       if (path==="/api/billing/invoices"                         && method==="POST") return handleCreateBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/history$/)&& method==="GET")  return handleBillingInvoiceHistory(request,env,path);
@@ -13454,11 +13455,34 @@ async function ensureBillingSchema(env: Env): Promise<void> {
   _billingReady = true;
 }
 
-const BILLING_ROLES = ["super_admin", "ops_admin", "finance_admin"];
-function isBillingUser(role: string): boolean { return BILLING_ROLES.includes(role); }
+// Billing role tiers (PRD §8), mapped onto existing RBAC — no new roles:
+//   Super Admin      → super_admin            (everything)
+//   Accounts Manager → finance_admin          (rules, reports, finalise, reopen)
+//   Accounts User /  → ops_admin              (create, select DCs, record, submission)
+//     Operations
+//   Management       → ops_manager            (read-only: overview, register, reports)
+const BILLING_MANAGER_ROLES = ["super_admin", "finance_admin"];
+const BILLING_WRITE_ROLES = ["super_admin", "finance_admin", "ops_admin"];
+const BILLING_VIEW_ROLES = ["super_admin", "finance_admin", "ops_admin", "ops_manager"];
+const BILLING_ROLES = BILLING_WRITE_ROLES; // back-compat alias
+function isBillingUser(role: string): boolean { return BILLING_WRITE_ROLES.includes(role); }
+function isBillingManager(role: string): boolean { return BILLING_MANAGER_ROLES.includes(role); }
+// View gate — anyone with billing visibility (incl. read-only Management).
 function requireBilling(user: JWTPayload | null): Response | null {
   if (!user) return json({ error: "Unauthorized" }, 401);
-  if (!isBillingUser(user.role)) return json({ error: "Billing is handled by Finance / Ops." }, 403);
+  if (!BILLING_VIEW_ROLES.includes(user.role)) return json({ error: "Billing is handled by Finance / Ops." }, 403);
+  return null;
+}
+// Write gate — operational changes (create/record/submission/config).
+function requireBillingWrite(user: JWTPayload | null): Response | null {
+  const v = requireBilling(user); if (v) return v;
+  if (!BILLING_WRITE_ROLES.includes(user!.role)) return json({ error: "You have read-only billing access." }, 403);
+  return null;
+}
+// Manager gate — rules, generation, reopen, reminders.
+function requireBillingManager(user: JWTPayload | null): Response | null {
+  const v = requireBilling(user); if (v) return v;
+  if (!BILLING_MANAGER_ROLES.includes(user!.role)) return json({ error: "Only an Accounts Manager can do this." }, 403);
   return null;
 }
 function billFreq(v: unknown): BillingFrequency {
@@ -13485,7 +13509,7 @@ async function handleGetBillingConfig(request: Request, env: Env, path: string):
   return json(await getBillingConfigRow(env, path.split("/")[4]));
 }
 async function handlePutBillingConfig(request: Request, env: Env, path: string): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
   const clientId = path.split("/")[4];
   await getBillingConfigRow(env, clientId); // ensure row
   const b = await request.json().catch(() => ({})) as Record<string, unknown>;
@@ -13534,7 +13558,7 @@ async function handleListBillingPeriods(request: Request, env: Env, path: string
 
 // POST /api/billing/periods/:id/no-billing { reason }
 async function handleMarkNoBilling(request: Request, env: Env, path: string): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
   await ensureBillingSchema(env);
   const id = path.split("/")[4];
   const b = await request.json().catch(() => ({})) as { reason?: string };
@@ -13586,7 +13610,7 @@ async function handleBillingUnbilled(request: Request, env: Env, path: string): 
 // POST /api/billing/invoices { client_id, period_id, dc_ids[], owner? } — create a draft
 // and reserve the DCs atomically (UNIQUE(dc_id) blocks a second reservation).
 async function handleCreateBillingInvoice(request: Request, env: Env, _path: string): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
   await ensureBillingSchema(env);
   const b = await request.json().catch(() => ({})) as { client_id?: string; period_id?: string; dc_ids?: string[]; owner?: string };
   const clientId = String(b.client_id || "");
@@ -13685,7 +13709,7 @@ async function handleGetBillingInvoice(request: Request, env: Env, path: string)
 
 // POST /api/billing/invoices/:id/record — capture the external invoice and mark DCs billed.
 async function handleRecordBillingInvoice(request: Request, env: Env, path: string): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
   await ensureBillingSchema(env);
   const id = path.split("/")[4];
   const b = await request.json().catch(() => ({})) as Record<string, unknown>;
@@ -13729,7 +13753,7 @@ async function handleRecordBillingInvoice(request: Request, env: Env, path: stri
 
 // POST /api/billing/invoices/:id/submission — record submission channel dates.
 async function handleBillingSubmission(request: Request, env: Env, path: string): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
   await ensureBillingSchema(env);
   const id = path.split("/")[4];
   const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
@@ -13755,7 +13779,7 @@ async function handleBillingSubmission(request: Request, env: Env, path: string)
 
 // POST /api/billing/invoices/:id/cancel — cancel a draft and release its DCs.
 async function handleCancelBillingInvoice(request: Request, env: Env, path: string): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
   await ensureBillingSchema(env);
   const id = path.split("/")[4];
   const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
@@ -13794,6 +13818,92 @@ async function handleBillingOverview(request: Request, env: Env): Promise<Respon
   });
 }
 
+// GET /api/billing/reports?client_id=&from=&to= — KPIs (FR-014) + grouped reports
+// (FR-015), computed from the task set. View-gated (managers, ops, management).
+async function handleBillingReports(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const q = new URL(request.url).searchParams;
+  const today = new Date().toISOString().slice(0, 10);
+  const where: string[] = ["bi.status!='Cancelled'"]; const vals: unknown[] = [];
+  if (q.get("client_id")) { where.push("bi.client_id=?"); vals.push(q.get("client_id")); }
+  if (q.get("from")) { where.push("substr(COALESCE(bi.invoice_date,bi.created_at),1,10)>=?"); vals.push(q.get("from")); }
+  if (q.get("to")) { where.push("substr(COALESCE(bi.invoice_date,bi.created_at),1,10)<=?"); vals.push(q.get("to")); }
+  const { results } = await env.DB.prepare(
+    `SELECT bi.id, bi.client_id, bi.owner_name, bi.category, bi.status, bi.submission_status, bi.lifecycle, bi.exception,
+       bi.allocated_value, bi.total_amount, bi.invoice_no, bi.invoice_date, bi.invoice_target_date, bi.submission_target_date, bi.submitted_date,
+       bi.req_hardcopy, bi.hardcopy_date, bi.po_number, bi.recorded_at,
+       c.name AS client_name, c.display_name AS client_display_name, r.frequency, r.rule_name
+     FROM billing_invoices bi LEFT JOIN clients c ON bi.client_id=c.id LEFT JOIN billing_rules r ON bi.rule_id=r.id
+     WHERE ${where.join(" AND ")} LIMIT 5000`
+  ).bind(...vals).all();
+  const rows = results as Array<Record<string, unknown>>;
+  const num = (v: unknown) => Number(v || 0);
+  const isRec = (t: Record<string, unknown>) => t.status === "Recorded";
+  const isSub = (t: Record<string, unknown>) => t.submission_status === "Submitted";
+  const subOverdue = (t: Record<string, unknown>) => isRec(t) && !isSub(t) && t.submission_target_date && String(t.submission_target_date) < today;
+  const prepOverdue = (t: Record<string, unknown>) => !isRec(t) && t.invoice_target_date && String(t.invoice_target_date) < today;
+  // KPIs (FR-014)
+  const unbilled = await env.DB.prepare(
+    `SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(o.grand_total,0)),0) AS v FROM delivery_challans dc LEFT JOIN orders o ON dc.order_id=o.id
+     WHERE dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0 AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)`
+  ).first() as { n: number; v: number };
+  const generated = rows.filter(isRec);
+  const submitted = generated.filter(isSub);
+  const onTime = submitted.filter((t) => !t.submission_target_date || String(t.submitted_date || "") <= String(t.submission_target_date));
+  // Turnaround: average days from invoice date to submission, over submitted tasks.
+  let turnSum = 0, turnN = 0;
+  for (const t of submitted) if (t.invoice_date && t.submitted_date) { turnSum += Math.round((Date.parse(String(t.submitted_date)) - Date.parse(String(t.invoice_date))) / 86400000); turnN++; }
+  const kpis = {
+    turnaround_days: turnN ? Math.round(turnSum / turnN) : 0,
+    unbilled_dcs: unbilled.n, unbilled_value: unbilled.v,
+    pending_tasks: rows.filter((t) => !isRec(t)).length,
+    generated_count: generated.length, generated_value: generated.reduce((s, t) => s + num(t.total_amount), 0),
+    pending_submission_count: generated.filter((t) => !isSub(t)).length, pending_submission_value: generated.filter((t) => !isSub(t)).reduce((s, t) => s + num(t.total_amount), 0),
+    submitted_count: submitted.length, submitted_value: submitted.reduce((s, t) => s + num(t.total_amount), 0),
+    submission_completion_pct: generated.length ? Math.round(submitted.length / generated.length * 100) : 0,
+    on_time_pct: submitted.length ? Math.round(onTime.length / submitted.length * 100) : 0,
+    overdue_count: rows.filter((t) => subOverdue(t) || prepOverdue(t)).length,
+  };
+  // Grouped reports (FR-015)
+  const group = (keyFn: (t: Record<string, unknown>) => string, labelFn: (t: Record<string, unknown>) => string) => {
+    const m = new Map<string, Record<string, unknown>>();
+    for (const t of rows) {
+      const k = keyFn(t) || "—";
+      if (!m.has(k)) m.set(k, { key: k, label: labelFn(t), tasks: 0, estimated: 0, generated: 0, actual: 0, submitted: 0, overdue: 0 });
+      const g = m.get(k)!;
+      (g.tasks as number)++; (g.estimated as number) += num(t.allocated_value);
+      if (isRec(t)) { (g.generated as number)++; (g.actual as number) += num(t.total_amount); }
+      if (isSub(t)) (g.submitted as number)++;
+      if (subOverdue(t) || prepOverdue(t)) (g.overdue as number)++;
+    }
+    return [...m.values()].sort((a, b) => num(b.actual) - num(a.actual));
+  };
+  const by_client = group((t) => String(t.client_id), (t) => clientDisplayLabel({ name: t.client_name, display_name: t.client_display_name }));
+  const by_category = group((t) => String(t.category || "—"), (t) => String(t.category || "Uncategorised"));
+  const by_owner = group((t) => String(t.owner_name || "—"), (t) => String(t.owner_name || "Unassigned"));
+  const list = (pred: (t: Record<string, unknown>) => boolean) => rows.filter(pred).map((t) => ({
+    id: t.id, client: clientDisplayLabel({ name: t.client_name, display_name: t.client_display_name }), category: t.category,
+    owner: t.owner_name, invoice_no: t.invoice_no, stage: t.exception || t.lifecycle, amount: num(t.total_amount) || num(t.allocated_value),
+    target: subOverdue(t) ? t.submission_target_date : t.invoice_target_date, submission_status: t.submission_status,
+  }));
+  const reports = {
+    by_client, by_category, by_owner,
+    overdue: rows.filter((t) => subOverdue(t) || prepOverdue(t)).map((t) => ({
+      id: t.id, client: clientDisplayLabel({ name: t.client_name, display_name: t.client_display_name }), category: t.category, owner: t.owner_name,
+      milestone: subOverdue(t) ? "Submission" : "Invoice", target: subOverdue(t) ? t.submission_target_date : t.invoice_target_date,
+      days: Math.round((Date.parse(today) - Date.parse(String(subOverdue(t) ? t.submission_target_date : t.invoice_target_date))) / 86400000),
+      amount: num(t.total_amount) || num(t.allocated_value),
+    })).sort((a, b) => b.days - a.days),
+    pending_submission: list((t) => isRec(t) && !isSub(t)),
+    hardcopy_pending: rows.filter((t) => isRec(t) && num(t.req_hardcopy) === 1 && !t.hardcopy_date).map((t) => ({
+      id: t.id, client: clientDisplayLabel({ name: t.client_name, display_name: t.client_display_name }), invoice_no: t.invoice_no, target: t.submission_target_date,
+    })),
+    po_wise: group((t) => String(t.po_number || "—"), (t) => String(t.po_number || "No PO")),
+  };
+  return json({ kpis, reports });
+}
+
 // ── Billing rules + scheduler (phase 2 backbone) ─────────────────────────────
 async function ownerNameFor(env: Env, userId: string | null | undefined): Promise<string | null> {
   if (!userId) return null;
@@ -13816,8 +13926,7 @@ async function handleListBillingRules(request: Request, env: Env): Promise<Respo
 }
 // POST /api/billing/rules
 async function handleCreateBillingRule(request: Request, env: Env): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
-  if (!["super_admin", "finance_admin"].includes(user!.role)) return json({ error: "Only an Accounts Manager can create billing rules." }, 403);
+  const user = await getUser(request, env); const d = requireBillingManager(user); if (d) return d;
   await ensureBillingSchema(env);
   const b = await request.json().catch(() => ({})) as Record<string, unknown>;
   if (!b.client_id) return json({ error: "client_id is required" }, 400);
@@ -13842,8 +13951,7 @@ async function handleCreateBillingRule(request: Request, env: Env): Promise<Resp
 }
 // PUT /api/billing/rules/:id
 async function handleUpdateBillingRule(request: Request, env: Env, path: string): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
-  if (!["super_admin", "finance_admin"].includes(user!.role)) return json({ error: "Only an Accounts Manager can edit billing rules." }, 403);
+  const user = await getUser(request, env); const d = requireBillingManager(user); if (d) return d;
   await ensureBillingSchema(env);
   const id = path.split("/")[4];
   const exist = await env.DB.prepare("SELECT id FROM billing_rules WHERE id=?").bind(id).first();
@@ -13929,7 +14037,7 @@ async function generateBilling(env: Env, opts: { clientId?: string } = {}): Prom
 }
 // POST /api/billing/generate { client_id? }
 async function handleGenerateBilling(request: Request, env: Env): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const user = await getUser(request, env); const d = requireBillingManager(user); if (d) return d;
   const b = await request.json().catch(() => ({})) as { client_id?: string };
   const r = await generateBilling(env, { clientId: b.client_id ? String(b.client_id) : undefined });
   await audit(env, user, "BILLING_GENERATE", "billing", b.client_id || "all", undefined, `cycles ${r.cyclesCreated} · tasks ${r.tasksCreated}`);
@@ -13938,7 +14046,7 @@ async function handleGenerateBilling(request: Request, env: Env): Promise<Respon
 
 // POST /api/billing/invoices/:id/add-dcs { dc_ids } — reserve more DCs onto a draft task.
 async function handleAddDcsToTask(request: Request, env: Env, path: string): Promise<Response> {
-  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
   await ensureBillingSchema(env);
   const id = path.split("/")[4];
   const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
