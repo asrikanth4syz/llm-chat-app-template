@@ -40,6 +40,17 @@ describe("Zoho DC — display name + category", () => {
     expect(row.client_display_name).toBe("ServiceNow BLR");
     expect(row.category == null || row.category === "").toBe(true);
   });
+  it("resolves the display name by legal-name match when the client has no Zoho contact id", async () => {
+    const d = db();
+    // A SmartPantry client with a display name but NOT linked by Zoho contact id,
+    // and a DC whose customer_id matches no client but whose legal name matches.
+    await d.prepare("INSERT OR IGNORE INTO clients (id,name,display_name,active) VALUES ('cNN','Nourish Networks Pvt Ltd','Nourish BLR',1)").run();
+    await d.prepare("INSERT OR IGNORE INTO zoho_delivery_challans (zoho_dc_id,dc_number,dc_date,ym,customer_id,customer_name,detail_ok,total) VALUES ('ZDC2','DC-901','2026-11-11','2026-11','ZC-UNLINKED','Nourish Networks Pvt Ltd',1,7000)").run();
+    const r = await (await get("/api/integrations/zoho-inventory/delivery-challans", finTok)).json() as any;
+    const row = (r.rows || []).find((x: any) => x.zoho_dc_id === "ZDC2");
+    expect(row).toBeTruthy();
+    expect(row.client_display_name).toBe("Nourish BLR");
+  });
   it("sets a category from the list, rejects an unknown one, and a client user is blocked", async () => {
     expect((await post("/api/integrations/zoho-inventory/delivery-challans/category", { zoho_dc_id: "ZDC1", category: "Pantry" }, finTok)).status).toBe(200);
     expect((await db().prepare("SELECT category FROM zoho_delivery_challans WHERE zoho_dc_id='ZDC1'").first() as any).category).toBe("Pantry");

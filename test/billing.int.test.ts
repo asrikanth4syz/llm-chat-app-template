@@ -368,7 +368,7 @@ describe("verification gate + variance block (phase 2)", () => {
     expect((await db().prepare("SELECT status FROM billing_invoices WHERE id=?").bind(c.id).first() as any).status).toBe("Recorded");
     expect((await db().prepare("SELECT billed FROM delivery_challans WHERE id='dc1'").first() as any).billed).toBe(1);
   });
-  it("verification reject needs a reason and sends the invoice back to Draft without billing", async () => {
+  it("verification reject needs a reason and sends the invoice into the correction loop without billing", async () => {
     await put("/api/billing/clients/cCh/config", { verify_required: true }, finTok);
     const pid = await currentPeriodId();
     const c = await (await post("/api/billing/invoices", { client_id: "cCh", period_id: pid, dc_ids: ["dc1"] }, finTok)).json() as any;
@@ -376,7 +376,44 @@ describe("verification gate + variance block (phase 2)", () => {
     expect((await post(`/api/billing/invoices/${c.id}/verify`, { decision: "reject" }, finTok)).status).toBe(400); // reason required
     const v = await post(`/api/billing/invoices/${c.id}/verify`, { decision: "reject", comment: "wrong PO" }, finTok);
     expect(v.status).toBe(200);
-    expect((await db().prepare("SELECT status FROM billing_invoices WHERE id=?").bind(c.id).first() as any).status).toBe("Draft");
+    const row = await db().prepare("SELECT status, reversal_reason FROM billing_invoices WHERE id=?").bind(c.id).first() as any;
+    expect(row.status).toBe("CorrectionRequired");
+    expect(row.reversal_reason).toBe("wrong PO");
     expect(Number((await db().prepare("SELECT billed FROM delivery_challans WHERE id='dc1'").first() as any).billed || 0)).toBe(0);
+    // Correction loop: the owner re-records it (verify_required still parks it again).
+    const re = await (await post(`/api/billing/invoices/${c.id}/record`, { invoice_no: "INV-VR2", invoice_date: TODAY, total_amount: 10000 }, finTok)).json() as any;
+    expect(re.status).toBe("PendingVerification");
+  });
+});
+
+describe("reversal of a finalised invoice (phase 2)", () => {
+  it("reverses a recorded invoice: releases its DCs, needs a reason, manager-only, and re-records clean", async () => {
+    const pid = await currentPeriodId();
+    const c = await (await post("/api/billing/invoices", { client_id: "cCh", period_id: pid, dc_ids: ["dc1"] }, finTok)).json() as any;
+    // Finalise (no verify required) → dc1 billed.
+    expect((await (await post(`/api/billing/invoices/${c.id}/record`, { invoice_no: "INV-RV1", invoice_date: TODAY, total_amount: 10000 }, finTok)).json() as any).status).toBe("Recorded");
+    expect((await db().prepare("SELECT billed FROM delivery_challans WHERE id='dc1'").first() as any).billed).toBe(1);
+    // A draft/unrecorded invoice cannot be reversed.
+    const d2 = await (await post("/api/billing/invoices", { client_id: "cCh", period_id: pid, dc_ids: ["dc2"] }, finTok)).json() as any;
+    expect((await post(`/api/billing/invoices/${d2.id}/reverse`, { reason: "nope" }, finTok)).status).toBe(400);
+    // Reverse needs a reason, and only a manager may do it.
+    expect((await post(`/api/billing/invoices/${c.id}/reverse`, {}, finTok)).status).toBe(400);
+    expect((await post(`/api/billing/invoices/${c.id}/reverse`, { reason: "client disputed amount" }, oaTok)).status).toBe(403);
+    const rv = await (await post(`/api/billing/invoices/${c.id}/reverse`, { reason: "client disputed amount" }, finTok)).json() as any;
+    expect(rv.status).toBe("CorrectionRequired");
+    expect(rv.released_dcs).toBe(1);
+    // DC is released and the invoice carries the reversal reason.
+    expect(Number((await db().prepare("SELECT billed FROM delivery_challans WHERE id='dc1'").first() as any).billed || 0)).toBe(0);
+    const row = await db().prepare("SELECT status, reversal_reason, reversed_by_name, exception FROM billing_invoices WHERE id=?").bind(c.id).first() as any;
+    expect(row.status).toBe("CorrectionRequired");
+    expect(row.reversal_reason).toBe("client disputed amount");
+    expect(row.exception).toBe("Correction Required");
+    // Re-record the corrected invoice → finalised again, DC re-billed, reversal state cleared.
+    const re = await (await post(`/api/billing/invoices/${c.id}/record`, { invoice_no: "INV-RV1B", invoice_date: TODAY, total_amount: 10000 }, finTok)).json() as any;
+    expect(re.status).toBe("Recorded");
+    expect((await db().prepare("SELECT billed FROM delivery_challans WHERE id='dc1'").first() as any).billed).toBe(1);
+    const after = await db().prepare("SELECT exception, reversal_reason FROM billing_invoices WHERE id=?").bind(c.id).first() as any;
+    expect(after.exception == null).toBe(true);
+    expect(after.reversal_reason == null).toBe(true);
   });
 });

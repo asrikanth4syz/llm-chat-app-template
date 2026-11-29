@@ -2654,9 +2654,15 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   if (customer) { where.push("z.customer_id = ?"); binds.push(customer); }
   if (month) { where.push("z.ym = ?"); binds.push(month); }
   if (q) { where.push("(LOWER(z.dc_number) LIKE ? OR LOWER(z.customer_name) LIKE ? OR LOWER(z.invoice_numbers) LIKE ?)"); binds.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+  // The display name comes from the SmartPantry client record: match the Zoho contact
+  // id first, then fall back to the legal name (clients.name) for clients that were
+  // never linked by Zoho id. This keeps the column populated across the board.
   const sql = `SELECT z.zoho_dc_id,z.dc_number,z.dc_date,z.ym,z.customer_id,z.customer_name,z.line_count,z.qty_count,z.invoiced_status,z.invoice_numbers,z.total,z.currency_code,z.detail_ok,z.category,
-                 c.display_name AS client_display_name
-               FROM zoho_delivery_challans z LEFT JOIN clients c ON c.zoho_contact_id = z.customer_id
+                 COALESCE(
+                   (SELECT c1.display_name FROM clients c1 WHERE c1.zoho_contact_id = z.customer_id AND COALESCE(c1.display_name,'') <> '' LIMIT 1),
+                   (SELECT c2.display_name FROM clients c2 WHERE LOWER(c2.name) = LOWER(z.customer_name) AND COALESCE(c2.display_name,'') <> '' LIMIT 1)
+                 ) AS client_display_name
+               FROM zoho_delivery_challans z
                ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
                ORDER BY z.dc_date DESC, z.dc_number DESC LIMIT 1000`;
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
@@ -7382,6 +7388,7 @@ export default {
       if (path.match(/^\/api\/billing\/invoices\/[^/]+$/)        && method==="GET")  return handleGetBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/record$/)&& method==="POST") return handleRecordBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/verify$/)&& method==="POST") return handleVerifyBillingInvoice(request,env,path);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/reverse$/)&& method==="POST") return handleReverseBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/submission$/)&& method==="POST") return handleBillingSubmission(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/cancel$/)&& method==="POST") return handleCancelBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/clients\/[^/]+\/config$/) && method==="GET")  return handleGetBillingConfig(request,env,path);
@@ -13476,7 +13483,7 @@ async function ensureBillingSchema(env: Env): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_billcycle_rule ON billing_cycles (rule_id, period_start)`,
   ];
   for (const s of stmts) await env.DB.prepare(s).run().catch(() => {});
-  for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT", "ack_reference TEXT", "ack_date TEXT", "variance_reason TEXT", "verified_by TEXT", "verified_by_name TEXT", "verified_at TEXT"])
+  for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT", "ack_reference TEXT", "ack_date TEXT", "variance_reason TEXT", "verified_by TEXT", "verified_by_name TEXT", "verified_at TEXT", "reversed_by TEXT", "reversed_by_name TEXT", "reversed_at TEXT", "reversal_reason TEXT"])
     await env.DB.prepare(`ALTER TABLE billing_invoices ADD COLUMN ${c}`).run().catch(() => {});
   await env.DB.prepare("ALTER TABLE billing_configs ADD COLUMN verify_required INTEGER NOT NULL DEFAULT 0").run().catch(() => {});
   _billingReady = true;
@@ -13750,7 +13757,9 @@ async function handleRecordBillingInvoice(request: Request, env: Env, path: stri
     if (String(inv.invoice_no || "") === invoiceNo) return json({ ok: true, status: "Recorded", idempotent: true });
     return json({ error: "This invoice is already recorded." }, 400);
   }
-  if (String(inv.status) !== "Draft") return json({ error: "Only a draft can be recorded." }, 400);
+  // Draft is the first pass; CorrectionRequired is the correction loop after a
+  // send-back (verification reject) or a reversal of a finalised invoice.
+  if (String(inv.status) !== "Draft" && String(inv.status) !== "CorrectionRequired") return json({ error: "Only a draft or an invoice under correction can be recorded." }, 400);
   if (!invoiceNo) return json({ error: "Invoice number is required." }, 400);
   if (!invoiceDate) return json({ error: "Invoice date is required." }, 400);
   const total = billMoney(Number(b.total_amount) || 0);
@@ -13801,6 +13810,7 @@ async function finaliseBillingInvoice(env: Env, user: JWTPayload, id: string,
     env.DB.prepare(
       `UPDATE billing_invoices SET status='Recorded', submission_status=?, lifecycle=?, invoice_no=?, invoice_date=?,
         taxable_amount=?, gst_amount=?, total_amount=?, variance_reason=COALESCE(?,variance_reason), remarks=COALESCE(?,remarks),
+        exception=NULL, reversal_reason=NULL,
         recorded_at=datetime('now'), updated_by=?, updated_at=datetime('now') WHERE id=?`
     ).bind(sub.status, lifecycle, f.invoiceNo, f.invoiceDate, f.taxable, f.gst, f.total, f.varianceReason || null, f.remarks, user.sub, id),
     ...dcIds.map((dcId) => env.DB.prepare("UPDATE delivery_challans SET billed=1, billed_at=datetime('now'), invoice_no=?, invoice_date=? WHERE id=?")
@@ -13834,13 +13844,46 @@ async function handleVerifyBillingInvoice(request: Request, env: Env, path: stri
   if (decision === "reject") {
     const comment = String(b.comment || "").trim();
     if (!comment) return json({ error: "A reason is required to send the invoice back." }, 400);
-    await env.DB.prepare("UPDATE billing_invoices SET status='Draft', lifecycle='Under Preparation', verified_by=?, verified_by_name=?, verified_at=datetime('now'), remarks=?, updated_by=?, updated_at=datetime('now') WHERE id=?")
-      .bind(user!.sub, user!.name, comment, user!.sub, id).run();
+    // Send-back goes to the correction loop (Correction Required), not a fresh draft,
+    // so the owner can see it was returned and why, then re-record it.
+    await env.DB.prepare("UPDATE billing_invoices SET status='CorrectionRequired', lifecycle='Correction Required', exception='Correction Required', reversal_reason=?, verified_by=?, verified_by_name=?, verified_at=datetime('now'), remarks=?, updated_by=?, updated_at=datetime('now') WHERE id=?")
+      .bind(comment, user!.sub, user!.name, comment, user!.sub, id).run();
     await audit(env, user, "BILLING_VERIFY_REJECT", "billing_invoice", id, undefined, comment.slice(0, 80));
     if (inv.owner) await pushNotification(env, null, `Invoice ${inv.invoice_no} sent back for correction: ${comment.slice(0, 100)}`, String(inv.owner)).catch(() => {});
-    return json({ ok: true, status: "Draft" });
+    return json({ ok: true, status: "CorrectionRequired" });
   }
   return json({ error: "decision must be approve or reject." }, 400);
+}
+
+// POST /api/billing/invoices/:id/reverse { reason } — manager reverses a finalised
+// (Recorded) invoice: its DCs are un-billed and released, and the invoice drops into
+// the correction loop (Correction Required) so the owner can fix and re-record it.
+async function handleReverseBillingInvoice(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBillingManager(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const id = path.split("/")[4];
+  const b = await request.json().catch(() => ({})) as { reason?: string };
+  const reason = String(b.reason || "").trim();
+  if (!reason) return json({ error: "A reason is required to reverse an invoice." }, 400);
+  const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!inv) return json({ error: "Invoice not found" }, 404);
+  if (String(inv.status) !== "Recorded") return json({ error: "Only a recorded (finalised) invoice can be reversed." }, 400);
+  const { results: dcRows } = await env.DB.prepare("SELECT dc_id FROM billing_invoice_dcs WHERE invoice_id=?").bind(id).all();
+  const dcIds = (dcRows as Array<{ dc_id: string }>).map((r) => r.dc_id);
+  await env.DB.batch([
+    // Release the DCs so they can be re-billed on the corrected invoice. The links stay,
+    // so re-recording re-bills the same DC set unless the owner edits it.
+    ...dcIds.map((dcId) => env.DB.prepare("UPDATE delivery_challans SET billed=0, billed_at=NULL, invoice_no=NULL, invoice_date=NULL WHERE id=?").bind(dcId)),
+    env.DB.prepare(
+      `UPDATE billing_invoices SET status='CorrectionRequired', lifecycle='Correction Required', exception='Correction Required',
+        submission_status='Not Ready', submitted_date=NULL, email_date=NULL, portal_date=NULL, hardcopy_date=NULL,
+        ack_reference=NULL, ack_date=NULL, reversal_reason=?, reversed_by=?, reversed_by_name=?, reversed_at=datetime('now'),
+        updated_by=?, updated_at=datetime('now') WHERE id=?`
+    ).bind(reason, user!.sub, user!.name, user!.sub, id),
+  ]);
+  await audit(env, user, "BILLING_INVOICE_REVERSE", "billing_invoice", id, String(inv.invoice_no || ""), `${reason.slice(0, 80)} · ${dcIds.length} DCs released`);
+  if (inv.owner) await pushNotification(env, null, `Invoice ${inv.invoice_no} was reversed for correction: ${reason.slice(0, 100)}`, String(inv.owner)).catch(() => {});
+  return json({ ok: true, status: "CorrectionRequired", released_dcs: dcIds.length });
 }
 
 // POST /api/billing/invoices/:id/submission — record submission channel dates.

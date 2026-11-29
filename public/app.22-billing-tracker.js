@@ -294,8 +294,8 @@ function btSubBadge(s) {
   return `<span class="badge" style="background:var(--bg);border:1px solid var(--border);color:${map[s] || 'var(--text-muted)'}">${h(s || '—')}</span>`;
 }
 function btStatusBadge(s) {
-  const map = { Draft: 'var(--text-muted)', PendingVerification: '#B5731A', Recorded: 'var(--success)', Cancelled: 'var(--danger)' };
-  const label = s === 'PendingVerification' ? 'Pending verification' : s;
+  const map = { Draft: 'var(--text-muted)', PendingVerification: '#B5731A', CorrectionRequired: 'var(--danger)', Recorded: 'var(--success)', Cancelled: 'var(--danger)' };
+  const label = s === 'PendingVerification' ? 'Pending verification' : s === 'CorrectionRequired' ? 'Correction required' : s;
   return `<span class="badge" style="background:var(--bg);border:1px solid var(--border);color:${map[s] || 'var(--text-muted)'}">${h(label)}</span>`;
 }
 // ── Excel-style invoice register (FR-004) ─────────────────────────────────────
@@ -473,7 +473,8 @@ function btDrawerRender() {
 function btDrawerTab(tab) { APP._bt.drawer.tab = tab; btDrawerRender(); }
 function btDrawerTabHtml() {
   const i = APP._bt.drawer.inv, tab = APP._bt.drawer.tab;
-  const isDraft = i.status === 'Draft', isRec = i.status === 'Recorded';
+  const isDraft = i.status === 'Draft', isRec = i.status === 'Recorded', isCorr = i.status === 'CorrectionRequired';
+  const isEditable = isDraft || isCorr;
   const kv = (k, v) => `<div style="display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid var(--border)"><span class="u-muted" style="font-size:.82rem">${k}</span><span style="font-size:.84rem;text-align:right">${v}</span></div>`;
   if (tab === 'details') return `
     ${kv('Company', clientLabel(i.client_name, i.client_display_name))}
@@ -492,7 +493,7 @@ function btDrawerTabHtml() {
     return `<div class="table-wrap"><table class="table"><thead><tr><th>DC #</th><th class="u-right">Value</th></tr></thead>
       <tbody>${dcs.map(x => `<tr><td><b>${h(x.dc_number || x.dc_id)}</b></td><td class="u-right">${fmt(x.dc_value)}</td></tr>`).join('') || '<tr><td colspan="2" class="u-empty">No DCs yet</td></tr>'}</tbody>
       <tfoot><tr><td><b>Total</b></td><td class="u-right"><b>${fmt(i.allocated_value)}</b></td></tr></tfoot></table></div>
-      ${isDraft && btCanWrite() ? `<div style="margin-top:10px;display:flex;gap:8px"><button class="btn btn-sm btn-secondary" ${dataAct('btAddDcsForm', i.id, i.client_id)}>＋ Add DCs</button></div>` : ''}`;
+      ${isEditable && btCanWrite() ? `<div style="margin-top:10px;display:flex;gap:8px"><button class="btn btn-sm btn-secondary" ${dataAct('btAddDcsForm', i.id, i.client_id)}>＋ Add DCs</button></div>` : ''}`;
   }
   if (tab === 'invoice') {
     const varLine = t => Math.abs(Number(t || 0) - Number(i.allocated_value || 0)) > 0.5 && Number(i.allocated_value || 0) > 0
@@ -508,19 +509,26 @@ function btDrawerTabHtml() {
              <div style="display:flex;gap:8px"><button class="btn btn-primary" ${dataAct('btVerify', i.id, 'approve')}>Verify &amp; finalise</button><button class="btn btn-secondary" ${dataAct('btVerifyReject', i.id)}>Send back</button></div></div>`
           : `<div class="u-muted" style="font-size:.84rem;margin-top:10px">Submitted for verification — an Accounts Manager will finalise it.</div>`);
       }
-      return summary;
+      // Recorded (finalised): a manager can reverse it back into the correction loop,
+      // which releases its DCs for re-billing.
+      return summary + (btIsManager()
+        ? `<div class="card" style="margin-top:12px;border-color:var(--danger)"><div class="u-subtiny" style="margin-bottom:6px;color:var(--danger);font-weight:700">Correction</div>
+           <p class="u-muted" style="font-size:.8rem;margin:0 0 8px">Reversing un-bills this invoice's DCs and sends it back for correction.</p>
+           <button class="btn btn-sm btn-danger" ${dataAct('btReverse', i.id)}>↩ Reverse invoice</button></div>`
+        : '');
     }
     if (!btCanWrite()) return `<p class="u-muted" style="font-size:.85rem">This invoice is not yet recorded. You have read-only billing access.</p>`;
     const alloc = Number(i.allocated_value || 0);
-    return `<p class="u-muted" style="font-size:.85rem">Enter the actual invoice from your accounting system. Allocated DC value: <b>${fmt(alloc)}</b>.</p>
+    return `${isCorr ? `<div class="card" style="margin-bottom:10px;border-color:var(--danger)"><div class="u-subtiny" style="color:var(--danger);font-weight:700;margin-bottom:4px">${i.reversed_at ? 'Reversed for correction' : 'Sent back for correction'}</div><div style="font-size:.84rem">${h(i.reversal_reason || 'Correct and re-record this invoice.')}</div>${i.reversed_by_name ? `<div class="u-subtiny" style="margin-top:4px">by ${h(i.reversed_by_name)}</div>` : ''}</div>` : ''}
+      <p class="u-muted" style="font-size:.85rem">Enter the actual invoice from your accounting system. Allocated DC value: <b>${fmt(alloc)}</b>.</p>
       <div class="form-group"><label>Invoice number <span style="color:var(--danger)">*</span></label><input type="text" id="ri-no" value="${h(i.invoice_no || '')}" placeholder="e.g. INV-2026-0142"></div>
       <div class="form-group"><label>Invoice date <span style="color:var(--danger)">*</span></label><input type="date" id="ri-date" value="${i.invoice_date || new Date().toISOString().slice(0, 10)}"></div>
       <div style="display:flex;gap:10px"><div class="form-group" style="flex:1"><label>Taxable</label><input type="number" id="ri-tax" step="0.01" value="${i.taxable_amount != null ? i.taxable_amount : ''}" oninput="btRecalc()"></div>
         <div class="form-group" style="flex:1"><label>GST</label><input type="number" id="ri-gst" step="0.01" value="${i.gst_amount != null ? i.gst_amount : ''}" oninput="btRecalc()"></div></div>
       <div class="form-group"><label>Amount with tax <span style="color:var(--danger)">*</span></label><input type="number" id="ri-total" step="0.01" value="${i.total_amount != null ? i.total_amount : ''}" oninput="btVarCheck()"></div>
       <div class="form-group" id="ri-var-wrap" style="display:none"><label>Reason for the difference <span style="color:var(--danger)">*</span></label><input type="text" id="ri-var" value="${h(i.variance_reason || '')}" placeholder="Why the invoice differs from the DC value"></div>
-      <div style="display:flex;gap:8px"><button class="btn btn-primary" ${dataAct('btRecordSubmit', i.id)} ${(i.dcs || []).length ? '' : 'disabled title="Add a DC first"'}>${Number(i.req_email) || Number(i.req_portal) || Number(i.req_hardcopy) ? 'Record invoice' : 'Record invoice'}</button>
-        <button class="btn btn-secondary" ${dataAct('btCancelInvoice', i.id)}>Cancel draft</button></div>`;
+      <div style="display:flex;gap:8px"><button class="btn btn-primary" ${dataAct('btRecordSubmit', i.id)} ${(i.dcs || []).length ? '' : 'disabled title="Add a DC first"'}>${isCorr ? 'Re-record invoice' : 'Record invoice'}</button>
+        <button class="btn btn-secondary" ${dataAct('btCancelInvoice', i.id)}>${isCorr ? 'Cancel invoice' : 'Cancel draft'}</button></div>`;
   }
   if (tab === 'submission') {
     if (!isRec) return `<p class="u-muted" style="font-size:.85rem">Submission opens once the invoice is recorded.</p>`;
@@ -599,6 +607,18 @@ async function btRecordSubmit(id) {
 async function btVerify(id, decision) {
   const r = await api(`/billing/invoices/${id}/verify`, { method: 'POST', body: JSON.stringify({ decision }) });
   if (!r) return; showToast('Invoice verified & finalised.'); if (APP._bt.drawer) APP._bt.drawer.tab = 'submission'; btDrawerReload();
+}
+function btReverse(id) {
+  openModal('Reverse invoice',
+    `<p class="u-muted" style="font-size:.84rem;margin:0 0 10px">This un-bills the invoice's delivery challans and moves it to <b>Correction required</b>, where it can be fixed and re-recorded. The owner is notified.</p>
+     <div class="form-group"><label>Reason <span style="color:var(--danger)">*</span></label><textarea id="rv-r" rows="2" placeholder="Why is this invoice being reversed?"></textarea></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-danger" ${dataAct('btReverseSubmit', id)}>Reverse invoice</button>`);
+}
+async function btReverseSubmit(id) {
+  const reason = (document.getElementById('rv-r')?.value || '').trim();
+  if (!reason) { showToast('A reason is required', 'error'); return; }
+  const r = await api(`/billing/invoices/${id}/reverse`, { method: 'POST', body: JSON.stringify({ reason }) });
+  if (!r) return; closeModal(); showToast(`Invoice reversed — ${r.released_dcs || 0} DC${(r.released_dcs === 1) ? '' : 's'} released for correction.`); if (APP._bt.drawer) APP._bt.drawer.tab = 'invoice'; btDrawerReload();
 }
 function btVerifyReject(id) {
   openModal('Send invoice back',
