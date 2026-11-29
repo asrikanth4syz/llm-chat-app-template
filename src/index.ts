@@ -2204,6 +2204,8 @@ async function ensureZohoDCTable(env: Env): Promise<void> {
   // which client location the delivery is for.
   await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN ship_address TEXT").run().catch(() => {});
   await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN ship_address_id TEXT").run().catch(() => {});
+  // Manual product-category classification of a Zoho DC (Pantry / Stationary / ...).
+  await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN category TEXT").run().catch(() => {});
   _zdcReady = true;
 }
 
@@ -2649,12 +2651,14 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   const month = (url.searchParams.get("month") || "").trim();
   const q = (url.searchParams.get("q") || "").trim().toLowerCase();
   const where: string[] = []; const binds: unknown[] = [];
-  if (customer) { where.push("customer_id = ?"); binds.push(customer); }
-  if (month) { where.push("ym = ?"); binds.push(month); }
-  if (q) { where.push("(LOWER(dc_number) LIKE ? OR LOWER(customer_name) LIKE ? OR LOWER(invoice_numbers) LIKE ?)"); binds.push(`%${q}%`, `%${q}%`, `%${q}%`); }
-  const sql = `SELECT zoho_dc_id,dc_number,dc_date,ym,customer_id,customer_name,line_count,qty_count,invoiced_status,invoice_numbers,total,currency_code,detail_ok
-               FROM zoho_delivery_challans ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-               ORDER BY dc_date DESC, dc_number DESC LIMIT 1000`;
+  if (customer) { where.push("z.customer_id = ?"); binds.push(customer); }
+  if (month) { where.push("z.ym = ?"); binds.push(month); }
+  if (q) { where.push("(LOWER(z.dc_number) LIKE ? OR LOWER(z.customer_name) LIKE ? OR LOWER(z.invoice_numbers) LIKE ?)"); binds.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+  const sql = `SELECT z.zoho_dc_id,z.dc_number,z.dc_date,z.ym,z.customer_id,z.customer_name,z.line_count,z.qty_count,z.invoiced_status,z.invoice_numbers,z.total,z.currency_code,z.detail_ok,z.category,
+                 c.display_name AS client_display_name
+               FROM zoho_delivery_challans z LEFT JOIN clients c ON c.zoho_contact_id = z.customer_id
+               ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+               ORDER BY z.dc_date DESC, z.dc_number DESC LIMIT 1000`;
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
   const rows: Record<string, unknown>[] = (results as Record<string, unknown>[]).map((rw) => ({
     ...rw,
@@ -2735,6 +2739,24 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
     health,
     count: rows.length,
   });
+}
+
+const ZOHO_DC_CATEGORIES = ["Pantry", "Stationary", "Water", "Fruit", "Detox"];
+// POST /api/integrations/zoho-inventory/delivery-challans/category { zoho_dc_id, category }
+async function handleSetZohoDCCategory(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (!FIN_FULL_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureZohoDCTable(env);
+  const b = await request.json().catch(() => ({})) as { zoho_dc_id?: string; category?: string };
+  const id = String(b.zoho_dc_id || "");
+  const cat = String(b.category || "").trim();
+  if (!id) return json({ error: "zoho_dc_id is required" }, 400);
+  if (cat && !ZOHO_DC_CATEGORIES.includes(cat)) return json({ error: "Unknown category" }, 400);
+  const exists = await env.DB.prepare("SELECT zoho_dc_id FROM zoho_delivery_challans WHERE zoho_dc_id=?").bind(id).first();
+  if (!exists) return json({ error: "Delivery challan not found" }, 404);
+  await env.DB.prepare("UPDATE zoho_delivery_challans SET category=? WHERE zoho_dc_id=?").bind(cat || null, id).run();
+  await audit(env, user, "ZOHO_DC_CATEGORY", "zoho_delivery_challan", id, undefined, cat || "(cleared)");
+  return json({ ok: true, category: cat || null });
 }
 
 // POST /api/integrations/zoho-inventory/delivery-challans/sync — pull from Zoho now.
@@ -7359,6 +7381,7 @@ export default {
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/history$/)&& method==="GET")  return handleBillingInvoiceHistory(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+$/)        && method==="GET")  return handleGetBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/record$/)&& method==="POST") return handleRecordBillingInvoice(request,env,path);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/verify$/)&& method==="POST") return handleVerifyBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/submission$/)&& method==="POST") return handleBillingSubmission(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/cancel$/)&& method==="POST") return handleCancelBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/clients\/[^/]+\/config$/) && method==="GET")  return handleGetBillingConfig(request,env,path);
@@ -7462,6 +7485,7 @@ export default {
       // Zoho Delivery Challans — read-only finance register (Billing & Finance).
       if (path==="/api/integrations/zoho-inventory/delivery-challans"      && method==="GET")  return handleZohoDCList(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/sync" && method==="POST") return handleZohoDCSync(request,env,ctx);
+      if (path==="/api/integrations/zoho-inventory/delivery-challans/category" && method==="POST") return handleSetZohoDCCategory(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/detail-now" && method==="POST") return handleZohoDCDetailNow(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/webhook"        && method==="POST") return handleZohoDCWebhook(request,env,ctx);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/webhook-info"   && method==="GET")  return handleZohoDCWebhookInfo(request,env);
@@ -13452,8 +13476,9 @@ async function ensureBillingSchema(env: Env): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_billcycle_rule ON billing_cycles (rule_id, period_start)`,
   ];
   for (const s of stmts) await env.DB.prepare(s).run().catch(() => {});
-  for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT", "ack_reference TEXT", "ack_date TEXT"])
+  for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT", "ack_reference TEXT", "ack_date TEXT", "variance_reason TEXT", "verified_by TEXT", "verified_by_name TEXT", "verified_at TEXT"])
     await env.DB.prepare(`ALTER TABLE billing_invoices ADD COLUMN ${c}`).run().catch(() => {});
+  await env.DB.prepare("ALTER TABLE billing_configs ADD COLUMN verify_required INTEGER NOT NULL DEFAULT 0").run().catch(() => {});
   _billingReady = true;
 }
 
@@ -13498,7 +13523,7 @@ async function getBillingConfigRow(env: Env, clientId: string): Promise<Record<s
     await env.DB.prepare("INSERT OR IGNORE INTO billing_configs (client_id) VALUES (?)").bind(clientId).run();
     c = await env.DB.prepare("SELECT * FROM billing_configs WHERE client_id=?").bind(clientId).first() as Record<string, unknown> | null;
   }
-  return c || { client_id: clientId, frequency: "Monthly", invoice_target_days: 2, submission_target_days: 5, req_email: 1, req_portal: 0, req_hardcopy: 0, active: 1 };
+  return c || { client_id: clientId, frequency: "Monthly", invoice_target_days: 2, submission_target_days: 5, req_email: 1, req_portal: 0, req_hardcopy: 0, verify_required: 0, active: 1 };
 }
 async function clientNameFor(env: Env, clientId: string): Promise<string> {
   const c = await env.DB.prepare("SELECT name FROM clients WHERE id=?").bind(clientId).first() as { name?: string } | null;
@@ -13523,6 +13548,7 @@ async function handlePutBillingConfig(request: Request, env: Env, path: string):
   if (b.req_email !== undefined) { fields.push("req_email=?"); vals.push(b.req_email ? 1 : 0); }
   if (b.req_portal !== undefined) { fields.push("req_portal=?"); vals.push(b.req_portal ? 1 : 0); }
   if (b.req_hardcopy !== undefined) { fields.push("req_hardcopy=?"); vals.push(b.req_hardcopy ? 1 : 0); }
+  if (b.verify_required !== undefined) { fields.push("verify_required=?"); vals.push(b.verify_required ? 1 : 0); }
   if (b.active !== undefined) { fields.push("active=?"); vals.push(b.active ? 1 : 0); }
   if (fields.length) {
     fields.push("updated_at=datetime('now')");
@@ -13733,24 +13759,88 @@ async function handleRecordBillingInvoice(request: Request, env: Env, path: stri
   const dup = await env.DB.prepare("SELECT id FROM billing_invoices WHERE client_id=? AND invoice_no=? AND status!='Cancelled' AND id!=?")
     .bind(inv.client_id, invoiceNo, id).first();
   if (dup) return json({ error: `Invoice number ${invoiceNo} is already recorded for this client.` }, 409);
+  // Variance control: a recorded total that differs from the allocated DC value
+  // (beyond a small tolerance) must carry a reason. Skipped when there's no DC
+  // value basis (e.g. ad-hoc DCs with no linked order value).
+  const allocated = billMoney(Number(inv.allocated_value || 0));
+  const variance = billMoney(Math.abs(total - allocated));
+  const tolerance = Math.max(1, billMoney(allocated * 0.005));
+  const varianceReason = String(b.variance_reason || "").trim();
+  if (allocated > 0 && variance > tolerance && !varianceReason) {
+    return json({ error: `This invoice differs from the allocated DC value (${allocated}) by ${variance}. Add a reason to record it.`, variance, allocated, needs_variance_reason: true }, 400);
+  }
+  // Verification gate: when the client requires it, recording parks the invoice as
+  // Pending Verification — DCs are not billed until a manager verifies.
+  const cfg = await getBillingConfigRow(env, String(inv.client_id));
+  const taxable = billMoney(Number(b.taxable_amount) || 0);
+  const gst = billMoney(Number(b.gst_amount) || 0);
+  const remarks = b.remarks != null ? String(b.remarks) : null;
+  if (Number(cfg.verify_required)) {
+    await env.DB.prepare(
+      `UPDATE billing_invoices SET status='PendingVerification', lifecycle='Pending Verification', invoice_no=?, invoice_date=?,
+        taxable_amount=?, gst_amount=?, total_amount=?, variance_reason=?, remarks=COALESCE(?,remarks), updated_by=?, updated_at=datetime('now') WHERE id=?`
+    ).bind(invoiceNo, invoiceDate, taxable, gst, total, varianceReason || null, remarks, user!.sub, id).run();
+    await audit(env, user, "BILLING_INVOICE_FOR_VERIFY", "billing_invoice", id, undefined, `${invoiceNo} · ₹${Math.round(total)}`);
+    await pushNotification(env, "finance_admin", `Invoice ${invoiceNo} is awaiting verification`, null).catch(() => {});
+    return json({ ok: true, status: "PendingVerification", variance });
+  }
+  const sub = await finaliseBillingInvoice(env, user!, id, { invoiceNo, invoiceDate, taxable, gst, total, varianceReason, remarks, inv });
+  return json({ ok: true, status: "Recorded", submission_status: sub, variance });
+}
+
+// Finalise a recorded/verified invoice: set the fields, mark its DCs billed, audit.
+// Returns the derived submission status.
+async function finaliseBillingInvoice(env: Env, user: JWTPayload, id: string,
+  f: { invoiceNo: string; invoiceDate: string; taxable: number; gst: number; total: number; varianceReason: string; remarks: string | null; inv: Record<string, unknown> }): Promise<string> {
   const { results: dcRows } = await env.DB.prepare("SELECT dc_id FROM billing_invoice_dcs WHERE invoice_id=?").bind(id).all();
   const dcIds = (dcRows as Array<{ dc_id: string }>).map((r) => r.dc_id);
-  const req = { email: !!Number(inv.req_email), portal: !!Number(inv.req_portal), hardcopy: !!Number(inv.req_hardcopy) };
+  const req = { email: !!Number(f.inv.req_email), portal: !!Number(f.inv.req_portal), hardcopy: !!Number(f.inv.req_hardcopy) };
   const sub = deriveSubmission(true, req, {});
   const lifecycle = (req.email || req.portal || req.hardcopy) ? "Pending Submission" : "Invoice Generated";
-  const stmts = [
+  await env.DB.batch([
     env.DB.prepare(
       `UPDATE billing_invoices SET status='Recorded', submission_status=?, lifecycle=?, invoice_no=?, invoice_date=?,
-        taxable_amount=?, gst_amount=?, total_amount=?, remarks=COALESCE(?,remarks), recorded_at=datetime('now'),
-        updated_by=?, updated_at=datetime('now') WHERE id=?`
-    ).bind(sub.status, lifecycle, invoiceNo, invoiceDate, billMoney(Number(b.taxable_amount) || 0), billMoney(Number(b.gst_amount) || 0),
-      total, b.remarks != null ? String(b.remarks) : null, user!.sub, id),
+        taxable_amount=?, gst_amount=?, total_amount=?, variance_reason=COALESCE(?,variance_reason), remarks=COALESCE(?,remarks),
+        recorded_at=datetime('now'), updated_by=?, updated_at=datetime('now') WHERE id=?`
+    ).bind(sub.status, lifecycle, f.invoiceNo, f.invoiceDate, f.taxable, f.gst, f.total, f.varianceReason || null, f.remarks, user.sub, id),
     ...dcIds.map((dcId) => env.DB.prepare("UPDATE delivery_challans SET billed=1, billed_at=datetime('now'), invoice_no=?, invoice_date=? WHERE id=?")
-      .bind(invoiceNo, invoiceDate, dcId)),
-  ];
-  await env.DB.batch(stmts);
-  await audit(env, user, "BILLING_INVOICE_RECORD", "billing_invoice", id, undefined, `${invoiceNo} · ₹${Math.round(total)} · ${dcIds.length} DCs`);
-  return json({ ok: true, status: "Recorded", submission_status: sub.status, variance: billMoney(Math.abs(total - Number(inv.allocated_value || 0))) });
+      .bind(f.invoiceNo, f.invoiceDate, dcId)),
+  ]);
+  await audit(env, user, "BILLING_INVOICE_RECORD", "billing_invoice", id, undefined, `${f.invoiceNo} · ₹${Math.round(f.total)} · ${dcIds.length} DCs`);
+  return sub.status;
+}
+
+// POST /api/billing/invoices/:id/verify { decision: approve|reject, comment } — manager finalises or sends back.
+async function handleVerifyBillingInvoice(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBillingManager(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const id = path.split("/")[4];
+  const b = await request.json().catch(() => ({})) as { decision?: string; comment?: string };
+  const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!inv) return json({ error: "Invoice not found" }, 404);
+  if (String(inv.status) !== "PendingVerification") return json({ error: "This invoice is not awaiting verification." }, 400);
+  const decision = String(b.decision || "");
+  if (decision === "approve") {
+    const sub = await finaliseBillingInvoice(env, user!, id, {
+      invoiceNo: String(inv.invoice_no || ""), invoiceDate: String(inv.invoice_date || ""),
+      taxable: billMoney(Number(inv.taxable_amount || 0)), gst: billMoney(Number(inv.gst_amount || 0)),
+      total: billMoney(Number(inv.total_amount || 0)), varianceReason: String(inv.variance_reason || ""), remarks: null, inv,
+    });
+    await env.DB.prepare("UPDATE billing_invoices SET verified_by=?, verified_by_name=?, verified_at=datetime('now') WHERE id=?").bind(user!.sub, user!.name, id).run();
+    await audit(env, user, "BILLING_VERIFY_APPROVE", "billing_invoice", id, undefined, String(inv.invoice_no || ""));
+    if (inv.owner) await pushNotification(env, null, `Invoice ${inv.invoice_no} was verified and finalised`, String(inv.owner)).catch(() => {});
+    return json({ ok: true, status: "Recorded", submission_status: sub });
+  }
+  if (decision === "reject") {
+    const comment = String(b.comment || "").trim();
+    if (!comment) return json({ error: "A reason is required to send the invoice back." }, 400);
+    await env.DB.prepare("UPDATE billing_invoices SET status='Draft', lifecycle='Under Preparation', verified_by=?, verified_by_name=?, verified_at=datetime('now'), remarks=?, updated_by=?, updated_at=datetime('now') WHERE id=?")
+      .bind(user!.sub, user!.name, comment, user!.sub, id).run();
+    await audit(env, user, "BILLING_VERIFY_REJECT", "billing_invoice", id, undefined, comment.slice(0, 80));
+    if (inv.owner) await pushNotification(env, null, `Invoice ${inv.invoice_no} sent back for correction: ${comment.slice(0, 100)}`, String(inv.owner)).catch(() => {});
+    return json({ ok: true, status: "Draft" });
+  }
+  return json({ error: "decision must be approve or reject." }, 400);
 }
 
 // POST /api/billing/invoices/:id/submission — record submission channel dates.

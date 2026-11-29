@@ -342,3 +342,41 @@ describe("acknowledgement + category (phase 2)", () => {
     expect("client_gstin" in det).toBe(true);
   });
 });
+
+describe("verification gate + variance block (phase 2)", () => {
+  it("records require a reason when the total differs from the allocated DC value", async () => {
+    const pid = await currentPeriodId();
+    const c = await (await post("/api/billing/invoices", { client_id: "cCh", period_id: pid, dc_ids: ["dc1"] }, finTok)).json() as any; // allocated 10000
+    const bad = await post(`/api/billing/invoices/${c.id}/record`, { invoice_no: "INV-V1", invoice_date: TODAY, total_amount: 12000 }, finTok);
+    expect(bad.status).toBe(400);
+    expect((await bad.json() as any).needs_variance_reason).toBe(true);
+    const ok = await post(`/api/billing/invoices/${c.id}/record`, { invoice_no: "INV-V1", invoice_date: TODAY, total_amount: 12000, variance_reason: "agreed price revision" }, finTok);
+    expect(ok.status).toBe(200);
+    expect((await ok.json() as any).status).toBe("Recorded");
+    expect((await db().prepare("SELECT variance_reason FROM billing_invoices WHERE id=?").bind(c.id).first() as any).variance_reason).toBe("agreed price revision");
+  });
+  it("when verification is required, recording parks it and a manager must finalise; DCs bill only on approve", async () => {
+    await put("/api/billing/clients/cCh/config", { verify_required: true }, finTok);
+    const pid = await currentPeriodId();
+    const c = await (await post("/api/billing/invoices", { client_id: "cCh", period_id: pid, dc_ids: ["dc1"] }, finTok)).json() as any;
+    const rec = await (await post(`/api/billing/invoices/${c.id}/record`, { invoice_no: "INV-VR1", invoice_date: TODAY, total_amount: 10000 }, finTok)).json() as any;
+    expect(rec.status).toBe("PendingVerification");
+    expect(Number((await db().prepare("SELECT billed FROM delivery_challans WHERE id='dc1'").first() as any).billed || 0)).toBe(0); // not billed yet
+    expect((await post(`/api/billing/invoices/${c.id}/verify`, { decision: "approve" }, oaTok)).status).toBe(403); // ops_admin not a manager
+    const v = await post(`/api/billing/invoices/${c.id}/verify`, { decision: "approve" }, finTok);
+    expect(v.status).toBe(200);
+    expect((await db().prepare("SELECT status FROM billing_invoices WHERE id=?").bind(c.id).first() as any).status).toBe("Recorded");
+    expect((await db().prepare("SELECT billed FROM delivery_challans WHERE id='dc1'").first() as any).billed).toBe(1);
+  });
+  it("verification reject needs a reason and sends the invoice back to Draft without billing", async () => {
+    await put("/api/billing/clients/cCh/config", { verify_required: true }, finTok);
+    const pid = await currentPeriodId();
+    const c = await (await post("/api/billing/invoices", { client_id: "cCh", period_id: pid, dc_ids: ["dc1"] }, finTok)).json() as any;
+    await post(`/api/billing/invoices/${c.id}/record`, { invoice_no: "INV-VR2", invoice_date: TODAY, total_amount: 10000 }, finTok);
+    expect((await post(`/api/billing/invoices/${c.id}/verify`, { decision: "reject" }, finTok)).status).toBe(400); // reason required
+    const v = await post(`/api/billing/invoices/${c.id}/verify`, { decision: "reject", comment: "wrong PO" }, finTok);
+    expect(v.status).toBe(200);
+    expect((await db().prepare("SELECT status FROM billing_invoices WHERE id=?").bind(c.id).first() as any).status).toBe("Draft");
+    expect(Number((await db().prepare("SELECT billed FROM delivery_challans WHERE id='dc1'").first() as any).billed || 0)).toBe(0);
+  });
+});

@@ -1326,7 +1326,9 @@ const _ZDC = { data: null, cust: 'all', months: [], monthOpen: false, inv: 'all'
 const _ZDC_COLS = [
   { k: 'dc_number', label: 'DC number', cls: '', desc: false },
   { k: 'dc_date', label: 'DC date', cls: '', desc: true },
-  { k: 'customer_name', label: 'Billed to', cls: '', desc: false },
+  { k: 'customer_name', label: 'Billed to (legal)', cls: '', desc: false },
+  { k: 'client_display_name', label: 'Display name', cls: '', desc: false },
+  { k: 'category', label: 'Category', cls: '', desc: false },
   { k: 'line_count', label: 'Lines', cls: 'zdc-c', desc: true },
   { k: 'qty_count', label: 'Qty', cls: 'zdc-r', desc: true },
   { k: 'invoiced_status', label: 'Invoiced?', cls: '', desc: true },
@@ -1516,14 +1518,16 @@ function _zdcRenderTable() {
     return `<tr>
       <td data-label="DC number" class="zdc-dcno">${h(String(r.dc_number || ''))}</td>
       <td data-label="DC date" class="zdc-muted">${h(String(r.dc_date || ''))}</td>
-      <td data-label="Billed to" style="font-weight:600">${h(String(r.customer_name || ''))}</td>
+      <td data-label="Billed to (legal)" style="font-weight:600">${h(String(r.customer_name || ''))}</td>
+      <td data-label="Display name">${r.client_display_name ? h(String(r.client_display_name)) : '<span class="zdc-muted">—</span>'}</td>
+      <td data-label="Category">${_zdcCatSelect(r)}</td>
       <td data-label="Lines" class="zdc-c">${loaded ? Number(r.line_count || 0) : na}</td>
       <td data-label="Qty" class="zdc-r">${loaded ? Number(r.qty_count || 0).toLocaleString('en-IN') : na}</td>
       <td data-label="Invoiced?"><span class="zdc-pill ${im[1]}">${im[0]}</span></td>
       <td data-label="Invoice #">${loaded ? _zdcInvCell(r) : na}</td>
       <td data-label="Total" class="zdc-r zdc-total">${_zdcINR(r.total)}</td>
     </tr>`;
-  }).join('') : `<tr><td colspan="8" style="padding:28px;text-align:center;color:var(--muted,#64748b)">No delivery challans match these filters.</td></tr>`;
+  }).join('') : `<tr><td colspan="10" style="padding:28px;text-align:center;color:var(--muted,#64748b)">No delivery challans match these filters.</td></tr>`;
   const arrow = k => _ZDC.sort.col === k ? `<span class="zdc-arrow">${_ZDC.sort.dir === 'asc' ? '▲' : '▼'}</span>` : '';
   const thh = c => `<th class="zdc-sortable ${c.cls}${_ZDC.sort.col === c.k ? ' zdc-sorted' : ''}" ${dataAct('zdcSort', c.k)} title="Sort by ${c.label}">${c.label}${arrow(c.k)}</th>`;
   host.innerHTML = `<table class="zdc-tbl">
@@ -1564,6 +1568,18 @@ async function zdcLoadShown(auto) {
 }
 function zdcSearch(v) { _ZDC.q = v || ''; _zdcRenderTable(); }
 function zdcSetInv(k) { _ZDC.inv = k; _zdcPaint(); }
+const _ZDC_CATEGORIES = ['Pantry', 'Stationary', 'Water', 'Fruit', 'Detox'];
+function _zdcCatSelect(r) {
+  const cur = r.category || '';
+  const opts = ['<option value="">—</option>'].concat(_ZDC_CATEGORIES.map(c => `<option${cur === c ? ' selected' : ''}>${c}</option>`)).join('');
+  return `<select class="zdc-cat" onchange="zdcSetCat('${h(String(r.zoho_dc_id))}',this.value)" style="padding:4px 6px;border:1px solid var(--border,#d7dede);border-radius:6px;font-size:12px;background:var(--surface,#fff);color:inherit">${opts}</select>`;
+}
+async function zdcSetCat(id, val) {
+  const r = await api('/integrations/zoho-inventory/delivery-challans/category', { method: 'POST', body: JSON.stringify({ zoho_dc_id: id, category: val }) });
+  if (!r) return;
+  const row = (_ZDC.data.rows || []).find(x => x.zoho_dc_id === id); if (row) row.category = r.category || '';
+  showToast(val ? `Category set to ${val}.` : 'Category cleared.', 'success');
+}
 function zdcSort(col) {
   const s = _ZDC.sort;
   if (s.col === col) { s.dir = s.dir === 'asc' ? 'desc' : 'asc'; }

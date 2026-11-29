@@ -268,7 +268,9 @@ function btConfig() {
      <div class="form-group"><label>Required submission channels</label>
        <label style="display:block;font-weight:400;font-size:.86rem"><input type="checkbox" id="bc-email" ${Number(c.req_email) ? 'checked' : ''}> Email</label>
        <label style="display:block;font-weight:400;font-size:.86rem"><input type="checkbox" id="bc-portal" ${Number(c.req_portal) ? 'checked' : ''}> Portal</label>
-       <label style="display:block;font-weight:400;font-size:.86rem"><input type="checkbox" id="bc-hard" ${Number(c.req_hardcopy) ? 'checked' : ''}> Hard copy</label></div>`,
+       <label style="display:block;font-weight:400;font-size:.86rem"><input type="checkbox" id="bc-hard" ${Number(c.req_hardcopy) ? 'checked' : ''}> Hard copy</label></div>
+     <div class="form-group"><label>Verification</label>
+       <label style="display:block;font-weight:400;font-size:.86rem"><input type="checkbox" id="bc-verify" ${Number(c.verify_required) ? 'checked' : ''}> Require manager verification before an invoice is finalised</label></div>`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-primary" ${dataAct('btConfigSave')}>Save setup</button>`);
 }
 async function btConfigSave() {
@@ -280,6 +282,7 @@ async function btConfigSave() {
     req_email: document.getElementById('bc-email').checked,
     req_portal: document.getElementById('bc-portal').checked,
     req_hardcopy: document.getElementById('bc-hard').checked,
+    verify_required: document.getElementById('bc-verify').checked,
   };
   const r = await api(`/billing/clients/${APP._bt.clientId}/config`, { method: 'PUT', body: JSON.stringify(body) });
   if (!r) return; closeModal(); showToast('Billing setup saved.'); APP._bt.periodId = ''; btRender();
@@ -291,8 +294,9 @@ function btSubBadge(s) {
   return `<span class="badge" style="background:var(--bg);border:1px solid var(--border);color:${map[s] || 'var(--text-muted)'}">${h(s || '—')}</span>`;
 }
 function btStatusBadge(s) {
-  const map = { Draft: 'var(--text-muted)', Recorded: 'var(--success)', Cancelled: 'var(--danger)' };
-  return `<span class="badge" style="background:var(--bg);border:1px solid var(--border);color:${map[s] || 'var(--text-muted)'}">${h(s)}</span>`;
+  const map = { Draft: 'var(--text-muted)', PendingVerification: '#B5731A', Recorded: 'var(--success)', Cancelled: 'var(--danger)' };
+  const label = s === 'PendingVerification' ? 'Pending verification' : s;
+  return `<span class="badge" style="background:var(--bg);border:1px solid var(--border);color:${map[s] || 'var(--text-muted)'}">${h(label)}</span>`;
 }
 // ── Excel-style invoice register (FR-004) ─────────────────────────────────────
 const BT_FREQ_LABEL2 = { Weekly: 'Weekly', Fortnightly: 'Twice monthly', Monthly: 'Monthly', TwoMonthly: 'Every two months', Quarterly: 'Quarterly', AdHoc: 'Ad hoc' };
@@ -464,6 +468,7 @@ function btDrawerRender() {
       <span class="u-muted" style="font-size:.76rem;margin-left:auto">${(i.dcs || []).length} DC${(i.dcs || []).length === 1 ? '' : 's'} · est ${fmt(i.allocated_value)}${i.total_amount != null ? ' · actual ' + fmt(i.total_amount) : ''}</span></div>
     <div class="tabs2">${TABS.map(([k, l]) => `<button class="${d.tab === k ? 'on' : ''}" ${dataAct('btDrawerTab', k)}>${l}</button>`).join('')}</div>
     <div class="in" id="bt-drawer-in">${btDrawerTabHtml()}</div>`;
+  if (d.tab === 'invoice') btVarCheck();
 }
 function btDrawerTab(tab) { APP._bt.drawer.tab = tab; btDrawerRender(); }
 function btDrawerTabHtml() {
@@ -490,18 +495,31 @@ function btDrawerTabHtml() {
       ${isDraft && btCanWrite() ? `<div style="margin-top:10px;display:flex;gap:8px"><button class="btn btn-sm btn-secondary" ${dataAct('btAddDcsForm', i.id, i.client_id)}>＋ Add DCs</button></div>` : ''}`;
   }
   if (tab === 'invoice') {
-    if (isRec) return `<div style="font-size:.9rem;line-height:1.9">
-      ${kv('Invoice number', '<b>' + h(i.invoice_no) + '</b>')}${kv('Invoice date', fmtDate(i.invoice_date))}
-      ${kv('Taxable', fmt(i.taxable_amount))}${kv('GST', fmt(i.gst_amount))}${kv('Total (incl tax)', '<b>' + fmt(i.total_amount) + '</b>')}
-      ${Math.abs(Number(i.total_amount || 0) - Number(i.allocated_value || 0)) > 0.5 ? `<div style="color:var(--danger);font-size:.8rem;margin-top:6px">⚠ Differs from allocated DC value (${fmt(i.allocated_value)}) by ${fmt(Math.abs(Number(i.total_amount) - Number(i.allocated_value)))}</div>` : ''}</div>`;
+    const varLine = t => Math.abs(Number(t || 0) - Number(i.allocated_value || 0)) > 0.5 && Number(i.allocated_value || 0) > 0
+      ? `<div style="color:var(--danger);font-size:.8rem;margin-top:6px">⚠ Differs from allocated DC value (${fmt(i.allocated_value)}) by ${fmt(Math.abs(Number(t) - Number(i.allocated_value)))}${i.variance_reason ? ` — ${h(i.variance_reason)}` : ''}</div>` : '';
+    if (isRec || i.status === 'PendingVerification') {
+      const summary = `<div style="font-size:.9rem;line-height:1.9">
+        ${kv('Invoice number', '<b>' + h(i.invoice_no) + '</b>')}${kv('Invoice date', fmtDate(i.invoice_date))}
+        ${kv('Taxable', fmt(i.taxable_amount))}${kv('GST', fmt(i.gst_amount))}${kv('Total (incl tax)', '<b>' + fmt(i.total_amount) + '</b>')}
+        ${varLine(i.total_amount)}${i.verified_by_name ? kv('Verified by', h(i.verified_by_name)) : ''}</div>`;
+      if (i.status === 'PendingVerification') {
+        return summary + (btIsManager()
+          ? `<div class="card" style="margin-top:12px;border-color:var(--amber)"><div class="u-subtiny" style="margin-bottom:6px;color:var(--amber);font-weight:700">Awaiting your verification</div>
+             <div style="display:flex;gap:8px"><button class="btn btn-primary" ${dataAct('btVerify', i.id, 'approve')}>Verify &amp; finalise</button><button class="btn btn-secondary" ${dataAct('btVerifyReject', i.id)}>Send back</button></div></div>`
+          : `<div class="u-muted" style="font-size:.84rem;margin-top:10px">Submitted for verification — an Accounts Manager will finalise it.</div>`);
+      }
+      return summary;
+    }
     if (!btCanWrite()) return `<p class="u-muted" style="font-size:.85rem">This invoice is not yet recorded. You have read-only billing access.</p>`;
-    return `<p class="u-muted" style="font-size:.85rem">Enter the actual invoice from your accounting system. This marks the ${(i.dcs || []).length} DC${(i.dcs || []).length === 1 ? '' : 's'} as billed.</p>
-      <div class="form-group"><label>Invoice number <span style="color:var(--danger)">*</span></label><input type="text" id="ri-no" placeholder="e.g. INV-2026-0142"></div>
-      <div class="form-group"><label>Invoice date <span style="color:var(--danger)">*</span></label><input type="date" id="ri-date" value="${new Date().toISOString().slice(0, 10)}"></div>
-      <div style="display:flex;gap:10px"><div class="form-group" style="flex:1"><label>Taxable</label><input type="number" id="ri-tax" step="0.01" oninput="btRecalc()"></div>
-        <div class="form-group" style="flex:1"><label>GST</label><input type="number" id="ri-gst" step="0.01" oninput="btRecalc()"></div></div>
-      <div class="form-group"><label>Amount with tax <span style="color:var(--danger)">*</span></label><input type="number" id="ri-total" step="0.01"></div>
-      <div style="display:flex;gap:8px"><button class="btn btn-primary" ${dataAct('btRecordSubmit', i.id)} ${(i.dcs || []).length ? '' : 'disabled title="Add a DC first"'}>Record invoice</button>
+    const alloc = Number(i.allocated_value || 0);
+    return `<p class="u-muted" style="font-size:.85rem">Enter the actual invoice from your accounting system. Allocated DC value: <b>${fmt(alloc)}</b>.</p>
+      <div class="form-group"><label>Invoice number <span style="color:var(--danger)">*</span></label><input type="text" id="ri-no" value="${h(i.invoice_no || '')}" placeholder="e.g. INV-2026-0142"></div>
+      <div class="form-group"><label>Invoice date <span style="color:var(--danger)">*</span></label><input type="date" id="ri-date" value="${i.invoice_date || new Date().toISOString().slice(0, 10)}"></div>
+      <div style="display:flex;gap:10px"><div class="form-group" style="flex:1"><label>Taxable</label><input type="number" id="ri-tax" step="0.01" value="${i.taxable_amount != null ? i.taxable_amount : ''}" oninput="btRecalc()"></div>
+        <div class="form-group" style="flex:1"><label>GST</label><input type="number" id="ri-gst" step="0.01" value="${i.gst_amount != null ? i.gst_amount : ''}" oninput="btRecalc()"></div></div>
+      <div class="form-group"><label>Amount with tax <span style="color:var(--danger)">*</span></label><input type="number" id="ri-total" step="0.01" value="${i.total_amount != null ? i.total_amount : ''}" oninput="btVarCheck()"></div>
+      <div class="form-group" id="ri-var-wrap" style="display:none"><label>Reason for the difference <span style="color:var(--danger)">*</span></label><input type="text" id="ri-var" value="${h(i.variance_reason || '')}" placeholder="Why the invoice differs from the DC value"></div>
+      <div style="display:flex;gap:8px"><button class="btn btn-primary" ${dataAct('btRecordSubmit', i.id)} ${(i.dcs || []).length ? '' : 'disabled title="Add a DC first"'}>${Number(i.req_email) || Number(i.req_portal) || Number(i.req_hardcopy) ? 'Record invoice' : 'Record invoice'}</button>
         <button class="btn btn-secondary" ${dataAct('btCancelInvoice', i.id)}>Cancel draft</button></div>`;
   }
   if (tab === 'submission') {
@@ -548,6 +566,15 @@ function btRecalc() {
   const t = Number(document.getElementById('ri-tax')?.value) || 0;
   const g = Number(document.getElementById('ri-gst')?.value) || 0;
   const tot = document.getElementById('ri-total'); if (tot && (t || g)) tot.value = (Math.round((t + g) * 100) / 100);
+  btVarCheck();
+}
+// Show the variance-reason field when the recorded total differs from the allocated DC value.
+function btVarCheck() {
+  const wrap = document.getElementById('ri-var-wrap'); if (!wrap) return;
+  const alloc = Number(APP._bt.drawer?.inv?.allocated_value || 0);
+  const total = Number(document.getElementById('ri-total')?.value) || 0;
+  const tol = Math.max(1, alloc * 0.005);
+  wrap.style.display = (alloc > 0 && Math.abs(total - alloc) > tol) ? '' : 'none';
 }
 async function btRecordSubmit(id) {
   const invoice_no = (document.getElementById('ri-no')?.value || '').trim();
@@ -555,11 +582,34 @@ async function btRecordSubmit(id) {
   const taxable_amount = Number(document.getElementById('ri-tax')?.value) || 0;
   const gst_amount = Number(document.getElementById('ri-gst')?.value) || 0;
   const total_amount = Number(document.getElementById('ri-total')?.value) || 0;
+  const variance_reason = (document.getElementById('ri-var')?.value || '').trim();
   if (!invoice_no) { showToast('Invoice number is required', 'error'); return; }
   if (!invoice_date) { showToast('Invoice date is required', 'error'); return; }
   if (!(total_amount > 0)) { showToast('Amount with tax is required', 'error'); return; }
-  const r = await api(`/billing/invoices/${id}/record`, { method: 'POST', body: JSON.stringify({ invoice_no, invoice_date, taxable_amount, gst_amount, total_amount }) });
-  if (!r) return; showToast(`Invoice ${invoice_no} recorded — DCs billed.`); if (APP._bt.drawer) APP._bt.drawer.tab = 'submission'; btDrawerReload();
+  const alloc = Number(APP._bt.drawer?.inv?.allocated_value || 0);
+  if (alloc > 0 && Math.abs(total_amount - alloc) > Math.max(1, alloc * 0.005) && !variance_reason) {
+    btVarCheck(); showToast('This differs from the allocated DC value — add a reason', 'error'); return;
+  }
+  const r = await api(`/billing/invoices/${id}/record`, { method: 'POST', body: JSON.stringify({ invoice_no, invoice_date, taxable_amount, gst_amount, total_amount, variance_reason }) });
+  if (!r) return;
+  if (r.status === 'PendingVerification') { showToast('Submitted for verification.'); if (APP._bt.drawer) APP._bt.drawer.tab = 'invoice'; }
+  else { showToast(`Invoice ${invoice_no} recorded — DCs billed.`); if (APP._bt.drawer) APP._bt.drawer.tab = 'submission'; }
+  btDrawerReload();
+}
+async function btVerify(id, decision) {
+  const r = await api(`/billing/invoices/${id}/verify`, { method: 'POST', body: JSON.stringify({ decision }) });
+  if (!r) return; showToast('Invoice verified & finalised.'); if (APP._bt.drawer) APP._bt.drawer.tab = 'submission'; btDrawerReload();
+}
+function btVerifyReject(id) {
+  openModal('Send invoice back',
+    `<div class="form-group"><label>Reason <span style="color:var(--danger)">*</span></label><textarea id="vr-c" rows="2" placeholder="What needs correcting?"></textarea></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-danger" ${dataAct('btVerifyRejectSubmit', id)}>Send back</button>`);
+}
+async function btVerifyRejectSubmit(id) {
+  const comment = (document.getElementById('vr-c')?.value || '').trim();
+  if (!comment) { showToast('A reason is required', 'error'); return; }
+  const r = await api(`/billing/invoices/${id}/verify`, { method: 'POST', body: JSON.stringify({ decision: 'reject', comment }) });
+  if (!r) return; closeModal(); showToast('Sent back for correction — owner notified.'); if (APP._bt.drawer) APP._bt.drawer.tab = 'invoice'; btDrawerReload();
 }
 async function btSubmissionSave(id) {
   const g = x => document.getElementById(x)?.value || null;
