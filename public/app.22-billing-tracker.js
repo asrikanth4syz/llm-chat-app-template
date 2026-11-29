@@ -3,6 +3,17 @@
 // preparation → submission. Backend: /api/billing/*. Finance/Ops only.
 
 const BT_FREQ = ['Monthly', 'Fortnightly', 'Weekly'];
+// Invoice category types (billing categories).
+const BT_CATEGORIES = ['Pantry', 'Newspaper', 'Milk', 'HK', 'Stationary', 'Gifting', 'Other'];
+// Compact per-channel submission summary for the register, e.g. "Email ✓ · Portal ⌛".
+function btSubProcess(i) {
+  if (i.status !== 'Recorded') return '—';
+  const p = [];
+  if (Number(i.req_email)) p.push('Email ' + (i.email_date ? '✓' : '⌛'));
+  if (Number(i.req_portal)) p.push('Portal ' + (i.portal_date ? '✓' : '⌛'));
+  if (Number(i.req_hardcopy)) p.push('Hard copy ' + (i.hardcopy_date ? '✓' : '⌛'));
+  return p.length ? p.join(' · ') : '—';
+}
 
 function btInjectCss() {
   if (APP._bt && APP._bt._css) return; if (APP._bt) APP._bt._css = true;
@@ -300,11 +311,14 @@ function btRegColumns() {
     { key: 'invoice_no', label: 'Invoice No.', def: 1, get: i => i.invoice_no ? `<b>${h(i.invoice_no)}</b>` : '<span class="u-muted">—</span>', val: i => i.invoice_no || '' },
     { key: 'invoice_date', label: 'Invoice date', def: 1, get: i => td(i.invoice_date), val: i => i.invoice_date || '' },
     { key: 'estimated', label: 'Estimated', def: 0, right: 1, get: i => fmt(i.allocated_value), val: i => Number(i.allocated_value || 0) },
-    { key: 'actual', label: 'Actual (incl tax)', def: 1, right: 1, get: i => i.total_amount != null ? fmt(i.total_amount) : '—', val: i => Number(i.total_amount || 0) },
+    { key: 'taxable', label: 'Taxable', def: 1, right: 1, get: i => i.taxable_amount != null ? fmt(i.taxable_amount) : '—', val: i => Number(i.taxable_amount || 0) },
+    { key: 'gst', label: 'GST', def: 1, right: 1, get: i => i.gst_amount != null ? fmt(i.gst_amount) : '—', val: i => Number(i.gst_amount || 0) },
+    { key: 'actual', label: 'Amount with tax', def: 1, right: 1, get: i => i.total_amount != null ? fmt(i.total_amount) : '—', val: i => Number(i.total_amount || 0) },
     { key: 'po', label: 'PO', def: 0, get: i => h(i.po_number || '—'), val: i => i.po_number || '' },
     { key: 'prep_target', label: 'Prep target', def: 0, get: i => td(i.invoice_target_date), val: i => i.invoice_target_date || '' },
     { key: 'sub_target', label: 'Submission target', def: 1, get: i => td(i.submission_target_date), val: i => i.submission_target_date || '' },
     { key: 'submission', label: 'Submission', def: 1, get: i => i.status === 'Recorded' ? btSubBadge(i.submission_status) : '—', val: i => i.submission_status || '' },
+    { key: 'sub_process', label: 'Submission process', def: 1, get: i => h(btSubProcess(i)), val: i => btSubProcess(i) },
     { key: 'submitted_date', label: 'Submitted', def: 1, get: i => td(i.submitted_date), val: i => i.submitted_date || '' },
     { key: 'overdue_days', label: 'Overdue', def: 0, right: 1, get: i => { const od = btOverdueDays(i); return od > 0 ? `<span style="color:var(--danger);font-weight:700">${od}d</span>` : '—'; }, val: i => btOverdueDays(i) },
     { key: 'remarks', label: 'Remarks', def: 0, get: i => h(i.remarks || '—'), val: i => i.remarks || '' },
@@ -324,7 +338,7 @@ function btVisibleCols() {
   if (!stored || !Array.isArray(stored)) return cols.filter(c => c.def);
   return cols.filter(c => stored.includes(c.key));
 }
-function btRegState() { APP._bt.reg = APP._bt.reg || { q: '', status: '', owner: '', freq: '', sort: { key: 'invoice_date', dir: 'desc' }, page: 0 }; return APP._bt.reg; }
+function btRegState() { APP._bt.reg = APP._bt.reg || { q: '', status: '', owner: '', freq: '', cat: '', sort: { key: 'invoice_date', dir: 'desc' }, page: 0 }; return APP._bt.reg; }
 
 async function btInvoices(body) {
   const r = await api('/billing/invoices'); if (!r) return;
@@ -341,6 +355,7 @@ function btRegRender(body) {
     if (s.status && i.status !== s.status) return false;
     if (s.owner && i.owner_name !== s.owner) return false;
     if (s.freq && i.frequency !== s.freq) return false;
+    if (s.cat && i.category !== s.cat) return false;
     if (s.q) { const q = s.q.toLowerCase(); const hay = [i.client_name, i.client_display_name, i.invoice_no, i.po_number, i.owner_name, i.category].map(x => (x || '').toLowerCase()).join(' '); if (!hay.includes(q)) return false; }
     return true;
   });
@@ -363,6 +378,7 @@ function btRegRender(body) {
       <select id="reg-status" style="padding:8px;border:1px solid var(--border);border-radius:8px"><option value="">All statuses</option>${['Draft', 'Recorded', 'Cancelled'].map(x => `<option ${s.status === x ? 'selected' : ''}>${x}</option>`).join('')}</select>
       <select id="reg-owner" style="padding:8px;border:1px solid var(--border);border-radius:8px"><option value="">All owners</option>${owners.map(o => `<option ${s.owner === o ? 'selected' : ''}>${h(o)}</option>`).join('')}</select>
       <select id="reg-freq" style="padding:8px;border:1px solid var(--border);border-radius:8px"><option value="">All frequencies</option>${Object.keys(BT_FREQ_LABEL2).map(f => `<option value="${f}" ${s.freq === f ? 'selected' : ''}>${BT_FREQ_LABEL2[f]}</option>`).join('')}</select>
+      <select id="reg-cat" style="padding:8px;border:1px solid var(--border);border-radius:8px"><option value="">All categories</option>${BT_CATEGORIES.map(ct => `<option ${s.cat === ct ? 'selected' : ''}>${ct}</option>`).join('')}</select>
       <button class="btn btn-secondary btn-sm" ${dataAct('btRegColsModal')}>⚙ Columns</button>
       <button class="btn btn-secondary btn-sm" ${dataAct('btExportCsv')}>⬇ CSV</button>
     </div>
@@ -378,7 +394,7 @@ function btRegRender(body) {
     </div>`;
   const bind = (id, k) => { const e = document.getElementById(id); if (e) e.onchange = () => { s[k] = e.value; s.page = 0; btRegRender(); }; };
   const q = document.getElementById('reg-q'); if (q) q.oninput = () => { s.q = q.value; s.page = 0; clearTimeout(APP._bt._qt); APP._bt._qt = setTimeout(() => btRegRender(), 200); };
-  bind('reg-status', 'status'); bind('reg-owner', 'owner'); bind('reg-freq', 'freq');
+  bind('reg-status', 'status'); bind('reg-owner', 'owner'); bind('reg-freq', 'freq'); bind('reg-cat', 'cat');
   btBulkBarRender();
 }
 function btRegSort(key) { const s = btRegState(); if (s.sort.key === key) s.sort.dir = s.sort.dir === 'asc' ? 'desc' : 'asc'; else s.sort = { key, dir: 'asc' }; btRegRender(); }
@@ -401,6 +417,7 @@ function btExportCsv() {
     if (s.status && i.status !== s.status) return false;
     if (s.owner && i.owner_name !== s.owner) return false;
     if (s.freq && i.frequency !== s.freq) return false;
+    if (s.cat && i.category !== s.cat) return false;
     if (s.q) { const q = s.q.toLowerCase(); const hay = [i.client_name, i.invoice_no, i.po_number, i.owner_name, i.category].map(x => (x || '').toLowerCase()).join(' '); if (!hay.includes(q)) return false; }
     return true;
   });
@@ -455,6 +472,7 @@ function btDrawerTabHtml() {
   const kv = (k, v) => `<div style="display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid var(--border)"><span class="u-muted" style="font-size:.82rem">${k}</span><span style="font-size:.84rem;text-align:right">${v}</span></div>`;
   if (tab === 'details') return `
     ${kv('Company', clientLabel(i.client_name, i.client_display_name))}
+    ${kv('GSTIN', i.client_gstin ? h(i.client_gstin) : '—')}
     ${kv('Category', i.category ? h(i.category) : 'All')}
     ${kv('Period', h(i.period_label || '—'))}
     ${kv('Owner', h(i.owner_name || '—'))}
@@ -496,6 +514,9 @@ function btDrawerTabHtml() {
         ${i.req_portal ? btDateRow('se-portal', 'Portal uploaded', i.portal_date) : ''}
         ${i.req_hardcopy ? btDateRow('se-hard', 'Hard copy delivered', i.hardcopy_date) : ''}
         ${!i.req_email && !i.req_portal && !i.req_hardcopy ? btDateRow('se-sub', 'Submitted on', i.submitted_date) : ''}
+        <div style="border-top:1px solid var(--border);margin-top:4px;padding-top:8px"><div class="u-subtiny" style="margin-bottom:4px">Client acknowledgement (optional — tracked separately)</div>
+          <div style="display:flex;gap:10px;align-items:center;justify-content:space-between"><label for="se-ackref" style="font-size:.84rem">Reference</label><input type="text" id="se-ackref" value="${h(i.ack_reference || '')}" placeholder="e.g. portal ticket / received by" style="padding:6px 9px;border:1px solid var(--border);border-radius:7px;flex:1;margin-left:10px"></div>
+          ${btDateRow('se-ackdate', 'Acknowledged on', i.ack_date)}</div>
         <div><label style="font-size:.72rem;font-weight:700;color:var(--text-muted)">Remarks</label><input type="text" id="se-remarks" value="${h(i.remarks || '')}" style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:7px"></div>
         <button class="btn btn-primary" ${dataAct('btSubmissionSave', i.id)}>Save submission</button>
       </div>`;
@@ -542,8 +563,10 @@ async function btRecordSubmit(id) {
 }
 async function btSubmissionSave(id) {
   const g = x => document.getElementById(x)?.value || null;
+  const t = x => (document.getElementById(x)?.value || '').trim() || null;
   const r = await api(`/billing/invoices/${id}/submission`, { method: 'POST', body: JSON.stringify({
     email_date: g('se-email'), portal_date: g('se-portal'), hardcopy_date: g('se-hard'), submitted_date: g('se-sub'), remarks: g('se-remarks'),
+    ack_reference: t('se-ackref'), ack_date: g('se-ackdate'),
   }) });
   if (!r) return; showToast(`Submission updated — ${r.submission_status}.`); btDrawerReload();
 }
@@ -612,7 +635,7 @@ function btRuleForm(id) {
   const freq = g('frequency', 'Monthly');
   openModal(id ? 'Edit billing rule' : 'New billing rule',
     `<div style="display:flex;gap:10px"><div class="form-group" style="flex:2"><label>Rule name <span style="color:var(--danger)">*</span></label><input type="text" id="br-name" value="${h(g('rule_name', ''))}" placeholder="e.g. Chaayos — monthly, Pantry"></div>
-       <div class="form-group" style="flex:1"><label>Category</label><input type="text" id="br-cat" value="${h(g('category', '') || '')}" placeholder="All"></div></div>
+       <div class="form-group" style="flex:1"><label>Category</label><select id="br-cat"><option value="">All categories</option>${[...BT_CATEGORIES, ...((rule && rule.category && !BT_CATEGORIES.includes(rule.category)) ? [rule.category] : [])].map(ct => `<option ${g('category', '') === ct ? 'selected' : ''}>${h(ct)}</option>`).join('')}</select></div></div>
      <div class="form-group"><label>Client <span style="color:var(--danger)">*</span></label><select id="br-client" ${id ? 'disabled' : ''}><option value="">Select…</option>${clients.map(c => `<option value="${h(c.id)}" ${g('client_id', APP._bt.clientId) === c.id ? 'selected' : ''}>${h(c.name)}</option>`).join('')}</select></div>
      <div style="display:flex;gap:10px"><div class="form-group" style="flex:1"><label>Frequency</label><select id="br-freq" onchange="btRuleFreqHint()">${BT_FREQ_ALL.map(f => `<option value="${f}" ${freq === f ? 'selected' : ''}>${BT_FREQ_LABEL[f]}</option>`).join('')}</select></div>
        <div class="form-group" style="flex:1"><label>Cut-off detail <span id="br-cut-hint" class="u-subtiny"></span></label>

@@ -13452,7 +13452,7 @@ async function ensureBillingSchema(env: Env): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_billcycle_rule ON billing_cycles (rule_id, period_start)`,
   ];
   for (const s of stmts) await env.DB.prepare(s).run().catch(() => {});
-  for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT"])
+  for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT", "ack_reference TEXT", "ack_date TEXT"])
     await env.DB.prepare(`ALTER TABLE billing_invoices ADD COLUMN ${c}`).run().catch(() => {});
   _billingReady = true;
 }
@@ -13701,7 +13701,7 @@ async function handleGetBillingInvoice(request: Request, env: Env, path: string)
   await ensureBillingSchema(env);
   const id = path.split("/")[4];
   const inv = await env.DB.prepare(
-    `SELECT bi.*, c.name AS client_name, c.display_name AS client_display_name, bp.label AS period_label FROM billing_invoices bi
+    `SELECT bi.*, c.name AS client_name, c.display_name AS client_display_name, c.gstin AS client_gstin, bp.label AS period_label FROM billing_invoices bi
      LEFT JOIN clients c ON bi.client_id=c.id LEFT JOIN billing_periods bp ON bi.period_id=bp.id WHERE bi.id=?`
   ).bind(id).first() as Record<string, unknown> | null;
   if (!inv) return json({ error: "Invoice not found" }, 404);
@@ -13771,10 +13771,13 @@ async function handleBillingSubmission(request: Request, env: Env, path: string)
     { email: !!Number(inv.req_email), portal: !!Number(inv.req_portal), hardcopy: !!Number(inv.req_hardcopy) },
     { email, portal, hardcopy, submitted: manual });
   const lifecycle = sub.status === "Submitted" ? "Submitted" : sub.status === "Partially Submitted" ? "Partially Submitted" : "Pending Submission";
+  // Acknowledgement is tracked separately (FR-010); it does not gate Submitted.
+  const ackRef = b.ack_reference !== undefined ? (b.ack_reference ? String(b.ack_reference) : null) : (inv.ack_reference != null ? String(inv.ack_reference) : null);
+  const ackDate = dateOr("ack_date", inv.ack_date);
   await env.DB.prepare(
     `UPDATE billing_invoices SET email_date=?, portal_date=?, hardcopy_date=?, submitted_date=?, submission_status=?, lifecycle=?,
-      remarks=COALESCE(?,remarks), updated_by=?, updated_at=datetime('now') WHERE id=?`
-  ).bind(email, portal, hardcopy, sub.submittedDate || manual, sub.status, lifecycle, b.remarks != null ? String(b.remarks) : null, user!.sub, id).run();
+      ack_reference=?, ack_date=?, remarks=COALESCE(?,remarks), updated_by=?, updated_at=datetime('now') WHERE id=?`
+  ).bind(email, portal, hardcopy, sub.submittedDate || manual, sub.status, lifecycle, ackRef, ackDate, b.remarks != null ? String(b.remarks) : null, user!.sub, id).run();
   await audit(env, user, "BILLING_SUBMISSION_UPDATE", "billing_invoice", id, undefined, sub.status);
   return json({ ok: true, submission_status: sub.status, submitted_date: sub.submittedDate || manual });
 }

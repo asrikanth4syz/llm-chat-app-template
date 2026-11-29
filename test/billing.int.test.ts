@@ -320,3 +320,25 @@ describe("ownership reassignment (phase 2)", () => {
     expect(b.reassigned).toBe(1);
   });
 });
+
+describe("acknowledgement + category (phase 2)", () => {
+  it("stores acknowledgement on submission and carries the rule category onto the task", async () => {
+    const EFF = new Date(Date.now() - 20 * 86400000).toISOString().slice(0, 10);
+    await db().prepare("UPDATE delivery_challans SET category='Pantry' WHERE id='dc1'").run(); // match the category-scoped rule
+    await post("/api/billing/rules", { client_id: "cCh", rule_name: "Pantry monthly", frequency: "Monthly", category: "Pantry", primary_owner: "u-fin", effective_start: EFF, req_email: true }, finTok);
+    await post("/api/billing/generate", { client_id: "cCh" }, finTok);
+    const t = await db().prepare("SELECT id,category FROM billing_invoices WHERE client_id='cCh' AND lifecycle='To Be Billed' LIMIT 1").first() as any;
+    expect(t.category).toBe("Pantry");                         // category inherited from the rule
+    await post(`/api/billing/invoices/${t.id}/add-dcs`, { dc_ids: ["dc1"] }, finTok);
+    await post(`/api/billing/invoices/${t.id}/record`, { invoice_no: "INV-ACK1", invoice_date: TODAY, taxable_amount: 9000, gst_amount: 1000, total_amount: 10000 }, finTok);
+    const s = await (await post(`/api/billing/invoices/${t.id}/submission`, { email_date: TODAY, ack_reference: "PORTAL-9931", ack_date: TODAY }, finTok)).json() as any;
+    expect(s.submission_status).toBe("Submitted");            // only email required
+    const row = await db().prepare("SELECT ack_reference,ack_date,taxable_amount,gst_amount FROM billing_invoices WHERE id=?").bind(t.id).first() as any;
+    expect(row.ack_reference).toBe("PORTAL-9931");
+    expect(row.ack_date).toBe(TODAY);
+    expect(row.taxable_amount).toBe(9000); expect(row.gst_amount).toBe(1000);
+    // detail returns client GSTIN field (null here, but present)
+    const det = await (await get(`/api/billing/invoices/${t.id}`, finTok)).json() as any;
+    expect("client_gstin" in det).toBe(true);
+  });
+});
