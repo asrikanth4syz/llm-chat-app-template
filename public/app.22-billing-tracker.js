@@ -829,10 +829,39 @@ async function btOpen(id, tab) {
   const s = document.getElementById('bt-scrim'); requestAnimationFrame(() => { s.classList.add('on'); document.getElementById('bt-drawer').classList.add('on'); });
 }
 async function btDrawerReload() { if (APP._bt.drawer) await btOpen(APP._bt.drawer.inv.id, APP._bt.drawer.tab); if (APP._bt.tab === 'invoices') btInvoices(document.getElementById('bt-body')); }
+// ── Invoice attachments (slice 4) ─────────────────────────────────────────────
+async function btLoadDocs(id) {
+  const r = await api(`/billing/invoices/${id}/documents`);
+  if (APP._bt.drawer && APP._bt.drawer.inv.id === id) { APP._bt.drawer.docs = (r && r.documents) || []; btDrawerRender(); }
+}
+async function btDocUpload(id) {
+  const sel = document.getElementById('bt-doc-type'); const fileEl = document.getElementById('bt-doc-file');
+  const f = fileEl && fileEl.files && fileEl.files[0];
+  if (!f) { showToast('Choose a file first', 'error'); return; }
+  if (f.size > 10 * 1024 * 1024) { showToast('File too large (max 10 MB)', 'error'); return; }
+  let b64;
+  try { b64 = await new Promise((res, rej) => { const rd = new FileReader(); rd.onload = () => res(String(rd.result).split(',')[1] || ''); rd.onerror = rej; rd.readAsDataURL(f); }); }
+  catch (e) { showToast('Could not read the file', 'error'); return; }
+  const r = await api(`/billing/invoices/${id}/documents`, { method: 'POST', body: JSON.stringify({ doc_type: sel ? sel.value : 'other', filename: f.name, mime_type: f.type, content_b64: b64, file_size: f.size }) });
+  if (!r) return; showToast('Attachment uploaded.'); if (APP._bt.drawer) APP._bt.drawer.docs = undefined; btLoadDocs(id);
+}
+async function btDocDownload(id, docId) {
+  const r = await api(`/billing/invoices/${id}/documents/${docId}`);
+  if (!r || !r.content_b64) { showToast('Could not fetch the file', 'error'); return; }
+  try {
+    const a = document.createElement('a');
+    a.href = `data:${r.mime_type || 'application/octet-stream'};base64,${r.content_b64}`;
+    a.download = r.filename || 'attachment'; document.body.appendChild(a); a.click(); a.remove();
+  } catch (e) { showToast('Download not available here', 'error'); }
+}
+async function btDocDelete(id, docId) {
+  const r = await api(`/billing/invoices/${id}/documents/${docId}`, { method: 'DELETE' });
+  if (!r) return; showToast('Attachment removed.'); if (APP._bt.drawer) APP._bt.drawer.docs = undefined; btLoadDocs(id);
+}
 function btDrawerRender() {
   const d = APP._bt.drawer; if (!d) return;
   const i = d.inv; const el = btDrawerEl();
-  const TABS = [['details', 'Details'], ['dcs', `DCs (${(i.dcs || []).length})`], ['invoice', 'Invoice'], ['submission', 'Submission'], ['history', 'History']];
+  const TABS = [['details', 'Details'], ['dcs', `DCs (${(i.dcs || []).length})`], ['invoice', 'Invoice'], ['submission', 'Submission'], ['files', 'Files'], ['history', 'History']];
   el.innerHTML = `
     <div class="hd">
       <div><div style="font-weight:800;color:var(--navy);font-size:1rem">${i.invoice_no ? h(i.invoice_no) : 'Draft invoice'}</div>
@@ -953,6 +982,24 @@ function btDrawerTabHtml() {
         <div><label style="font-size:.72rem;font-weight:700;color:var(--text-muted)">Remarks</label><input type="text" id="se-remarks" value="${h(i.remarks || '')}" style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:7px"></div>
         <button class="btn btn-primary" ${dataAct('btSubmissionSave', i.id)}>Save submission</button>
       </div>`;
+  }
+  if (tab === 'files') {
+    const d = APP._bt.drawer;
+    if (d.docs === undefined) { btLoadDocs(i.id); return '<p class="u-muted" style="font-size:.85rem">Loading attachments…</p>'; }
+    const tl = { invoice_pdf: 'Invoice PDF', submission_proof: 'Submission proof', other: 'Other' };
+    const list = (d.docs || []).map(x => `<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border)">
+      <div style="flex:1;min-width:0"><div style="font-size:.84rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h(x.filename || '(file)')}</div>
+        <div class="u-subtiny">${h(tl[x.doc_type] || x.doc_type)}${x.file_size ? ' · ' + Math.max(1, Math.round(x.file_size / 1024)) + ' KB' : ''}${x.uploaded_by ? ' · ' + h(x.uploaded_by) : ''}${x.uploaded_at ? ' · ' + fmtDate(String(x.uploaded_at).slice(0, 10)) : ''}</div></div>
+      <button class="btn btn-sm btn-secondary" ${dataAct('btDocDownload', i.id, x.id)}>Download</button>
+      ${btCanWrite() ? `<button class="btn btn-sm btn-secondary" ${dataAct('btDocDelete', i.id, x.id)} title="Remove">✕</button>` : ''}
+    </div>`).join('') || '<p class="u-muted" style="font-size:.85rem;margin:0 0 4px">No attachments yet.</p>';
+    const uploader = btCanWrite() ? `<div style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px">
+      <div class="form-group"><label>Attachment type</label>
+        <select id="bt-doc-type" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:7px"><option value="invoice_pdf">Invoice PDF</option><option value="submission_proof">Submission proof</option><option value="other">Other</option></select></div>
+      <input type="file" id="bt-doc-file" accept="application/pdf,image/*,.pdf" style="font-size:.84rem">
+      <div style="margin-top:8px"><button class="btn btn-sm btn-primary" ${dataAct('btDocUpload', i.id)}>⬆ Upload</button></div>
+      <div class="u-subtiny" style="margin-top:4px">Invoice PDF or submission proof (PDF / image), up to 10 MB.</div></div>` : '';
+    return list + uploader;
   }
   // history
   const hs = APP._bt.drawer.history || [];

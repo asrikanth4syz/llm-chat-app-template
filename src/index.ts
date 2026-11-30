@@ -7399,6 +7399,10 @@ export default {
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/reverse$/)&& method==="POST") return handleReverseBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/hold$/)   && method==="POST") return handleHoldBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/unhold$/) && method==="POST") return handleUnholdBillingInvoice(request,env,path);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/documents$/)&& method==="GET")  return handleListBillingDocs(request,env,path);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/documents$/)&& method==="POST") return handleUploadBillingDoc(request,env,path);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/documents\/[^/]+$/)&& method==="GET")    return handleGetBillingDoc(request,env,path);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/documents\/[^/]+$/)&& method==="DELETE") return handleDeleteBillingDoc(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/submission$/)&& method==="POST") return handleBillingSubmission(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/cancel$/)&& method==="POST") return handleCancelBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/clients\/[^/]+\/config$/) && method==="GET")  return handleGetBillingConfig(request,env,path);
@@ -13536,6 +13540,11 @@ async function ensureBillingSchema(env: Env): Promise<void> {
        status TEXT NOT NULL DEFAULT 'closed', checklist TEXT, remarks TEXT, closed_by TEXT, closed_by_name TEXT,
        closed_at TEXT DEFAULT (datetime('now')), UNIQUE (client_id, month) )`,
     `CREATE INDEX IF NOT EXISTS idx_billing_closures_month ON billing_closures (month)`,
+    // Phase 2 slice 4 — invoice attachments (invoice PDF + submission proof).
+    `CREATE TABLE IF NOT EXISTS billing_invoice_documents ( id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL,
+       doc_type TEXT NOT NULL DEFAULT 'other', filename TEXT, mime_type TEXT, content_b64 TEXT, file_size INTEGER,
+       uploaded_by TEXT, uploaded_at TEXT DEFAULT (datetime('now')) )`,
+    `CREATE INDEX IF NOT EXISTS idx_billinv_docs ON billing_invoice_documents (invoice_id)`,
   ];
   for (const s of stmts) await env.DB.prepare(s).run().catch(() => {});
   for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT", "ack_reference TEXT", "ack_date TEXT", "variance_reason TEXT", "verified_by TEXT", "verified_by_name TEXT", "verified_at TEXT", "reversed_by TEXT", "reversed_by_name TEXT", "reversed_at TEXT", "reversal_reason TEXT"])
@@ -14011,6 +14020,59 @@ async function handleUnholdBillingInvoice(request: Request, env: Env, path: stri
   await env.DB.prepare("UPDATE billing_invoices SET exception=NULL, updated_by=?, updated_at=datetime('now') WHERE id=?").bind(user!.sub, id).run();
   await audit(env, user, "BILLING_UNHOLD", "billing_invoice", id);
   return json({ ok: true, exception: null });
+}
+
+// ── Billing invoice attachments (slice 4): invoice PDF + submission proof ──────
+const BILLING_DOC_TYPES = ["invoice_pdf", "submission_proof", "other"];
+// GET /api/billing/invoices/:id/documents — list attachment metadata (no content).
+async function handleListBillingDocs(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const id = path.split("/")[4];
+  const { results } = await env.DB.prepare(
+    "SELECT id, doc_type, filename, mime_type, file_size, uploaded_by, uploaded_at FROM billing_invoice_documents WHERE invoice_id=? ORDER BY uploaded_at DESC"
+  ).bind(id).all();
+  return json({ documents: results });
+}
+// POST /api/billing/invoices/:id/documents { doc_type, filename, mime_type, content_b64, file_size }
+async function handleUploadBillingDoc(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const id = path.split("/")[4];
+  const b = await request.json().catch(() => ({})) as { doc_type?: string; filename?: string; mime_type?: string; content_b64?: string; file_size?: number };
+  if (!b.content_b64) return json({ error: "content_b64 required" }, 400);
+  if (b.file_size && b.file_size > 10 * 1024 * 1024) return json({ error: "File too large (max 10 MB)" }, 400);
+  const docType = BILLING_DOC_TYPES.includes(String(b.doc_type)) ? String(b.doc_type) : "other";
+  const inv = await env.DB.prepare("SELECT id FROM billing_invoices WHERE id=?").bind(id).first();
+  if (!inv) return json({ error: "Invoice not found" }, 404);
+  const docId = uid();
+  const stored = await docPut(env, `billinv/${id}`, b.content_b64);
+  await env.DB.prepare(
+    "INSERT INTO billing_invoice_documents (id, invoice_id, doc_type, filename, mime_type, content_b64, file_size, uploaded_by) VALUES (?,?,?,?,?,?,?,?)"
+  ).bind(docId, id, docType, b.filename || null, b.mime_type || null, stored, b.file_size || null, user!.name || null).run();
+  await audit(env, user, "BILLING_DOC_UPLOAD", "billing_invoice", id, undefined, `${docType}:${b.filename || "file"}`);
+  return json({ ok: true, id: docId, doc_type: docType });
+}
+// GET /api/billing/invoices/:id/documents/:docId — fetch one attachment's content.
+async function handleGetBillingDoc(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const parts = path.split("/"); const id = parts[4], docId = parts[6];
+  const row = await env.DB.prepare(
+    "SELECT filename, mime_type, content_b64 FROM billing_invoice_documents WHERE id=? AND invoice_id=?"
+  ).bind(docId, id).first() as Record<string, unknown> | null;
+  if (!row) return json({ error: "Document not found" }, 404);
+  const content = await docGet(env, row.content_b64 as string | null);
+  return json({ filename: row.filename, mime_type: row.mime_type, content_b64: content });
+}
+// DELETE /api/billing/invoices/:id/documents/:docId
+async function handleDeleteBillingDoc(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const parts = path.split("/"); const id = parts[4], docId = parts[6];
+  await env.DB.prepare("DELETE FROM billing_invoice_documents WHERE id=? AND invoice_id=?").bind(docId, id).run();
+  await audit(env, user, "BILLING_DOC_DELETE", "billing_invoice", id, undefined, docId);
+  return json({ ok: true });
 }
 
 // POST /api/billing/invoices/:id/submission — record submission channel dates.

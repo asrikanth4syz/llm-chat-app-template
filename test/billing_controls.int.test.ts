@@ -75,3 +75,23 @@ describe("Signed-DC enforcement before billing", () => {
     expect(rec.status).toBe(200);
   });
 });
+
+const get = (p: string, t?: string) => SELF.fetch(`${BASE}${p}`, { headers: hdr(t) });
+const del = (p: string, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "DELETE", headers: hdr(t) });
+
+describe("Invoice attachments", () => {
+  it("uploads, lists (metadata only), downloads the content, and deletes", async () => {
+    await seedInvoice("i-doc");
+    const up = await post("/api/billing/invoices/i-doc/documents", { doc_type: "invoice_pdf", filename: "inv.pdf", mime_type: "application/pdf", content_b64: "SGVsbG8=", file_size: 5 }, finTok);
+    expect(up.status).toBe(200);
+    const docId = (await up.json() as any).id;
+    const list = await (await get("/api/billing/invoices/i-doc/documents", finTok)).json() as any;
+    expect(list.documents.length).toBe(1);
+    expect(list.documents[0]).toMatchObject({ doc_type: "invoice_pdf", filename: "inv.pdf" });
+    expect(list.documents[0].content_b64).toBeUndefined(); // list is metadata only
+    const one = await (await get(`/api/billing/invoices/i-doc/documents/${docId}`, finTok)).json() as any;
+    expect(one.content_b64).toBe("SGVsbG8=");
+    expect((await del(`/api/billing/invoices/i-doc/documents/${docId}`, finTok)).status).toBe(200);
+    expect((await (await get("/api/billing/invoices/i-doc/documents", finTok)).json() as any).documents.length).toBe(0);
+  });
+});
