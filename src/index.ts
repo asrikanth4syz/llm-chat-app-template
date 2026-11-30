@@ -7383,6 +7383,7 @@ export default {
       if (path==="/api/billing/overview"                         && method==="GET")  return handleBillingOverview(request,env);
       if (path==="/api/billing/reports"                          && method==="GET")  return handleBillingReports(request,env);
       if (path==="/api/billing/control-tower"                     && method==="GET")  return handleBillingControlTower(request,env);
+      if (path.match(/^\/api\/billing\/dc\/[^/]+\/lines$/)        && method==="GET")  return handleBillingDcLines(request,env,path);
       if (path==="/api/billing/client-invoices"                   && method==="GET")  return handleClientBillingInvoices(request,env);
       if (path==="/api/billing/closures/reopen"                   && method==="POST") return handleReopenBillingMonth(request,env);
       if (path==="/api/billing/closures"                          && method==="GET")  return handleListBillingClosures(request,env);
@@ -14153,6 +14154,16 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
      WHERE dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0 AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)
      GROUP BY o.client_id, o.location_id`
   ).bind(month, month).all();
+  // Unbilled DC line detail by client + location + UOM (slice 4): line count and
+  // delivered quantity, so the tower can show unbilled lines and quantity-by-UOM.
+  const { results: unbLineRows } = await env.DB.prepare(
+    `SELECT o.client_id AS client_id, o.location_id AS location_id, COALESCE(i.uom,'unit') AS uom,
+       COUNT(*) AS lines, COALESCE(SUM(di.qty_delivered),0) AS qty
+     FROM delivery_challans dc JOIN dc_items di ON di.dc_id=dc.id
+     LEFT JOIN orders o ON dc.order_id=o.id LEFT JOIN inventory i ON i.sku=di.sku
+     WHERE dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0 AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)
+     GROUP BY o.client_id, o.location_id, COALESCE(i.uom,'unit')`
+  ).all();
   const { results: clientRows } = await env.DB.prepare("SELECT id, name, display_name FROM clients").all();
   const cName = new Map((clientRows as Array<Record<string, unknown>>).map((c) => [String(c.id), { name: String(c.name || ""), display: c.display_name != null ? String(c.display_name) : null }]));
 
@@ -14164,6 +14175,7 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
     location_id: lid || null, location_name: lid ? (locName.get(lid) || null) : null,
     tasks: 0, tobill: 0, invoiced: 0, tosubmit: 0, submitted: 0, overdue: 0,
     unbilled_count: 0, unbilled_value: 0, prev_outstanding_count: 0, prev_outstanding_value: 0,
+    unbilled_line_count: 0, unbilled_qty: 0, unbilled_qty_by_uom: {} as Record<string, number>,
     invoiced_value: 0, pending_value: 0, submitted_value: 0,
     next_deadline: null as string | null, _cats: new Map<string, Agg>(),
   });
@@ -14230,6 +14242,17 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
     bump(row, "unbilled_count", num(u.n)); bump(row, "unbilled_value", num(u.v));
     bump(row, "prev_outstanding_count", num(u.prev_n)); bump(row, "prev_outstanding_value", num(u.prev_v));
   }
+  if (!ownerFilter) for (const u of unbLineRows as Array<Record<string, unknown>>) {
+    if (!u.client_id) continue;
+    const lid = u.location_id ? String(u.location_id) : "";
+    if (locFilter && lid !== locFilter) continue;
+    const key = keyOf(String(u.client_id), lid);
+    if (!rowMap.has(key)) { const c = cName.get(String(u.client_id)); rowMap.set(key, mkRow(String(u.client_id), lid, c?.name || String(u.client_id), c?.display || null)); }
+    const row = rowMap.get(key)!;
+    bump(row, "unbilled_line_count", num(u.lines)); bump(row, "unbilled_qty", num(u.qty));
+    const byU = row.unbilled_qty_by_uom as Record<string, number>; const uom = String(u.uom || "unit");
+    byU[uom] = (byU[uom] || 0) + num(u.qty);
+  }
 
   const finalRows = [...rowMap.values()].map((r) => {
     const tasks = num(r.tasks), invoiced = num(r.invoiced), submitted = num(r.submitted);
@@ -14248,7 +14271,7 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
   for (const r of finalRows) (r as any).closure_status = closureStatus.get(String((r as any).client_id)) || "open";
 
   const totals = finalRows.reduce((t: Record<string, number>, r) => {
-    for (const k of ["tasks", "tobill", "invoiced", "tosubmit", "submitted", "overdue", "unbilled_count", "unbilled_value", "prev_outstanding_count", "prev_outstanding_value", "invoiced_value", "pending_value", "submitted_value"]) t[k] = (t[k] || 0) + num((r as Record<string, unknown>)[k]);
+    for (const k of ["tasks", "tobill", "invoiced", "tosubmit", "submitted", "overdue", "unbilled_count", "unbilled_value", "prev_outstanding_count", "prev_outstanding_value", "unbilled_line_count", "unbilled_qty", "invoiced_value", "pending_value", "submitted_value"]) t[k] = (t[k] || 0) + num((r as Record<string, unknown>)[k]);
     return t;
   }, {});
   totals.scope = num(totals.unbilled_value) + num(totals.invoiced_value);
@@ -14266,6 +14289,19 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
     return { ...o, clients };
   }).sort((a: any, b: any) => num(b.tasks) - num(a.tasks));
   return json({ month, months, locations: locRows.map((l) => ({ id: l.id, name: l.display_name })), rows: finalRows, owners, totals });
+}
+
+// GET /api/billing/dc/:dcId/lines — a delivery challan's product line items (L6 drill,
+// PRD v1.2 slice 4): SKU, brand, UOM, ordered and delivered quantity. View-gated.
+async function handleBillingDcLines(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  const dcId = path.split("/")[4];
+  const { results } = await env.DB.prepare(
+    `SELECT di.sku, di.name, di.qty_ordered, di.qty_delivered,
+       COALESCE(i.brand,'') AS brand, COALESCE(i.uom,'unit') AS uom
+     FROM dc_items di LEFT JOIN inventory i ON i.sku=di.sku WHERE di.dc_id=? ORDER BY di.name`
+  ).bind(dcId).all();
+  return json({ dc_id: dcId, lines: results });
 }
 
 // GET /api/billing/closures?from=YYYY-MM&to=YYYY-MM — the FY closure matrix: active

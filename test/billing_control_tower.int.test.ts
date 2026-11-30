@@ -42,6 +42,10 @@ beforeAll(async () => {
   await d.prepare("INSERT OR IGNORE INTO delivery_challans (id,order_id,status,dc_number,billed,delivered_at) VALUES ('dc-ub','O-ub','DELIVERED','DCUB',0,datetime('now'))").run();
   await d.prepare("INSERT OR IGNORE INTO orders (id,client_id,location_id,status,created_by,subtotal,gst,grand_total) VALUES ('O-ub2','cCT','loc-A','DELIVERED','u-fin',4000,0,4000)").run();
   await d.prepare("INSERT OR IGNORE INTO delivery_challans (id,order_id,status,dc_number,billed,delivered_at) VALUES ('dc-ub2','O-ub2','DELIVERED','DCUB2',0,'2026-10-15')").run();
+  // DC line items (slice 4): L6 drill + unbilled-by-UOM.
+  await d.prepare("INSERT OR IGNORE INTO inventory (sku,name,category,unit_price,uom,brand) VALUES ('SKU-W','Water 1L','Beverages',50,'case','AquaCo')").run();
+  await d.prepare("INSERT OR IGNORE INTO dc_items (id,dc_id,sku,name,qty_ordered,qty_delivered) VALUES ('dci-ub','dc-ub','SKU-W','Water 1L',10,10)").run();
+  await d.prepare("INSERT OR IGNORE INTO dc_items (id,dc_id,sku,name,qty_ordered,qty_delivered) VALUES ('dci-ub2','dc-ub2','SKU-W','Water 1L',4,4)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-fin','fin@sp.test','SEED:pw123','finance_admin','Meera','V','M',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cu','cu@sp.test','SEED:pw123','client_user','Sana','V','S',1,'cCT')").run();
   finTok = await login("fin@sp.test", "pw123"); cuTok = await login("cu@sp.test", "pw123");
@@ -67,6 +71,9 @@ describe("Monthly Billing Control Tower", () => {
     expect(A.unbilled_count).toBe(2);
     expect(A.prev_outstanding_value).toBe(4000);   // the October DC
     expect(A.prev_outstanding_count).toBe(1);
+    expect(A.unbilled_line_count).toBe(2);         // dci-ub + dci-ub2
+    expect(A.unbilled_qty).toBe(14);               // 10 + 4
+    expect(A.unbilled_qty_by_uom.case).toBe(14);
     expect(A.status).toBe("Overdue");
     // category breakdown within loc-A
     const cats = Object.fromEntries((A.categories || []).map((c: any) => [c.category, c]));
@@ -114,6 +121,18 @@ describe("Monthly Billing Control Tower", () => {
     expect(mine[0].location_id).toBe("loc-A");
     expect(mine[0].tasks).toBe(2);
     expect(mine[0].unbilled_value).toBe(0);      // backlog has no owner, excluded under an owner filter
+  });
+});
+
+describe("DC line drill (slice 4)", () => {
+  it("returns a challan's product lines with brand and UOM", async () => {
+    const r = await (await get("/api/billing/dc/dc-ub/lines", finTok)).json() as any;
+    expect(r.dc_id).toBe("dc-ub");
+    const l = (r.lines || []).find((x: any) => x.sku === "SKU-W");
+    expect(l).toMatchObject({ sku: "SKU-W", brand: "AquaCo", uom: "case", qty_ordered: 10, qty_delivered: 10 });
+  });
+  it("blocks a client user", async () => {
+    expect((await get("/api/billing/dc/dc-ub/lines", cuTok)).status).toBe(403);
   });
 });
 

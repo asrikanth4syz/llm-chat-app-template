@@ -150,6 +150,11 @@ async function btGenerate() {
 }
 
 // ── Control Tower (PRD v1.2, slice 1) ────────────────────────────────────────
+function btUomTip(byUom) {
+  if (!byUom || typeof byUom !== 'object') return '';
+  const parts = Object.keys(byUom).map(u => `${u}: ${byUom[u]}`);
+  return parts.length ? parts.join(' · ') : '';
+}
 function btMonthLabel(m) {
   if (!m || !/^\d{4}-\d{2}$/.test(m)) return m || '—';
   const d = new Date(m + '-01T00:00:00Z');
@@ -170,6 +175,8 @@ function btTowerCols() {
     { k: 'unbilled_value', label: 'Unbilled value', def: 1, get: m('unbilled_value') },
     { k: 'prev_outstanding_value', label: 'Prev. outstanding', def: 1, get: m('prev_outstanding_value') },
     { k: 'invoiced_value', label: 'Invoiced value', def: 0, get: m('invoiced_value') },
+    { k: 'unbilled_line_count', label: 'Unbilled lines', def: 0, get: i => `<span class="tw-num">${Number(i.unbilled_line_count) || 0}</span>` },
+    { k: 'unbilled_qty', label: 'Unbilled qty', def: 0, get: i => `<span class="tw-num" title="${h(btUomTip(i.unbilled_qty_by_uom))}">${Number(i.unbilled_qty) || 0}</span>` },
     { k: 'billing_pct', label: 'Billing %', def: 0, get: i => `<span class="tw-num">${i.billing_pct}%</span>` },
     { k: 'submission_pct', label: 'Submission %', def: 0, get: i => `<span class="tw-num">${i.submission_pct}%</span>` },
     { k: 'progress', label: 'Progress', def: 1, special: 'progress' },
@@ -278,7 +285,8 @@ function btTowerRender(body) {
       <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
         <button class="btn btn-secondary btn-sm" ${dataAct('btTowerColsMenu')}>⚙ Columns</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('btTowerExpandAll')}>${st.allExpanded ? '⊟ Collapse all' : '⊞ Expand all'}</button>
-        <button class="btn btn-secondary btn-sm" ${dataAct('btTowerCopy')}>⧉ Copy to Excel</button>
+        <button class="btn btn-secondary btn-sm" ${dataAct('btTowerCopy')}>⧉ Copy</button>
+        <button class="btn btn-secondary btn-sm" ${dataAct('btTowerXlsx')}>⬇ Excel</button>
       </div>
     </div>
     <div class="tile-grid" style="grid-template-columns:repeat(auto-fill,minmax(130px,1fr));margin-bottom:12px">
@@ -341,6 +349,31 @@ function btTowerCopy() {
   const text = lines.join('\n');
   const done = () => showToast('Control Tower copied — paste into Excel.');
   try { navigator.clipboard.writeText(text).then(done, () => btFallbackCopy(text, done)); } catch (e) { btFallbackCopy(text, done); }
+}
+// Multi-sheet .xlsx export (slice 4). SheetJS is lazy-loaded from the CSP-allowed CDN
+// only when the user exports, so it never weighs on normal page loads.
+function btEnsureXlsx() {
+  return new Promise((resolve, reject) => {
+    if (typeof XLSX !== 'undefined') return resolve();
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+    s.onload = () => resolve(); s.onerror = () => reject(new Error('load failed'));
+    document.head.appendChild(s);
+  });
+}
+async function btTowerXlsx() {
+  try { await btEnsureXlsx(); } catch (e) { showToast('Could not load the Excel library', 'error'); return; }
+  const r = APP._bt.towerData || {}, st = btTowerState();
+  const rows = (r.rows || []).filter(x => !st.status || x.status === st.status);
+  const wb = XLSX.utils.book_new();
+  const sheet = (name, arr) => XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(arr.length ? arr : [{}]), name);
+  sheet('Client Summary', rows.map(x => ({ Company: x.client_name, Location: x.location_name || '', Tasks: x.tasks, 'To bill': x.tobill, Invoiced: x.invoiced, 'To submit': x.tosubmit, Submitted: x.submitted, Overdue: x.overdue, 'Unbilled value': x.unbilled_value, 'Prev outstanding': x.prev_outstanding_value, 'Invoiced value': x.invoiced_value, 'Billing %': x.billing_pct, 'Submission %': x.submission_pct, Status: x.status, Closure: x.closure_status })));
+  const cat = []; rows.forEach(x => (x.categories || []).forEach(c => cat.push({ Company: x.client_name, Location: x.location_name || '', Category: c.category, Tasks: c.tasks, Invoiced: c.invoiced, Submitted: c.submitted, 'Invoiced value': c.invoiced_value, 'Submitted value': c.submitted_value })));
+  sheet('Category Summary', cat);
+  sheet('Owner Performance', (r.owners || []).map(o => ({ Owner: o.owner_name, Clients: o.clients, Tasks: o.tasks, 'To bill': o.tobill, 'To submit': o.tosubmit, Submitted: o.submitted, Overdue: o.overdue, 'Invoiced value': o.invoiced_value, 'Submitted value': o.submitted_value })));
+  sheet('Outstanding DCs', rows.filter(x => x.unbilled_value || x.unbilled_count).map(x => ({ Company: x.client_name, Location: x.location_name || '', Challans: x.unbilled_count, Lines: x.unbilled_line_count || 0, Qty: x.unbilled_qty || 0, 'By UOM': btUomTip(x.unbilled_qty_by_uom), 'Unbilled value': x.unbilled_value, 'Prev outstanding': x.prev_outstanding_value })));
+  try { XLSX.writeFile(wb, `control-tower-${st.month || r.month || 'export'}.xlsx`); showToast('Excel workbook downloaded.'); }
+  catch (e) { showToast('Export failed in this view', 'error'); }
 }
 function btFallbackCopy(text, done) {
   const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
@@ -812,6 +845,16 @@ function btDrawerRender() {
   if (d.tab === 'invoice') btVarCheck();
 }
 function btDrawerTab(tab) { APP._bt.drawer.tab = tab; btDrawerRender(); }
+async function btDcToggle(dcId) {
+  const d = APP._bt.drawer; if (!d) return;
+  d.dcOpen = d.dcOpen || {}; d.dcLines = d.dcLines || {};
+  d.dcOpen[dcId] = !d.dcOpen[dcId];
+  if (d.dcOpen[dcId] && !d.dcLines[dcId]) {
+    const r = await api(`/billing/dc/${encodeURIComponent(dcId)}/lines`);
+    d.dcLines[dcId] = (r && r.lines) ? r.lines : [];
+  }
+  btDrawerRender();
+}
 function btDrawerTabHtml() {
   const i = APP._bt.drawer.inv, tab = APP._bt.drawer.tab;
   const isDraft = i.status === 'Draft', isRec = i.status === 'Recorded', isCorr = i.status === 'CorrectionRequired';
@@ -831,8 +874,25 @@ function btDrawerTabHtml() {
     ${btIsManager() && i.status !== 'Cancelled' ? `<div style="margin-top:12px"><button class="btn btn-sm btn-secondary" ${dataAct('btReassignForm', i.id)}>↪ Reassign owner</button></div>` : ''}`;
   if (tab === 'dcs') {
     const dcs = i.dcs || [];
-    return `<div class="table-wrap"><table class="table"><thead><tr><th>DC #</th><th class="u-right">Value</th></tr></thead>
-      <tbody>${dcs.map(x => `<tr><td><b>${h(x.dc_number || x.dc_id)}</b></td><td class="u-right">${fmt(x.dc_value)}</td></tr>`).join('') || '<tr><td colspan="2" class="u-empty">No DCs yet</td></tr>'}</tbody>
+    const d = APP._bt.drawer; d.dcOpen = d.dcOpen || {}; d.dcLines = d.dcLines || {};
+    const dcRows = dcs.map(x => {
+      const dcId = x.dc_id, open = !!d.dcOpen[dcId];
+      let html = `<tr style="cursor:pointer" ${dataAct('btDcToggle', dcId)}>
+        <td><span style="display:inline-block;width:12px;color:var(--text-muted);transition:transform .15s;${open ? 'transform:rotate(90deg)' : ''}">▸</span> <b>${h(x.dc_number || dcId)}</b></td>
+        <td class="u-right">${fmt(x.dc_value)}</td></tr>`;
+      if (open) {
+        const lines = d.dcLines[dcId];
+        if (!lines) html += `<tr><td colspan="2" class="u-subtiny" style="padding-left:26px">Loading lines…</td></tr>`;
+        else if (!lines.length) html += `<tr><td colspan="2" class="u-subtiny" style="padding-left:26px">No line items recorded for this DC.</td></tr>`;
+        else html += lines.map(l => `<tr style="background:var(--bg,var(--surface-2))">
+          <td style="padding-left:26px;font-size:.8rem">${h(l.name || l.sku)}${l.brand ? ` · <span class="u-subtiny">${h(l.brand)}</span>` : ''}<div class="u-subtiny" style="font-family:monospace">${h(l.sku || '')}</div></td>
+          <td class="u-right" style="font-size:.8rem">${Number(l.qty_delivered) || 0} ${h(l.uom || '')}<div class="u-subtiny">ordered ${Number(l.qty_ordered) || 0}</div></td></tr>`).join('');
+      }
+      return html;
+    }).join('');
+    return `<div class="u-subtiny" style="margin-bottom:6px">Tap a challan to see its product lines (SKU · brand · ordered / delivered).</div>
+      <div class="table-wrap"><table class="table"><thead><tr><th>DC # / product lines</th><th class="u-right">Value / qty</th></tr></thead>
+      <tbody>${dcRows || '<tr><td colspan="2" class="u-empty">No DCs yet</td></tr>'}</tbody>
       <tfoot><tr><td><b>Total</b></td><td class="u-right"><b>${fmt(i.allocated_value)}</b></td></tr></tfoot></table></div>
       ${isEditable && btCanWrite() ? `<div style="margin-top:10px;display:flex;gap:8px"><button class="btn btn-sm btn-secondary" ${dataAct('btAddDcsForm', i.id, i.client_id)}>＋ Add DCs</button></div>` : ''}`;
   }
