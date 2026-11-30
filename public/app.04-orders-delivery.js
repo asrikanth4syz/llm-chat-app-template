@@ -371,7 +371,7 @@ async function renderMyOrders(el) {
         <thead><tr><th>Order ID</th><th>Client</th><th>Amount</th><th>Status</th><th>Type</th><th>Date</th><th>Actions</th></tr></thead>
         <tbody>${orders.length ? orders.map(o=>`<tr>
           <td><b>${o.id}</b></td>
-          <td>${o.client_name||'—'}</td>
+          <td>${clientLabel(o.client_name, o.client_display_name)}</td>
           <td>${fmt(o.grand_total)}</td>
           <td>${o.status==='CLOSED'&&(o.closed_at||o.updated_at)?`<div style="font-size:.68rem;color:var(--success);font-weight:600;margin-bottom:2px">✓ ${fmtDate(o.closed_at||o.updated_at)}</div>`:''}${statusBadge(o.status)}</td>
           <td>${orderTypeBadge(o.order_type||'Regular')}</td>
@@ -1006,14 +1006,14 @@ async function viewOrder(id) {
   const grandAmt    = order.grand_total != null ? Number(order.grand_total) : subtotalAmt;
   const gstAmt      = order.gst != null ? Number(order.gst) : Math.max(0, grandAmt - subtotalAmt);
 
-  openModal(`Order ${id}${order.client_name ? ' · ' + order.client_name : ''}`,
+  openModal(`Order ${id}${order.client_name ? ' · ' + clientLabelText(order.client_name, order.client_display_name) : ''}`,
     `<div style="margin-bottom:16px">
       ${topFlow}
       <!-- Row 1: status / type / client / date -->
       <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
         <div><b>Status:</b> ${statusBadge(order.status)}</div>
         <div><b>Type:</b> ${orderTypeBadge(order.order_type||'Regular')}</div>
-        <div><b>Client:</b> ${order.client_name||'—'}</div>
+        <div><b>Client:</b> ${clientLabel(order.client_name, order.client_display_name) || '—'}</div>
         ${order.order_reference && order.order_reference !== order.id ? `<div><b>Ref:</b> ${h(order.order_reference)}</div>` : ''}
         <div><b>Placed:</b> ${fmtDate(order.created_at)}</div>
         <button class="btn btn-secondary btn-sm" style="margin-left:auto" ${dataAct('orderTimelineModal', id)}>🧭 Timeline</button>
@@ -1343,7 +1343,7 @@ function ofShellHtml() {
   <div class="ofbar"><div class="in">
     <button class="ofcrumb" ${dataAct('ofBackToOrders')}>← Back to Orders</button>
     <div class="ofbt">
-      <span class="oft">${h(order.id)}</span><span class="u-muted" style="font-size:.84rem">${h((order.client_name || '').slice(0, 42))}</span>${statusBadge(order.status)}
+      <span class="oft">${h(order.id)}</span><span class="u-muted" style="font-size:.84rem">${clientLabel(order.client_name, order.client_display_name)}</span>${statusBadge(order.status)}
       <span class="ofsp"></span>
       ${primaryHtml}
       ${moreItems ? `<div class="ofmenu"><button class="btn" id="of-more-btn" aria-haspopup="true" aria-expanded="false" ${dataActEl('orderMoreToggle')}>⋯ More</button>
@@ -2379,7 +2379,7 @@ async function renderClientOrder(el) {
         <button class="btn btn-secondary btn-sm" ${dataAct('clientOrderTicket', o.id, 'issue')}>Report an issue</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('clientOrderTicket', o.id, 'support')}>Contact support</button>
       </div>
-      <div class="co-meta">${h(o.order_type || 'Regular')} · Placed ${fmtDate(o.created_at)}${period ? ' · ' + period : ''}${o.client_name ? ' · ' + h(o.client_name) : ''}${o.delivery_location && o.delivery_location.display_name ? ' · 📍 ' + h(o.delivery_location.display_name) : ''}${ref ? ' · Ref ' + ref : ''}</div>
+      <div class="co-meta">${h(o.order_type || 'Regular')} · Placed ${fmtDate(o.created_at)}${period ? ' · ' + period : ''}${o.client_name ? ' · ' + clientLabel(o.client_name, o.client_display_name) : ''}${o.delivery_location && o.delivery_location.display_name ? ' · 📍 ' + h(o.delivery_location.display_name) : ''}${ref ? ' · Ref ' + ref : ''}</div>
     </section>
 
     ${amendReviewHtml}
@@ -3164,7 +3164,7 @@ async function viewOrderDrilldown(orderId) {
   <div id="dd-recon" style="margin-bottom:8px">${renderDDByItem()}</div>`;
 
   openModal(
-    `Delivery Breakdown — ${orderId}${order.client_name?` · ${order.client_name}`:''}`,
+    `Delivery Breakdown — ${orderId}${order.client_name?` · ${clientLabelText(order.client_name, order.client_display_name)}`:''}`,
     body,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>
      <button class="btn btn-secondary" ${dataAct('ddExportCSV')}>⬇ Excel</button>
@@ -3382,7 +3382,7 @@ function ddExportPDF() {
 
     <div class="ddp-sum">
       <div class="ddp-sumhead">
-        <div class="cell"><div class="k">Client</div><div class="v">${h(d.order.client_name || '—')}</div></div>
+        <div class="cell"><div class="k">Client</div><div class="v">${clientLabel(d.order.client_name, d.order.client_display_name) || '—'}</div></div>
         <div class="cell"><div class="k">Order</div><div class="v">${h(d.orderId)}</div></div>
         <div class="cell"><div class="k">Challans</div><div class="v">${dcs.length}${dcSub ? ` <span class="muted">(${dcSub})</span>` : ''}</div></div>
         <div class="cell"><div class="k">Status</div><div class="v"><span class="status">${h(statusLabel)}</span></div></div>

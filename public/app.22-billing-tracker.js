@@ -78,6 +78,7 @@ function btRender() {
     <div class="tabs" style="margin-bottom:14px">
       ${btSubtab('tower', 'Control Tower')}
       ${btSubtab('owners', 'Owner Performance')}
+      ${btSubtab('closure', 'Monthly Closure')}
       ${btSubtab('overview', 'Overview')}
       ${btSubtab('mytasks', 'My Tasks')}
       ${btSubtab('tobill', 'To Be Billed')}
@@ -94,6 +95,7 @@ async function btBody() {
   const body = document.getElementById('bt-body'); if (!body) return;
   if (APP._bt.tab === 'tower') return btTower(body);
   if (APP._bt.tab === 'owners') return btOwners(body);
+  if (APP._bt.tab === 'closure') return btClosure(body);
   if (APP._bt.tab === 'overview') return btOverview(body);
   if (APP._bt.tab === 'mytasks') return btMyTasks(body);
   if (APP._bt.tab === 'tobill') return btToBill(body);
@@ -172,7 +174,18 @@ function btTowerCols() {
     { k: 'submission_pct', label: 'Submission %', def: 0, get: i => `<span class="tw-num">${i.submission_pct}%</span>` },
     { k: 'progress', label: 'Progress', def: 1, special: 'progress' },
     { k: 'status', label: 'Status', def: 1, special: 'status' },
+    { k: 'closure_status', label: 'Closure', def: 1, special: 'closure' },
   ];
+}
+function btClosureBadge(s) {
+  const map = { closed: ['Closed', 'var(--success)'], exception: ['Exception', 'var(--danger)'], open: ['Open', 'var(--text-muted)'] };
+  const [l, c] = map[s] || map.open;
+  return `<span class="badge" style="background:var(--bg);border:1px solid var(--border);color:${c};font-size:.66rem">${l}</span>`;
+}
+function btMonthShort(m) {
+  if (!m || !/^\d{4}-\d{2}$/.test(m)) return m || '';
+  const d = new Date(m + '-01T00:00:00Z');
+  return d.toLocaleDateString('en-GB', { month: 'short', timeZone: 'UTC' }) + " '" + m.slice(2, 4);
 }
 function btTowerVisible() {
   const cols = btTowerCols();
@@ -219,6 +232,7 @@ function btTowerRender(body) {
     let tds = vis.map(c => {
       if (c.k === 'company') return `<td class="fz l"><span style="display:flex;gap:7px;align-items:flex-start"><span class="twirl">▸</span><span style="min-width:0"><b>${clientLabel(x.client_name, x.client_display_name)}</b>${x.location_name ? `<div class="u-subtiny">${h(x.location_name)}</div>` : ''}</span></span></td>`;
       if (c.special === 'status') return `<td>${btTowerStatus(x.status)}</td>`;
+      if (c.special === 'closure') return `<td>${btClosureBadge(x.closure_status)}</td>`;
       if (c.special === 'progress') { const p = x.progress_pct || 0, cls = p >= 100 ? 'ok' : (x.overdue > 0 ? 'bad' : ''); return `<td><span class="tw-prog ${cls}"><span class="tk"><span class="fl" style="width:${p}%"></span></span><span class="u-subtiny">${p}%</span></span></td>`; }
       return `<td>${c.get(x)}</td>`;
     }).join('');
@@ -226,7 +240,7 @@ function btTowerRender(body) {
     if (open) (x.categories || []).forEach(cat => {
       out += '<tr class="cat">' + vis.map(c => {
         if (c.k === 'company') return `<td class="fz catn">↳ ${h(cat.category)}</td>`;
-        if (c.special === 'status') return '<td></td>';
+        if (c.special === 'status' || c.special === 'closure') return '<td></td>';
         if (c.special === 'progress') { const p = cat.tasks ? Math.round(cat.submitted / cat.tasks * 100) : 0; return `<td class="u-subtiny">${p}%</td>`; }
         if (c.k === 'prev_outstanding_value') return `<td class="u-subtiny"></td>`;
         if (c.k === 'unbilled_value') return `<td class="u-subtiny">${fmt(cat.unbilled_value || 0)}</td>`;
@@ -367,6 +381,90 @@ async function btOwners(body) {
   const mo = document.getElementById('ow-month'); if (mo) mo.onchange = () => { st.month = mo.value; btOwners(body); };
 }
 function btOwnerPick(name) { const st = btTowerState(); st.owner = name; APP._bt.tab = 'tower'; btRender(); }
+
+// ── Monthly Closure (Slice 3) ────────────────────────────────────────────────
+const BT_ROLE_LABEL = { super_admin: 'Super Admin', finance_admin: 'Accounts Manager', ops_admin: 'Accounts Executive', ops_manager: 'Management' };
+async function btClosure(body) {
+  const r = await api('/billing/closures'); if (!r) return;
+  APP._bt.clos = r;
+  const canClose = !!r.can_close;
+  const thisMonth = new Date().toISOString().slice(0, 7);
+  const cmap = {}; (r.closures || []).forEach(c => { cmap[c.client_id + '|' + c.month] = c; });
+  const cellTones = { closed: ['var(--success)', 'var(--success-bg,#e3f3ea)'], exception: ['var(--danger)', 'var(--crit-bg,#fae4e6)'], open: ['var(--warning)', 'var(--amber-bg,#fbf0d8)'], future: ['var(--text-muted)', 'transparent'] };
+  const cell = (cid, m) => {
+    const future = m > thisMonth;
+    const c = cmap[cid + '|' + m];
+    const st = c ? (c.status === 'exception' ? 'exception' : 'closed') : (future ? 'future' : 'open');
+    const label = { closed: 'Closed', exception: 'Exc', open: 'Open', future: '·' }[st];
+    const [col, bg] = cellTones[st];
+    const act = canClose && !future ? dataAct('btClosureCell', cid, m, st) : '';
+    const tip = c ? `by ${h(c.closed_by_name || '')}${c.remarks ? ' — ' + h(c.remarks) : ''}` : (future ? 'future period' : 'open');
+    return `<td style="text-align:center;padding:5px 6px"><span ${act} title="${tip}" style="display:inline-block;min-width:52px;padding:3px 6px;border-radius:6px;font-size:.68rem;font-weight:700;color:${col};background:${bg};${canClose && !future ? 'cursor:pointer' : ''}">${label}</span></td>`;
+  };
+  const months = r.months || [];
+  const rows = (r.clients || []).map(cl => `<tr>
+    <td style="position:sticky;left:0;background:var(--surface);font-weight:600;white-space:nowrap;z-index:1">${clientLabel(cl.name, cl.display_name)}</td>
+    ${months.map(m => cell(cl.id, m)).join('')}</tr>`).join('');
+  body.innerHTML = `
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+      <h3 style="margin:0;font-size:1rem">Monthly closure matrix</h3>
+      <span class="u-subtiny">${h(btMonthLabel(r.from))} → ${h(btMonthLabel(r.to))}</span>
+      <div style="margin-left:auto;display:flex;gap:8px">${APP.user?.role === 'super_admin' ? `<button class="btn btn-secondary btn-sm" ${dataAct('btClosureConfig')}>⚙ Authorisers</button>` : ''}</div>
+    </div>
+    ${canClose ? `<div class="u-subtiny" style="margin-bottom:8px">Click a cell to close a month or reopen a closed one. A closed month locks its billing tasks from edits.</div>`
+      : `<div class="u-subtiny" style="margin-bottom:8px">View only — you are not an authorised closer.</div>`}
+    <div class="card" style="padding:0"><div class="table-wrap" style="overflow:auto"><table class="table" style="min-width:${120 + months.length * 70}px">
+      <thead><tr><th style="position:sticky;left:0;background:var(--surface-2,var(--bg));z-index:2">Company</th>${months.map(m => `<th style="text-align:center;font-size:.68rem;white-space:nowrap">${h(btMonthShort(m))}</th>`).join('')}</tr></thead>
+      <tbody>${rows || `<tr><td colspan="${months.length + 1}" class="u-empty" style="text-align:center;padding:24px">No active clients.</td></tr>`}</tbody>
+    </table></div></div>
+    <div class="u-subtiny" style="margin-top:10px;display:flex;gap:14px;flex-wrap:wrap;align-items:center">
+      ${btClosureBadge('closed')} reconciled &amp; submitted · ${btClosureBadge('exception')} closed with a carve-out · ${btClosureBadge('open')} still open · <span style="color:var(--text-muted)">· future</span>
+    </div>`;
+}
+function btClosureCell(cid, m, st) {
+  const r = APP._bt.clos || {};
+  const cl = (r.clients || []).find(c => c.id === cid);
+  const nm = cl ? clientLabelText(cl.name, cl.display_name) : cid;
+  if (st === 'closed' || st === 'exception') {
+    openModal(`Reopen ${h(nm)} · ${h(btMonthLabel(m))}`,
+      `<p class="u-muted" style="font-size:.84rem;margin:0 0 10px">Reopening unlocks this month's billing tasks for edits.</p>
+       <div class="form-group"><label>Reason <span style="color:var(--danger)">*</span></label><textarea id="cl-reason" rows="2" placeholder="Why reopen this month?"></textarea></div>`,
+      `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-danger" ${dataAct('btClosureReopen', cid, m)}>Reopen month</button>`);
+  } else {
+    openModal(`Close ${h(nm)} · ${h(btMonthLabel(m))}`,
+      `<p class="u-muted" style="font-size:.84rem;margin:0 0 10px">Confirm all cycles are reconciled and submissions complete. A closed month locks its tasks from edits.</p>
+       <div class="form-group"><label>Outcome</label><select id="cl-status" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:7px"><option value="closed">Closed</option><option value="exception">Closed with exception</option></select></div>
+       <div class="form-group"><label>Remarks <span class="u-subtiny">(required for an exception)</span></label><textarea id="cl-remarks" rows="2"></textarea></div>`,
+      `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-primary" ${dataAct('btClosureClose', cid, m)}>Close month</button>`);
+  }
+}
+async function btClosureClose(cid, m) {
+  const status = document.getElementById('cl-status')?.value || 'closed';
+  const remarks = (document.getElementById('cl-remarks')?.value || '').trim();
+  if (status === 'exception' && !remarks) { showToast('A reason is required for an exception', 'error'); return; }
+  const r = await api('/billing/closures', { method: 'POST', body: JSON.stringify({ client_id: cid, month: m, status, remarks }) });
+  if (!r) return; closeModal(); showToast(`Month closed${status === 'exception' ? ' (exception)' : ''}.`); btClosure(document.getElementById('bt-body'));
+}
+async function btClosureReopen(cid, m) {
+  const reason = (document.getElementById('cl-reason')?.value || '').trim();
+  if (!reason) { showToast('A reason is required', 'error'); return; }
+  const r = await api('/billing/closures/reopen', { method: 'POST', body: JSON.stringify({ client_id: cid, month: m, reason }) });
+  if (!r) return; closeModal(); showToast('Month reopened.'); btClosure(document.getElementById('bt-body'));
+}
+async function btClosureConfig() {
+  const r = APP._bt.clos || (await api('/billing/closure-config')) || {};
+  const roles = r.roles || ['super_admin'];
+  const assignable = r.assignable_roles || ['super_admin', 'finance_admin', 'ops_admin', 'ops_manager'];
+  openModal('Closure authorisers',
+    `<p class="u-muted" style="font-size:.84rem;margin:0 0 10px">Choose which roles may close or reopen a billing month. Super Admin is always allowed.</p>
+     <div style="display:grid;gap:4px">${assignable.map(rl => `<label style="display:flex;gap:8px;align-items:center;font-size:.86rem;padding:3px 2px"><input type="checkbox" data-crole="${h(rl)}" ${roles.includes(rl) ? 'checked' : ''} ${rl === 'super_admin' ? 'disabled checked' : ''}> ${h(BT_ROLE_LABEL[rl] || rl)}</label>`).join('')}</div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-primary" ${dataAct('btClosureConfigSave')}>Save</button>`);
+}
+async function btClosureConfigSave() {
+  const roles = [...document.querySelectorAll('[data-crole]')].filter(x => x.checked).map(x => x.getAttribute('data-crole'));
+  const r = await api('/billing/closure-config', { method: 'PUT', body: JSON.stringify({ roles }) });
+  if (!r) return; closeModal(); showToast('Authorisers updated.'); btClosure(document.getElementById('bt-body'));
+}
 
 // ── Overview ────────────────────────────────────────────────────────────────
 async function btOverview(body) {

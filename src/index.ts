@@ -7384,6 +7384,11 @@ export default {
       if (path==="/api/billing/reports"                          && method==="GET")  return handleBillingReports(request,env);
       if (path==="/api/billing/control-tower"                     && method==="GET")  return handleBillingControlTower(request,env);
       if (path==="/api/billing/client-invoices"                   && method==="GET")  return handleClientBillingInvoices(request,env);
+      if (path==="/api/billing/closures/reopen"                   && method==="POST") return handleReopenBillingMonth(request,env);
+      if (path==="/api/billing/closures"                          && method==="GET")  return handleListBillingClosures(request,env);
+      if (path==="/api/billing/closures"                          && method==="POST") return handleCloseBillingMonth(request,env);
+      if (path==="/api/billing/closure-config"                    && method==="GET")  return handleGetClosureConfig(request,env);
+      if (path==="/api/billing/closure-config"                    && method==="PUT")  return handlePutClosureConfig(request,env);
       if (path==="/api/billing/invoices"                         && method==="GET")  return handleListBillingInvoices(request,env);
       if (path==="/api/billing/invoices"                         && method==="POST") return handleCreateBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/history$/)&& method==="GET")  return handleBillingInvoiceHistory(request,env,path);
@@ -8722,7 +8727,7 @@ async function handleOrderDrilldown(request: Request, env: Env, path: string): P
   const dcStatusClause = isClient ? " AND dc.status != 'CANCELLED'" : "";
 
   const [order, {results: orderItems}, {results: dcs}] = await Promise.all([
-    env.DB.prepare(`SELECT o.*,c.name as client_name FROM orders o LEFT JOIN clients c ON o.client_id=c.id WHERE o.id=?`).bind(id).first(),
+    env.DB.prepare(`SELECT o.*,c.name as client_name,c.display_name as client_display_name FROM orders o LEFT JOIN clients c ON o.client_id=c.id WHERE o.id=?`).bind(id).first(),
     env.DB.prepare("SELECT * FROM order_items WHERE order_id=? ORDER BY name").bind(id).all(),
     env.DB.prepare(`SELECT dc.id, dc.status, dc.dc_number, dc.dispatched_at, dc.delivered_at,
       dc.total_qty, dc.delivered_qty, dc.driver_name, dc.vehicle_no
@@ -13519,6 +13524,11 @@ async function ensureBillingSchema(env: Env): Promise<void> {
        submission_target_date TEXT, status TEXT NOT NULL DEFAULT 'open', created_at TEXT DEFAULT (datetime('now')),
        UNIQUE (rule_id, period_key) )`,
     `CREATE INDEX IF NOT EXISTS idx_billcycle_rule ON billing_cycles (rule_id, period_start)`,
+    // Phase 2 slice 3 — monthly closure.
+    `CREATE TABLE IF NOT EXISTS billing_closures ( id TEXT PRIMARY KEY, client_id TEXT NOT NULL, month TEXT NOT NULL,
+       status TEXT NOT NULL DEFAULT 'closed', checklist TEXT, remarks TEXT, closed_by TEXT, closed_by_name TEXT,
+       closed_at TEXT DEFAULT (datetime('now')), UNIQUE (client_id, month) )`,
+    `CREATE INDEX IF NOT EXISTS idx_billing_closures_month ON billing_closures (month)`,
   ];
   for (const s of stmts) await env.DB.prepare(s).run().catch(() => {});
   for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT", "ack_reference TEXT", "ack_date TEXT", "variance_reason TEXT", "verified_by TEXT", "verified_by_name TEXT", "verified_at TEXT", "reversed_by TEXT", "reversed_by_name TEXT", "reversed_at TEXT", "reversal_reason TEXT"])
@@ -13556,6 +13566,28 @@ function requireBillingManager(user: JWTPayload | null): Response | null {
   const v = requireBilling(user); if (v) return v;
   if (!BILLING_MANAGER_ROLES.includes(user!.role)) return json({ error: "Only an Accounts Manager can do this." }, 403);
   return null;
+}
+// Who may close/reopen a billing month (PRD v1.2 slice 3). Configurable; defaults to
+// super_admin only, who can always close. Stored as a JSON role array in config.
+const CLOSURE_ASSIGNABLE_ROLES = ["super_admin", "finance_admin", "ops_admin", "ops_manager"];
+async function closureRoles(env: Env): Promise<string[]> {
+  let roles: string[] = [];
+  try { const raw = await getConfig(env, "billing_closure_roles", ""); roles = raw ? JSON.parse(raw) : []; } catch { roles = []; }
+  if (!Array.isArray(roles)) roles = [];
+  roles = roles.filter((r) => CLOSURE_ASSIGNABLE_ROLES.includes(String(r)));
+  if (!roles.includes("super_admin")) roles = ["super_admin", ...roles];
+  return roles;
+}
+async function canCloseBilling(env: Env, user: JWTPayload): Promise<boolean> {
+  return (await closureRoles(env)).includes(user.role);
+}
+function invoiceMonth(inv: Record<string, unknown>): string {
+  return String(inv.invoice_target_date || inv.invoice_date || inv.created_at || "").slice(0, 7);
+}
+async function isBillingMonthClosed(env: Env, clientId: string, month: string): Promise<boolean> {
+  if (!clientId || !month) return false;
+  const r = await env.DB.prepare("SELECT 1 FROM billing_closures WHERE client_id=? AND month=?").bind(clientId, month).first();
+  return !!r;
 }
 function billFreq(v: unknown): BillingFrequency {
   const s = String(v || "Monthly");
@@ -13788,6 +13820,7 @@ async function handleRecordBillingInvoice(request: Request, env: Env, path: stri
   const b = await request.json().catch(() => ({})) as Record<string, unknown>;
   const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!inv) return json({ error: "Invoice not found" }, 404);
+  if (await isBillingMonthClosed(env, String(inv.client_id), invoiceMonth(inv))) return json({ error: `This billing month (${invoiceMonth(inv)}) is closed. Reopen it before recording changes.`, code: "MONTH_CLOSED" }, 400);
   const invoiceNo = String(b.invoice_no || "").trim();
   const invoiceDate = String(b.invoice_date || "").trim();
   // Idempotent: re-recording with the same number is a no-op success.
@@ -13905,6 +13938,7 @@ async function handleReverseBillingInvoice(request: Request, env: Env, path: str
   if (!reason) return json({ error: "A reason is required to reverse an invoice." }, 400);
   const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!inv) return json({ error: "Invoice not found" }, 404);
+  if (await isBillingMonthClosed(env, String(inv.client_id), invoiceMonth(inv))) return json({ error: `This billing month (${invoiceMonth(inv)}) is closed. Reopen it before reversing an invoice.`, code: "MONTH_CLOSED" }, 400);
   if (String(inv.status) !== "Recorded") return json({ error: "Only a recorded (finalised) invoice can be reversed." }, 400);
   const { results: dcRows } = await env.DB.prepare("SELECT dc_id FROM billing_invoice_dcs WHERE invoice_id=?").bind(id).all();
   const dcIds = (dcRows as Array<{ dc_id: string }>).map((r) => r.dc_id);
@@ -13931,6 +13965,7 @@ async function handleBillingSubmission(request: Request, env: Env, path: string)
   const id = path.split("/")[4];
   const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!inv) return json({ error: "Invoice not found" }, 404);
+  if (await isBillingMonthClosed(env, String(inv.client_id), invoiceMonth(inv))) return json({ error: `This billing month (${invoiceMonth(inv)}) is closed. Reopen it before updating submission.`, code: "MONTH_CLOSED" }, 400);
   if (String(inv.status) !== "Recorded") return json({ error: "Record the invoice before tracking submission." }, 400);
   const b = await request.json().catch(() => ({})) as Record<string, unknown>;
   const dateOr = (k: string, cur: unknown) => b[k] !== undefined ? (b[k] ? String(b[k]) : null) : (cur != null ? String(cur) : null);
@@ -14207,6 +14242,11 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
       progress_pct: tasks ? Math.round(submitted / tasks * 100) : 0 };
   }).sort((a: any, b: any) => String(a.client_name).localeCompare(String(b.client_name)) || String(a.location_name || "").localeCompare(String(b.location_name || "")));
 
+  // Monthly closure status per client for the selected month.
+  const { results: closRows } = await env.DB.prepare("SELECT client_id, status FROM billing_closures WHERE month=?").bind(month).all();
+  const closureStatus = new Map((closRows as Array<{ client_id: string; status: string }>).map((c) => [String(c.client_id), String(c.status)]));
+  for (const r of finalRows) (r as any).closure_status = closureStatus.get(String((r as any).client_id)) || "open";
+
   const totals = finalRows.reduce((t: Record<string, number>, r) => {
     for (const k of ["tasks", "tobill", "invoiced", "tosubmit", "submitted", "overdue", "unbilled_count", "unbilled_value", "prev_outstanding_count", "prev_outstanding_value", "invoiced_value", "pending_value", "submitted_value"]) t[k] = (t[k] || 0) + num((r as Record<string, unknown>)[k]);
     return t;
@@ -14226,6 +14266,87 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
     return { ...o, clients };
   }).sort((a: any, b: any) => num(b.tasks) - num(a.tasks));
   return json({ month, months, locations: locRows.map((l) => ({ id: l.id, name: l.display_name })), rows: finalRows, owners, totals });
+}
+
+// GET /api/billing/closures?from=YYYY-MM&to=YYYY-MM — the FY closure matrix: active
+// clients × months with each client-month's status (closed / exception / open).
+async function handleListBillingClosures(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const q = new URL(request.url).searchParams;
+  const today = new Date().toISOString().slice(0, 10);
+  const y = Number(today.slice(0, 4)), mo = Number(today.slice(5, 7));
+  const fyStartY = mo >= 4 ? y : y - 1;                 // Indian FY: Apr–Mar
+  const defFrom = `${fyStartY}-04`;
+  const from = (q.get("from") || defFrom).slice(0, 7);
+  const addMonth = (ym: string, n: number) => { let yy = Number(ym.slice(0, 4)), mm = Number(ym.slice(5, 7)) + n; yy += Math.floor((mm - 1) / 12); mm = ((mm - 1) % 12 + 12) % 12 + 1; return `${yy}-${String(mm).padStart(2, "0")}`; };
+  const to = (q.get("to") || addMonth(from, 11)).slice(0, 7);
+  const months: string[] = []; for (let m = from; m <= to && months.length < 36; m = addMonth(m, 1)) months.push(m);
+  const { results: clients } = await env.DB.prepare("SELECT id, name, display_name FROM clients WHERE active=1 ORDER BY name").all();
+  const { results: closures } = await env.DB.prepare(
+    "SELECT client_id, month, status, closed_by_name, closed_at, remarks FROM billing_closures WHERE month>=? AND month<=?"
+  ).bind(from, to).all();
+  return json({ from, to, months, clients, closures, roles: await closureRoles(env), can_close: await canCloseBilling(env, user!), assignable_roles: CLOSURE_ASSIGNABLE_ROLES });
+}
+
+// POST /api/billing/closures { client_id, month, status, remarks } — close (or mark
+// an exception for) a client-month. Authoriser-gated (configurable, default super_admin).
+async function handleCloseBillingMonth(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  await ensureBillingSchema(env);
+  if (!(await canCloseBilling(env, user!))) return json({ error: "You are not authorised to close a billing month." }, 403);
+  const b = await request.json().catch(() => ({})) as { client_id?: string; month?: string; status?: string; remarks?: string; checklist?: unknown };
+  const clientId = String(b.client_id || "").trim();
+  const month = String(b.month || "").trim().slice(0, 7);
+  const status = b.status === "exception" ? "exception" : "closed";
+  if (!clientId || !/^\d{4}-\d{2}$/.test(month)) return json({ error: "client_id and a valid month (YYYY-MM) are required." }, 400);
+  const exists = await env.DB.prepare("SELECT id FROM clients WHERE id=?").bind(clientId).first();
+  if (!exists) return json({ error: "Client not found" }, 404);
+  const remarks = b.remarks != null ? String(b.remarks) : null;
+  const checklist = b.checklist != null ? JSON.stringify(b.checklist) : null;
+  if (status === "exception" && !remarks) return json({ error: "A reason is required to close a month with an exception." }, 400);
+  await env.DB.prepare(
+    `INSERT INTO billing_closures (id, client_id, month, status, checklist, remarks, closed_by, closed_by_name, closed_at)
+       VALUES (?,?,?,?,?,?,?,?,datetime('now'))
+     ON CONFLICT(client_id, month) DO UPDATE SET status=excluded.status, checklist=excluded.checklist, remarks=excluded.remarks,
+       closed_by=excluded.closed_by, closed_by_name=excluded.closed_by_name, closed_at=datetime('now')`
+  ).bind(uid(), clientId, month, status, checklist, remarks, user!.sub, user!.name).run();
+  await audit(env, user, "BILLING_MONTH_CLOSE", "billing_closure", `${clientId}:${month}`, undefined, status);
+  return json({ ok: true, status });
+}
+
+// POST /api/billing/closures/reopen { client_id, month, reason } — reopen a closed month.
+async function handleReopenBillingMonth(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  await ensureBillingSchema(env);
+  if (!(await canCloseBilling(env, user!))) return json({ error: "You are not authorised to reopen a billing month." }, 403);
+  const b = await request.json().catch(() => ({})) as { client_id?: string; month?: string; reason?: string };
+  const clientId = String(b.client_id || "").trim();
+  const month = String(b.month || "").trim().slice(0, 7);
+  const reason = String(b.reason || "").trim();
+  if (!clientId || !/^\d{4}-\d{2}$/.test(month)) return json({ error: "client_id and a valid month (YYYY-MM) are required." }, 400);
+  if (!reason) return json({ error: "A reason is required to reopen a month." }, 400);
+  await env.DB.prepare("DELETE FROM billing_closures WHERE client_id=? AND month=?").bind(clientId, month).run();
+  await audit(env, user, "BILLING_MONTH_REOPEN", "billing_closure", `${clientId}:${month}`, undefined, reason.slice(0, 80));
+  return json({ ok: true, status: "open" });
+}
+
+// GET/PUT /api/billing/closure-config — the configurable closure authoriser roles.
+async function handleGetClosureConfig(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  await ensureBillingSchema(env);
+  return json({ roles: await closureRoles(env), can_close: await canCloseBilling(env, user!), assignable_roles: CLOSURE_ASSIGNABLE_ROLES });
+}
+async function handlePutClosureConfig(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin can change the closure authorisers." }, 403);
+  await ensureBillingSchema(env);
+  const b = await request.json().catch(() => ({})) as { roles?: string[] };
+  const roles = (Array.isArray(b.roles) ? b.roles : []).map(String).filter((r) => CLOSURE_ASSIGNABLE_ROLES.includes(r));
+  const finalRoles = roles.includes("super_admin") ? roles : ["super_admin", ...roles];
+  await setConfig(env, "billing_closure_roles", JSON.stringify([...new Set(finalRoles)]), user!.sub);
+  await audit(env, user, "BILLING_CLOSURE_ROLES", "config", "billing_closure_roles", undefined, finalRoles.join(","));
+  return json({ ok: true, roles: await closureRoles(env) });
 }
 
 // GET /api/billing/client-invoices — a client's own SUBMITTED invoices only
