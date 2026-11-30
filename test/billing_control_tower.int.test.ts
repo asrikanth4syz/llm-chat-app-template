@@ -30,16 +30,18 @@ beforeAll(async () => {
   await d.prepare("INSERT OR IGNORE INTO billing_rules (id,client_id,location_id,rule_name,frequency) VALUES ('rule-A','cCT','loc-A','Acme BLR','Monthly')").run();
   await d.prepare("INSERT OR IGNORE INTO billing_rules (id,client_id,location_id,rule_name,frequency) VALUES ('rule-B','cCT','loc-B','Acme HYD','Monthly')").run();
   // Month 2026-11 tasks.
-  const inv = (id: string, rule: string, cat: string, status: string, sub: string, total: number, tgt: string, subTgt: string, subDate: string | null, alloc: number) =>
-    d.prepare("INSERT OR IGNORE INTO billing_invoices (id,client_id,rule_id,category,status,submission_status,total_amount,allocated_value,invoice_target_date,submission_target_date,submitted_date,invoice_date) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-      .bind(id, "cCT", rule, cat, status, sub, total, alloc, tgt, subTgt, subDate, tgt).run();
-  await inv("i1", "rule-A", "Pantry", "Recorded", "Submitted", 10000, "2026-11-05", "2026-11-10", "2026-11-08", 10000);
-  await inv("i2", "rule-A", "Water", "Recorded", "Pending", 5000, "2026-11-05", "2026-11-10", null, 5000);     // submission overdue
-  await inv("i3", "rule-B", "Pantry", "Draft", "Not Ready", 0, "2026-11-15", "2026-11-20", null, 3000);         // prep overdue
-  await inv("i4", "rule-A", "Pantry", "Recorded", "Submitted", 9999, "2026-10-05", "2026-10-10", "2026-10-08", 9999); // other month
-  // Unbilled DC backlog for cCT @ loc-A worth 7000.
+  const inv = (id: string, rule: string, cat: string, status: string, sub: string, total: number, tgt: string, subTgt: string, subDate: string | null, alloc: number, owner: string, no: string | null) =>
+    d.prepare("INSERT OR IGNORE INTO billing_invoices (id,client_id,rule_id,category,status,submission_status,total_amount,allocated_value,invoice_target_date,submission_target_date,submitted_date,invoice_date,owner_name,invoice_no) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .bind(id, "cCT", rule, cat, status, sub, total, alloc, tgt, subTgt, subDate, tgt, owner, no).run();
+  await inv("i1", "rule-A", "Pantry", "Recorded", "Submitted", 10000, "2026-11-05", "2026-11-10", "2026-11-08", 10000, "Meera", "INV-1");
+  await inv("i2", "rule-A", "Water", "Recorded", "Pending", 5000, "2026-11-05", "2026-11-10", null, 5000, "Meera", null);     // submission overdue
+  await inv("i3", "rule-B", "Pantry", "Draft", "Not Ready", 0, "2026-11-15", "2026-11-20", null, 3000, "Raj", null);           // prep overdue
+  await inv("i4", "rule-A", "Pantry", "Recorded", "Submitted", 9999, "2026-10-05", "2026-10-10", "2026-10-08", 9999, "Meera", "INV-4"); // other month, submitted
+  // Unbilled DC backlog for cCT @ loc-A: 7000 delivered this month + 4000 delivered last month (carry-forward).
   await d.prepare("INSERT OR IGNORE INTO orders (id,client_id,location_id,status,created_by,subtotal,gst,grand_total) VALUES ('O-ub','cCT','loc-A','DELIVERED','u-fin',7000,0,7000)").run();
   await d.prepare("INSERT OR IGNORE INTO delivery_challans (id,order_id,status,dc_number,billed,delivered_at) VALUES ('dc-ub','O-ub','DELIVERED','DCUB',0,datetime('now'))").run();
+  await d.prepare("INSERT OR IGNORE INTO orders (id,client_id,location_id,status,created_by,subtotal,gst,grand_total) VALUES ('O-ub2','cCT','loc-A','DELIVERED','u-fin',4000,0,4000)").run();
+  await d.prepare("INSERT OR IGNORE INTO delivery_challans (id,order_id,status,dc_number,billed,delivered_at) VALUES ('dc-ub2','O-ub2','DELIVERED','DCUB2',0,'2026-10-15')").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-fin','fin@sp.test','SEED:pw123','finance_admin','Meera','V','M',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cu','cu@sp.test','SEED:pw123','client_user','Sana','V','S',1,'cCT')").run();
   finTok = await login("fin@sp.test", "pw123"); cuTok = await login("cu@sp.test", "pw123");
@@ -61,8 +63,10 @@ describe("Monthly Billing Control Tower", () => {
     expect(A.invoiced_value).toBe(15000);
     expect(A.pending_value).toBe(5000);
     expect(A.submitted_value).toBe(10000);
-    expect(A.unbilled_value).toBe(7000);
-    expect(A.unbilled_count).toBe(1);
+    expect(A.unbilled_value).toBe(11000);          // 7000 this month + 4000 carried forward
+    expect(A.unbilled_count).toBe(2);
+    expect(A.prev_outstanding_value).toBe(4000);   // the October DC
+    expect(A.prev_outstanding_count).toBe(1);
     expect(A.status).toBe("Overdue");
     // category breakdown within loc-A
     const cats = Object.fromEntries((A.categories || []).map((c: any) => [c.category, c]));
@@ -76,7 +80,7 @@ describe("Monthly Billing Control Tower", () => {
     const sum = (k: string) => mine.reduce((s: number, x: any) => s + (Number(x[k]) || 0), 0);
     expect(sum("tasks")).toBe(3);              // i1, i2, i3 (October i4 excluded)
     expect(sum("submitted")).toBe(1);
-    expect(sum("unbilled_value") + sum("invoiced_value")).toBe(22000); // scope for cCT
+    expect(sum("unbilled_value") + sum("invoiced_value")).toBe(26000); // scope for cCT (11000 + 15000)
     expect((r.months || []).includes("2026-11")).toBe(true);
     expect((r.locations || []).some((l: any) => l.id === "loc-A")).toBe(true);
   });
@@ -94,5 +98,31 @@ describe("Monthly Billing Control Tower", () => {
     const r = await (await get("/api/billing/control-tower?month=2026-10", finTok)).json() as any;
     const tasks = (r.rows || []).filter((x: any) => x.client_id === "cCT").reduce((s: number, x: any) => s + x.tasks, 0);
     expect(tasks).toBe(1); // only i4
+  });
+
+  it("returns owner performance (slice 2) across the month's tasks", async () => {
+    const r = await (await get("/api/billing/control-tower?month=2026-11", finTok)).json() as any;
+    const byOwner = Object.fromEntries((r.owners || []).map((o: any) => [o.owner_name, o]));
+    expect(byOwner["Meera"]).toMatchObject({ clients: 1, tasks: 2, invoiced: 2, tosubmit: 1, submitted: 1, overdue: 1 });
+    expect(byOwner["Raj"]).toMatchObject({ tasks: 1, tobill: 1, overdue: 1 });
+  });
+
+  it("filters by owner (and drops the owner-less unbilled backlog)", async () => {
+    const r = await (await get("/api/billing/control-tower?month=2026-11&owner=Meera", finTok)).json() as any;
+    const mine = (r.rows || []).filter((x: any) => x.client_id === "cCT");
+    expect(mine.length).toBe(1);                 // only loc-A (Meera's tasks)
+    expect(mine[0].location_id).toBe("loc-A");
+    expect(mine[0].tasks).toBe(2);
+    expect(mine[0].unbilled_value).toBe(0);      // backlog has no owner, excluded under an owner filter
+  });
+});
+
+describe("Client 'My Invoices' landing", () => {
+  it("returns only the caller's submitted invoices; internal roles are blocked", async () => {
+    expect((await get("/api/billing/client-invoices", finTok)).status).toBe(403); // not a client role
+    const r = await (await get("/api/billing/client-invoices", cuTok)).json() as any;
+    const nums = (r.invoices || []).map((x: any) => x.invoice_no).sort();
+    expect(nums).toEqual(["INV-1", "INV-4"]);    // submitted only (i2 pending, i3 draft excluded)
+    expect(r.client_id).toBe("cCT");
   });
 });

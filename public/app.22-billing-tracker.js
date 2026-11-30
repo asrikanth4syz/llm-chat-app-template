@@ -77,6 +77,7 @@ function btRender() {
   el.innerHTML = `
     <div class="tabs" style="margin-bottom:14px">
       ${btSubtab('tower', 'Control Tower')}
+      ${btSubtab('owners', 'Owner Performance')}
       ${btSubtab('overview', 'Overview')}
       ${btSubtab('mytasks', 'My Tasks')}
       ${btSubtab('tobill', 'To Be Billed')}
@@ -92,6 +93,7 @@ function btGo(tab) { APP._bt.tab = tab; btRender(); }
 async function btBody() {
   const body = document.getElementById('bt-body'); if (!body) return;
   if (APP._bt.tab === 'tower') return btTower(body);
+  if (APP._bt.tab === 'owners') return btOwners(body);
   if (APP._bt.tab === 'overview') return btOverview(body);
   if (APP._bt.tab === 'mytasks') return btMyTasks(body);
   if (APP._bt.tab === 'tobill') return btToBill(body);
@@ -151,7 +153,7 @@ function btMonthLabel(m) {
   const d = new Date(m + '-01T00:00:00Z');
   return d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
 }
-function btTowerState() { APP._bt.tower = APP._bt.tower || { month: '', location: '', status: '', expanded: {}, allExpanded: false }; return APP._bt.tower; }
+function btTowerState() { APP._bt.tower = APP._bt.tower || { month: '', location: '', status: '', owner: '', expanded: {}, allExpanded: false }; return APP._bt.tower; }
 function btTowerCols() {
   const n = (k, crit) => i => btTwNum(i[k], crit, i.client_name);
   const m = k => i => btTwMoney(i[k], i.client_name);
@@ -164,6 +166,7 @@ function btTowerCols() {
     { k: 'submitted', label: 'Submitted', def: 1, get: n('submitted') },
     { k: 'overdue', label: 'Overdue', def: 1, get: n('overdue', 1) },
     { k: 'unbilled_value', label: 'Unbilled value', def: 1, get: m('unbilled_value') },
+    { k: 'prev_outstanding_value', label: 'Prev. outstanding', def: 1, get: m('prev_outstanding_value') },
     { k: 'invoiced_value', label: 'Invoiced value', def: 0, get: m('invoiced_value') },
     { k: 'billing_pct', label: 'Billing %', def: 0, get: i => `<span class="tw-num">${i.billing_pct}%</span>` },
     { k: 'submission_pct', label: 'Submission %', def: 0, get: i => `<span class="tw-num">${i.submission_pct}%</span>` },
@@ -191,6 +194,7 @@ async function btTower(body) {
   const qs = new URLSearchParams();
   if (st.month) qs.set('month', st.month);
   if (st.location) qs.set('location', st.location);
+  if (st.owner) qs.set('owner', st.owner);
   body.innerHTML = `<div class="u-muted" style="padding:16px">Loading…</div>`;
   const r = await api('/billing/control-tower' + (qs.toString() ? '?' + qs : '')); if (!r) return;
   APP._bt.towerData = r;
@@ -224,6 +228,7 @@ function btTowerRender(body) {
         if (c.k === 'company') return `<td class="fz catn">↳ ${h(cat.category)}</td>`;
         if (c.special === 'status') return '<td></td>';
         if (c.special === 'progress') { const p = cat.tasks ? Math.round(cat.submitted / cat.tasks * 100) : 0; return `<td class="u-subtiny">${p}%</td>`; }
+        if (c.k === 'prev_outstanding_value') return `<td class="u-subtiny"></td>`;
         if (c.k === 'unbilled_value') return `<td class="u-subtiny">${fmt(cat.unbilled_value || 0)}</td>`;
         if (c.k === 'invoiced_value') return `<td class="u-subtiny">${fmt(cat.invoiced_value || 0)}</td>`;
         if (c.k === 'billing_pct') { const p = cat.tasks ? Math.round(cat.invoiced / cat.tasks * 100) : 0; return `<td class="u-subtiny">${p}%</td>`; }
@@ -239,7 +244,7 @@ function btTowerRender(body) {
     if (c.special === 'progress') { const p = T.tasks ? Math.round(T.submitted / T.tasks * 100) : 0; return `<td>${p}%</td>`; }
     if (c.k === 'billing_pct') return `<td>${T.billing_pct || 0}%</td>`;
     if (c.k === 'submission_pct') { const p = T.invoiced ? Math.round(T.submitted / T.invoiced * 100) : 0; return `<td>${p}%</td>`; }
-    if (c.k === 'unbilled_value' || c.k === 'invoiced_value') return `<td>${fmt(T[c.k] || 0)}</td>`;
+    if (c.k === 'unbilled_value' || c.k === 'invoiced_value' || c.k === 'prev_outstanding_value') return `<td>${fmt(T[c.k] || 0)}</td>`;
     return `<td>${Number(T[c.k]) || 0}</td>`;
   }).join('') + '</tr>';
   body.innerHTML = `
@@ -253,6 +258,9 @@ function btTowerRender(body) {
       <div><label class="u-subtiny" style="display:block;margin-bottom:3px">STATUS</label>
         <select id="tw-status" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)">
           <option value="">All statuses</option>${['Open', 'Overdue', 'Completed'].map(s => `<option ${st.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
+      <div><label class="u-subtiny" style="display:block;margin-bottom:3px">OWNER</label>
+        <select id="tw-owner" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)">
+          <option value="">All owners</option>${(r.owners || []).map(o => `<option ${st.owner === o.owner_name ? 'selected' : ''}>${h(o.owner_name)}</option>`).join('')}</select></div>
       <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
         <button class="btn btn-secondary btn-sm" ${dataAct('btTowerColsMenu')}>⚙ Columns</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('btTowerExpandAll')}>${st.allExpanded ? '⊟ Collapse all' : '⊞ Expand all'}</button>
@@ -278,6 +286,7 @@ function btTowerRender(body) {
   const mo = document.getElementById('tw-month'); if (mo) mo.onchange = () => { st.month = mo.value; btTower(body); };
   const lo = document.getElementById('tw-loc'); if (lo) lo.onchange = () => { st.location = lo.value; btTower(body); };
   const so = document.getElementById('tw-status'); if (so) so.onchange = () => { st.status = so.value; btTowerRender(body); };
+  const ow = document.getElementById('tw-owner'); if (ow) ow.onchange = () => { st.owner = ow.value; btTower(body); };
 }
 function btTowerStatus(s) {
   const map = { Completed: 'var(--success)', Open: 'var(--text-muted)', Overdue: 'var(--danger)' };
@@ -325,6 +334,39 @@ function btFallbackCopy(text, done) {
   try { document.execCommand('copy'); done(); } catch (e) { showToast('Copy not available here', 'error'); }
   document.body.removeChild(ta);
 }
+
+// ── Owner Performance (Slice 2) ──────────────────────────────────────────────
+async function btOwners(body) {
+  const st = btTowerState();
+  const qs = new URLSearchParams();
+  if (st.month) qs.set('month', st.month);
+  if (st.location) qs.set('location', st.location);
+  body.innerHTML = `<div class="u-muted" style="padding:16px">Loading…</div>`;
+  const r = await api('/billing/control-tower' + (qs.toString() ? '?' + qs : '')); if (!r) return;
+  if (!st.month) st.month = r.month;
+  const owners = r.owners || [];
+  const row = o => `<tr style="cursor:pointer" ${dataAct('btOwnerPick', o.owner_name)}>
+    <td><b>${h(o.owner_name)}</b><div class="u-subtiny">${o.submitted || 0} of ${o.tasks || 0} submitted</div></td>
+    <td class="u-right">${o.clients || 0}</td><td class="u-right">${o.tasks || 0}</td>
+    <td class="u-right">${o.tobill || 0}</td><td class="u-right">${o.tosubmit || 0}</td>
+    <td class="u-right">${o.submitted || 0}</td>
+    <td class="u-right" style="${o.overdue ? 'color:var(--danger);font-weight:700' : ''}">${o.overdue || 0}</td>
+    <td class="u-right" style="font-variant-numeric:tabular-nums">${fmt(o.invoiced_value || 0)}</td>
+    <td class="u-right" style="font-variant-numeric:tabular-nums">${fmt(o.submitted_value || 0)}</td></tr>`;
+  body.innerHTML = `
+    <div style="display:flex;gap:10px;align-items:flex-end;margin-bottom:14px">
+      <div><label class="u-subtiny" style="display:block;margin-bottom:3px">BILLING MONTH</label>
+        <select id="ow-month" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)">
+          ${(r.months || [st.month]).map(m => `<option value="${h(m)}" ${st.month === m ? 'selected' : ''}>${h(btMonthLabel(m))}</option>`).join('')}</select></div>
+      <div class="u-subtiny" style="margin-left:auto">Click an owner to filter the Control Tower by that owner.</div>
+    </div>
+    <div class="card" style="padding:0"><div class="table-wrap"><table class="table">
+      <thead><tr><th>Owner</th><th class="u-right">Clients</th><th class="u-right">Tasks</th><th class="u-right">To bill</th><th class="u-right">To submit</th><th class="u-right">Submitted</th><th class="u-right">Overdue</th><th class="u-right">Invoiced value</th><th class="u-right">Submitted value</th></tr></thead>
+      <tbody>${owners.map(row).join('') || `<tr><td colspan="9" class="u-empty" style="text-align:center;padding:24px">No billing owners for ${h(btMonthLabel(st.month))}.</td></tr>`}</tbody>
+    </table></div></div>`;
+  const mo = document.getElementById('ow-month'); if (mo) mo.onchange = () => { st.month = mo.value; btOwners(body); };
+}
+function btOwnerPick(name) { const st = btTowerState(); st.owner = name; APP._bt.tab = 'tower'; btRender(); }
 
 // ── Overview ────────────────────────────────────────────────────────────────
 async function btOverview(body) {

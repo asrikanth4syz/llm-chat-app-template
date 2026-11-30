@@ -1311,6 +1311,37 @@ async function renderMyStatement(main) {
     ${_financeInvoiceTable(invoices, false)}`;
 }
 
+// Client-facing "My Invoices" — the client's own SUBMITTED invoices only
+// (PRD v1.2 role landing). Read-only; scoped server-side to the caller's client.
+async function renderMyInvoices(main) {
+  main.innerHTML = `<div class="loading-state"><div class="spinner"></div><p>Loading invoices…</p></div>`;
+  const r = await api('/billing/client-invoices');
+  if (!r) { main.innerHTML = `<div class="card" style="padding:20px">Unable to load your invoices.</div>`; return; }
+  const inv = r.invoices || [];
+  const total = inv.reduce((s, x) => s + (Number(x.total_amount) || 0), 0);
+  const rows = inv.map(x => `<tr>
+    <td style="font-weight:600">${h(x.invoice_no || '—')}</td>
+    <td>${x.invoice_date ? fmtDate(x.invoice_date) : '—'}</td>
+    <td>${x.category ? h(x.category) : '—'}</td>
+    <td>${h(x.po_number || '—')}</td>
+    <td style="text-align:right">${x.taxable_amount != null ? fmt(x.taxable_amount) : '—'}</td>
+    <td style="text-align:right">${x.gst_amount != null ? fmt(x.gst_amount) : '—'}</td>
+    <td style="text-align:right;font-weight:600">${fmt(x.total_amount || 0)}</td>
+    <td>${x.submitted_date ? fmtDate(x.submitted_date) : '—'}</td>
+  </tr>`).join('');
+  main.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+      <h2 style="margin:0">My Invoices</h2>
+      <button class="btn btn-secondary" onclick="renderMyInvoices(document.getElementById('main-content'))">Refresh</button>
+    </div>
+    <p class="u-muted" style="margin:0 0 14px;font-size:.88rem">Invoices issued and submitted to your organisation.</p>
+    <div class="card" style="padding:0;overflow-x:auto"><table class="table">
+      <thead><tr><th>Invoice no.</th><th>Date</th><th>Category</th><th>PO</th><th style="text-align:right">Taxable</th><th style="text-align:right">GST</th><th style="text-align:right">Amount with tax</th><th>Submitted</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="8" style="text-align:center;padding:26px;color:var(--muted)">No submitted invoices yet.</td></tr>`}</tbody>
+      ${inv.length ? `<tfoot><tr><td colspan="6" style="text-align:right;font-weight:700">Total (${inv.length})</td><td style="text-align:right;font-weight:700">${fmt(total)}</td><td></td></tr></tfoot>` : ''}
+    </table></div>`;
+}
+
 /* ============================================================
  * Zoho Delivery Challans — read-only finance register (Billing & Finance).
  * Mirrors Zoho Inventory's delivery challans so Finance can see, per customer

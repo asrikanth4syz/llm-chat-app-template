@@ -7383,6 +7383,7 @@ export default {
       if (path==="/api/billing/overview"                         && method==="GET")  return handleBillingOverview(request,env);
       if (path==="/api/billing/reports"                          && method==="GET")  return handleBillingReports(request,env);
       if (path==="/api/billing/control-tower"                     && method==="GET")  return handleBillingControlTower(request,env);
+      if (path==="/api/billing/client-invoices"                   && method==="GET")  return handleClientBillingInvoices(request,env);
       if (path==="/api/billing/invoices"                         && method==="GET")  return handleListBillingInvoices(request,env);
       if (path==="/api/billing/invoices"                         && method==="POST") return handleCreateBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/history$/)&& method==="GET")  return handleBillingInvoiceHistory(request,env,path);
@@ -14090,6 +14091,7 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
   const today = new Date().toISOString().slice(0, 10);
   const month = (q.get("month") || today.slice(0, 7)).slice(0, 7);
   const locFilter = (q.get("location") || "").trim();
+  const ownerFilter = (q.get("owner") || "").trim();
   const num = (v: unknown) => Number(v || 0);
 
   const locRows = ((await env.DB.prepare("SELECT id, display_name FROM client_locations WHERE active=1").all().catch(() => ({ results: [] }))).results || []) as Array<{ id: string; display_name: string }>;
@@ -14098,20 +14100,24 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
   // Month's billing tasks. A task's month is its billing-period target (falling back
   // to the invoice date, then creation). Location comes from the task's rule.
   const { results: taskRows } = await env.DB.prepare(
-    `SELECT bi.id, bi.client_id, bi.category, bi.status, bi.submission_status, bi.exception,
+    `SELECT bi.id, bi.client_id, bi.category, bi.status, bi.submission_status, bi.exception, bi.owner, bi.owner_name,
        bi.allocated_value, bi.total_amount, bi.invoice_target_date, bi.submission_target_date, bi.submitted_date,
        c.name AS client_name, c.display_name AS client_display_name, r.location_id AS location_id
      FROM billing_invoices bi LEFT JOIN clients c ON bi.client_id=c.id LEFT JOIN billing_rules r ON bi.rule_id=r.id
      WHERE bi.status!='Cancelled' AND substr(COALESCE(bi.invoice_target_date, bi.invoice_date, bi.created_at),1,7)=?`
   ).bind(month).all();
 
-  // Unbilled DC backlog (all-time), by client + delivery location.
+  // Unbilled DC backlog (all-time), by client + delivery location, split into the
+  // part delivered before the selected month (previous-period outstanding / carry-
+  // forward) and the rest.
   const { results: unbRows } = await env.DB.prepare(
-    `SELECT o.client_id AS client_id, o.location_id AS location_id, COUNT(*) AS n, COALESCE(SUM(COALESCE(o.grand_total,0)),0) AS v
+    `SELECT o.client_id AS client_id, o.location_id AS location_id, COUNT(*) AS n, COALESCE(SUM(COALESCE(o.grand_total,0)),0) AS v,
+       SUM(CASE WHEN substr(COALESCE(dc.delivered_at,''),1,7) < ? THEN 1 ELSE 0 END) AS prev_n,
+       SUM(CASE WHEN substr(COALESCE(dc.delivered_at,''),1,7) < ? THEN COALESCE(o.grand_total,0) ELSE 0 END) AS prev_v
      FROM delivery_challans dc LEFT JOIN orders o ON dc.order_id=o.id
      WHERE dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0 AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)
      GROUP BY o.client_id, o.location_id`
-  ).all();
+  ).bind(month, month).all();
   const { results: clientRows } = await env.DB.prepare("SELECT id, name, display_name FROM clients").all();
   const cName = new Map((clientRows as Array<Record<string, unknown>>).map((c) => [String(c.id), { name: String(c.name || ""), display: c.display_name != null ? String(c.display_name) : null }]));
 
@@ -14122,9 +14128,18 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
     key: keyOf(cid, lid), client_id: cid, client_name: cn, client_display_name: cd,
     location_id: lid || null, location_name: lid ? (locName.get(lid) || null) : null,
     tasks: 0, tobill: 0, invoiced: 0, tosubmit: 0, submitted: 0, overdue: 0,
-    unbilled_count: 0, unbilled_value: 0, invoiced_value: 0, pending_value: 0, submitted_value: 0,
+    unbilled_count: 0, unbilled_value: 0, prev_outstanding_count: 0, prev_outstanding_value: 0,
+    invoiced_value: 0, pending_value: 0, submitted_value: 0,
     next_deadline: null as string | null, _cats: new Map<string, Agg>(),
   });
+  // Owner performance (Slice 2): aggregated across the month's tasks, independent of
+  // the owner filter so the Owner Performance view always lists every owner.
+  const ownerMap = new Map<string, Agg>();
+  const ownerOf = (nameRaw: unknown): Agg => {
+    const nm = String(nameRaw || "").trim() || "Unassigned";
+    if (!ownerMap.has(nm)) ownerMap.set(nm, { owner_name: nm, _clients: new Set<string>(), tasks: 0, tobill: 0, invoiced: 0, tosubmit: 0, submitted: 0, overdue: 0, invoiced_value: 0, submitted_value: 0 });
+    return ownerMap.get(nm)!;
+  };
   const catOf = (row: Agg, cat: string): Agg => {
     const m = row._cats as Map<string, Agg>;
     if (!m.has(cat)) m.set(cat, { category: cat, tasks: 0, tobill: 0, invoiced: 0, tosubmit: 0, submitted: 0, overdue: 0, unbilled_value: 0, invoiced_value: 0, submitted_value: 0 });
@@ -14136,15 +14151,25 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
     const lid = t0.location_id ? String(t0.location_id) : "";
     if (locFilter && lid !== locFilter) continue;
     const cid = String(t0.client_id);
-    const key = keyOf(cid, lid);
-    if (!rowMap.has(key)) rowMap.set(key, mkRow(cid, lid, String(t0.client_name || ""), t0.client_display_name != null ? String(t0.client_display_name) : null));
-    const row = rowMap.get(key)!;
-    const cat = catOf(row, String(t0.category || "—"));
     const rec = t0.status === "Recorded";
     const sub = t0.submission_status === "Submitted";
     const prepOverdue = !rec && t0.invoice_target_date && String(t0.invoice_target_date) < today;
     const subOverdue = rec && !sub && t0.submission_target_date && String(t0.submission_target_date) < today;
     const over = prepOverdue || subOverdue;
+    // Owner performance — every month task, regardless of the owner filter.
+    const ow = ownerOf(t0.owner_name);
+    (ow._clients as Set<string>).add(cid);
+    bump(ow, "tasks"); if (!rec) bump(ow, "tobill");
+    if (rec) { bump(ow, "invoiced"); bump(ow, "invoiced_value", num(t0.total_amount)); }
+    if (rec && !sub) bump(ow, "tosubmit");
+    if (sub) { bump(ow, "submitted"); bump(ow, "submitted_value", num(t0.total_amount)); }
+    if (over) bump(ow, "overdue");
+    // The row grid honours the owner filter.
+    if (ownerFilter && String(t0.owner_name || "").trim() !== ownerFilter) continue;
+    const key = keyOf(cid, lid);
+    if (!rowMap.has(key)) rowMap.set(key, mkRow(cid, lid, String(t0.client_name || ""), t0.client_display_name != null ? String(t0.client_display_name) : null));
+    const row = rowMap.get(key)!;
+    const cat = catOf(row, String(t0.category || "—"));
     for (const o of [row, cat]) {
       bump(o, "tasks"); if (!rec) bump(o, "tobill");
       if (rec) { bump(o, "invoiced"); bump(o, "invoiced_value", num(t0.total_amount)); }
@@ -14158,7 +14183,8 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
       if (dl && (!row.next_deadline || dl < String(row.next_deadline))) row.next_deadline = dl;
     }
   }
-  for (const u of unbRows as Array<Record<string, unknown>>) {
+  // The unbilled backlog has no owner, so it is folded in only when not filtering by owner.
+  if (!ownerFilter) for (const u of unbRows as Array<Record<string, unknown>>) {
     if (!u.client_id) continue;
     const lid = u.location_id ? String(u.location_id) : "";
     if (locFilter && lid !== locFilter) continue;
@@ -14167,6 +14193,7 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
     if (!rowMap.has(key)) { const c = cName.get(cid); rowMap.set(key, mkRow(cid, lid, c?.name || cid, c?.display || null)); }
     const row = rowMap.get(key)!;
     bump(row, "unbilled_count", num(u.n)); bump(row, "unbilled_value", num(u.v));
+    bump(row, "prev_outstanding_count", num(u.prev_n)); bump(row, "prev_outstanding_value", num(u.prev_v));
   }
 
   const finalRows = [...rowMap.values()].map((r) => {
@@ -14181,7 +14208,7 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
   }).sort((a: any, b: any) => String(a.client_name).localeCompare(String(b.client_name)) || String(a.location_name || "").localeCompare(String(b.location_name || "")));
 
   const totals = finalRows.reduce((t: Record<string, number>, r) => {
-    for (const k of ["tasks", "tobill", "invoiced", "tosubmit", "submitted", "overdue", "unbilled_count", "unbilled_value", "invoiced_value", "pending_value", "submitted_value"]) t[k] = (t[k] || 0) + num((r as Record<string, unknown>)[k]);
+    for (const k of ["tasks", "tobill", "invoiced", "tosubmit", "submitted", "overdue", "unbilled_count", "unbilled_value", "prev_outstanding_count", "prev_outstanding_value", "invoiced_value", "pending_value", "submitted_value"]) t[k] = (t[k] || 0) + num((r as Record<string, unknown>)[k]);
     return t;
   }, {});
   totals.scope = num(totals.unbilled_value) + num(totals.invoiced_value);
@@ -14194,7 +14221,27 @@ async function handleBillingControlTower(request: Request, env: Env): Promise<Re
     `SELECT DISTINCT substr(COALESCE(invoice_target_date, invoice_date, created_at),1,7) AS m FROM billing_invoices WHERE status!='Cancelled' ORDER BY m DESC LIMIT 36`
   ).all();
   const months = [...new Set([today.slice(0, 7), ...(monthRows as Array<{ m: string }>).map((x) => x.m).filter(Boolean)])].sort().reverse();
-  return json({ month, months, locations: locRows.map((l) => ({ id: l.id, name: l.display_name })), rows: finalRows, totals });
+  const owners = [...ownerMap.values()].map((o) => {
+    const clients = (o._clients as Set<string>).size; delete o._clients;
+    return { ...o, clients };
+  }).sort((a: any, b: any) => num(b.tasks) - num(a.tasks));
+  return json({ month, months, locations: locRows.map((l) => ({ id: l.id, name: l.display_name })), rows: finalRows, owners, totals });
+}
+
+// GET /api/billing/client-invoices — a client's own SUBMITTED invoices only
+// (PRD v1.2 role landing). Scoped to the caller's client_id; client roles only.
+async function handleClientBillingInvoices(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (!isClientRole(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureBillingSchema(env);
+  const cid = user!.client_id;
+  if (!cid) return json({ invoices: [], client_id: null });
+  const { results } = await env.DB.prepare(
+    `SELECT invoice_no, invoice_date, taxable_amount, gst_amount, total_amount, category, po_number, submission_status, submitted_date
+     FROM billing_invoices WHERE client_id=? AND status='Recorded' AND submission_status='Submitted'
+     ORDER BY COALESCE(invoice_date, submitted_date, created_at) DESC LIMIT 2000`
+  ).bind(cid).all();
+  return json({ invoices: results, client_id: cid });
 }
 
 // ── Billing rules + scheduler (phase 2 backbone) ─────────────────────────────

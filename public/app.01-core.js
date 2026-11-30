@@ -312,6 +312,7 @@ const NAV = {
     { id:'client_budget',  label:'Budget & Spend',    icon:iconReports, badge:null },
     { id:'client_reports', label:'Executive Reports', icon:iconReports, badge:null },
     { section:'Billing' },
+    { id:'my_invoices',    label:'My Invoices',    icon:iconBilling,  badge:null },
     { id:'my_statement',   label:'My Statement',   icon:iconBilling,  badge:null },
     { section:'Support' },
     { id:'service_desk',   label:'Service Desk',   icon:iconDesk,      badge:null },
@@ -326,6 +327,7 @@ const NAV = {
     { id:'recurring',     label:'Recurring Orders', icon:iconClock,  badge:null },
     { id:'my_orders',     label:'All Orders',     icon:iconOrders,   badge:null },
     { section:'Billing' },
+    { id:'my_invoices',   label:'My Invoices',    icon:iconBilling,  badge:null },
     { id:'my_statement',  label:'My Statement',   icon:iconBilling,  badge:null },
   ],
   client_user: [
@@ -339,6 +341,7 @@ const NAV = {
     { section:'My Store' },
     { id:'my_inventory', label:'My Inventory', icon:iconInventory, badge:null },
     { section:'Billing' },
+    { id:'my_invoices', label:'My Invoices', icon:iconBilling,   badge:null },
     { id:'my_statement', label:'My Statement', icon:iconBilling,   badge:null },
   ],
   vendor: [
@@ -1222,6 +1225,7 @@ const PAGE_MAP = {
   finance_dashboard: 'renderFinanceDashboard',
   finance_setup: 'renderFinanceSetup',
   my_statement: 'renderMyStatement',
+  my_invoices: 'renderMyInvoices',
   // Sales Analytics (app.17) — super-admin only (platform nav).
   sales_analytics: 'renderSalesAnalytics',
   // Zoho Delivery Challans — read-only finance register (Billing & Finance).
