@@ -5441,7 +5441,7 @@ describe("Sales Analytics — super-admin only overview", () => {
     await ensureArSchema(env);
     await db.prepare("INSERT OR REPLACE INTO ar_clients (client_id,name,currency_code) VALUES ('SAC','Sales Client','INR')").run();
     // Comparison uses the two most recent COMPLETE months: recent = M-1, prior = M-2.
-    const ymBack = (n: number) => { const [y, m] = new Date().toISOString().slice(0, 7).split("-").map(Number); const d = new Date(Date.UTC(y, (m - 1) - n, 1)); return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`; };
+    const ymBack = (n: number) => { const [y, m] = istToday().slice(0, 7).split("-").map(Number); const d = new Date(Date.UTC(y, (m - 1) - n, 1)); return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`; };
     const prior = ymBack(2), recent = ymBack(1);
     await db.prepare("INSERT OR REPLACE INTO ar_invoices (id,zoho_invoice_id,number,client_id,date,due_date,total,balance,currency_code,status,books_status) VALUES ('SI1','SI1','SI1','SAC',?,?,100000,0,'INR','paid','paid')").bind(prior + "-10", prior + "-25").run();
     await db.prepare("INSERT OR REPLACE INTO ar_invoices (id,zoho_invoice_id,number,client_id,date,due_date,total,balance,currency_code,status,books_status) VALUES ('SI2','SI2','SI2','SAC',?,?,150000,150000,'INR','open','open')").bind(recent + "-05", recent + "-20").run();
@@ -5613,7 +5613,7 @@ describe("Sales Analytics — draft invoices are excluded", () => {
     await ensureArSchema(env);
     await db.prepare("INSERT OR REPLACE INTO ar_clients (client_id,name,currency_code) VALUES ('DRC','Draft Co','INR')").run();
     // Put them in the most recent COMPLETE month (M-1), which the comparison labels "curr".
-    const recent = (() => { const [y, m] = new Date().toISOString().slice(0, 7).split("-").map(Number); const d = new Date(Date.UTC(y, (m - 1) - 1, 1)); return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`; })();
+    const recent = (() => { const [y, m] = istToday().slice(0, 7).split("-").map(Number); const d = new Date(Date.UTC(y, (m - 1) - 1, 1)); return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`; })();
     // One REAL (overdue→open) invoice and three DRAFT versions of the same supply.
     await db.prepare("INSERT OR REPLACE INTO ar_invoices (id,zoho_invoice_id,number,client_id,date,due_date,total,balance,currency_code,status,books_status) VALUES ('DR_REAL','DR_REAL','426-00644','DRC',?,?,15438362,15438362,'INR','open','overdue')").bind(recent + "-15", recent + "-30").run();
     for (let i = 0; i < 3; i++) {

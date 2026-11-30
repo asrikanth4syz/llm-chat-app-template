@@ -861,6 +861,7 @@ function btDrawerTabHtml() {
   const isEditable = isDraft || isCorr;
   const kv = (k, v) => `<div style="display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid var(--border)"><span class="u-muted" style="font-size:.82rem">${k}</span><span style="font-size:.84rem;text-align:right">${v}</span></div>`;
   if (tab === 'details') return `
+    ${i.exception === 'On Hold' ? `<div class="card" style="margin-bottom:10px;border-color:var(--amber,#B5731A)"><div class="u-subtiny" style="color:var(--amber,#B5731A);font-weight:700">⏸ On hold</div><div style="font-size:.84rem">${h(i.remarks || 'This task is paused.')}</div></div>` : ''}
     ${kv('Company', clientLabel(i.client_name, i.client_display_name))}
     ${kv('GSTIN', i.client_gstin ? h(i.client_gstin) : '—')}
     ${kv('Category', i.category ? h(i.category) : 'All')}
@@ -871,7 +872,12 @@ function btDrawerTabHtml() {
     ${kv('Submission target', i.submission_target_date ? fmtDate(i.submission_target_date) : '—')}
     ${kv('PO', h(i.po_number || '—'))}
     ${kv('Remarks', h(i.remarks || '—'))}
-    ${btIsManager() && i.status !== 'Cancelled' ? `<div style="margin-top:12px"><button class="btn btn-sm btn-secondary" ${dataAct('btReassignForm', i.id)}>↪ Reassign owner</button></div>` : ''}`;
+    ${(btIsManager() || btCanWrite()) && i.status !== 'Cancelled' ? `<div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+      ${btIsManager() ? `<button class="btn btn-sm btn-secondary" ${dataAct('btReassignForm', i.id)}>↪ Reassign owner</button>` : ''}
+      ${btCanWrite() && i.status !== 'Recorded' ? (i.exception === 'On Hold'
+        ? `<button class="btn btn-sm btn-secondary" ${dataAct('btUnhold', i.id)}>▶ Release hold</button>`
+        : `<button class="btn btn-sm btn-secondary" ${dataAct('btHold', i.id)}>⏸ Put on hold</button>`) : ''}
+    </div>` : ''}`;
   if (tab === 'dcs') {
     const dcs = i.dcs || [];
     const d = APP._bt.drawer; d.dcOpen = d.dcOpen || {}; d.dcLines = d.dcLines || {};
@@ -1020,6 +1026,22 @@ async function btReverseSubmit(id) {
   if (!reason) { showToast('A reason is required', 'error'); return; }
   const r = await api(`/billing/invoices/${id}/reverse`, { method: 'POST', body: JSON.stringify({ reason }) });
   if (!r) return; closeModal(); showToast(`Invoice reversed — ${r.released_dcs || 0} DC${(r.released_dcs === 1) ? '' : 's'} released for correction.`); if (APP._bt.drawer) APP._bt.drawer.tab = 'invoice'; btDrawerReload();
+}
+function btHold(id) {
+  openModal('Put task on hold',
+    `<p class="u-muted" style="font-size:.84rem;margin:0 0 10px">A held task is paused and cannot be recorded until released.</p>
+     <div class="form-group"><label>Reason <span style="color:var(--danger)">*</span></label><textarea id="hold-r" rows="2" placeholder="Why is this on hold?"></textarea></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button><button class="btn btn-warning" ${dataAct('btHoldSubmit', id)}>Put on hold</button>`);
+}
+async function btHoldSubmit(id) {
+  const reason = (document.getElementById('hold-r')?.value || '').trim();
+  if (!reason) { showToast('A reason is required', 'error'); return; }
+  const r = await api(`/billing/invoices/${id}/hold`, { method: 'POST', body: JSON.stringify({ reason }) });
+  if (!r) return; closeModal(); showToast('Task put on hold.'); btDrawerReload();
+}
+async function btUnhold(id) {
+  const r = await api(`/billing/invoices/${id}/unhold`, { method: 'POST', body: '{}' });
+  if (!r) return; showToast('Hold released.'); btDrawerReload();
 }
 function btVerifyReject(id) {
   openModal('Send invoice back',

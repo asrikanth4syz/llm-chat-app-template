@@ -7397,6 +7397,8 @@ export default {
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/record$/)&& method==="POST") return handleRecordBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/verify$/)&& method==="POST") return handleVerifyBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/reverse$/)&& method==="POST") return handleReverseBillingInvoice(request,env,path);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/hold$/)   && method==="POST") return handleHoldBillingInvoice(request,env,path);
+      if (path.match(/^\/api\/billing\/invoices\/[^/]+\/unhold$/) && method==="POST") return handleUnholdBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/submission$/)&& method==="POST") return handleBillingSubmission(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/cancel$/)&& method==="POST") return handleCancelBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/clients\/[^/]+\/config$/) && method==="GET")  return handleGetBillingConfig(request,env,path);
@@ -13826,6 +13828,9 @@ async function handleRecordBillingInvoice(request: Request, env: Env, path: stri
   const inv = await env.DB.prepare("SELECT * FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!inv) return json({ error: "Invoice not found" }, 404);
   if (await isBillingMonthClosed(env, String(inv.client_id), invoiceMonth(inv))) return json({ error: `This billing month (${invoiceMonth(inv)}) is closed. Reopen it before recording changes.`, code: "MONTH_CLOSED" }, 400);
+  if (String(inv.exception) === "On Hold") return json({ error: "This invoice is on hold. Release the hold before recording.", code: "ON_HOLD" }, 400);
+  const unsignedDcs = await signedDcBlock(env, inv);
+  if (unsignedDcs) return json({ error: `A signed delivery challan is required before billing. Missing for: ${unsignedDcs.join(", ")}.`, code: "SIGNED_DC_REQUIRED", unsigned_dcs: unsignedDcs }, 400);
   const invoiceNo = String(b.invoice_no || "").trim();
   const invoiceDate = String(b.invoice_date || "").trim();
   // Idempotent: re-recording with the same number is a no-op success.
@@ -13961,6 +13966,51 @@ async function handleReverseBillingInvoice(request: Request, env: Env, path: str
   await audit(env, user, "BILLING_INVOICE_REVERSE", "billing_invoice", id, String(inv.invoice_no || ""), `${reason.slice(0, 80)} · ${dcIds.length} DCs released`);
   if (inv.owner) await pushNotification(env, null, `Invoice ${inv.invoice_no} was reversed for correction: ${reason.slice(0, 100)}`, String(inv.owner)).catch(() => {});
   return json({ ok: true, status: "CorrectionRequired", released_dcs: dcIds.length });
+}
+
+// Signed-DC enforcement (feature-flagged, opt-in per rule via req_signed_dc): returns
+// the list of DC numbers lacking a signed copy (a signed scan or a POD), or null when
+// nothing blocks billing. The global kill-switch is config billing_signed_dc_enforce.
+async function signedDcBlock(env: Env, inv: Record<string, unknown>): Promise<string[] | null> {
+  if (!inv.rule_id) return null;
+  if ((await getConfig(env, "billing_signed_dc_enforce", "1")) !== "1") return null;
+  const rule = await env.DB.prepare("SELECT req_signed_dc FROM billing_rules WHERE id=?").bind(inv.rule_id).first() as { req_signed_dc?: number } | null;
+  if (!rule || !Number(rule.req_signed_dc)) return null;
+  const { results } = await env.DB.prepare(
+    `SELECT bid.dc_number AS dc_number, COALESCE(dc.dc_scan_uploaded,0) AS scan, COALESCE(dc.pod_uploaded,0) AS pod
+     FROM billing_invoice_dcs bid LEFT JOIN delivery_challans dc ON dc.id=bid.dc_id WHERE bid.invoice_id=?`
+  ).bind(inv.id).all();
+  const unsigned = (results as Array<{ dc_number: string; scan: number; pod: number }>)
+    .filter((r) => !Number(r.scan) && !Number(r.pod)).map((r) => String(r.dc_number || "?"));
+  return unsigned.length ? unsigned : null;
+}
+
+// POST /api/billing/invoices/:id/hold { reason } — pause a billing task (On Hold).
+async function handleHoldBillingInvoice(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const id = path.split("/")[4];
+  const b = await request.json().catch(() => ({})) as { reason?: string };
+  const reason = String(b.reason || "").trim();
+  if (!reason) return json({ error: "A reason is required to put a task on hold." }, 400);
+  const inv = await env.DB.prepare("SELECT status, exception FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!inv) return json({ error: "Invoice not found" }, 404);
+  if (String(inv.status) === "Cancelled") return json({ error: "A cancelled invoice cannot be put on hold." }, 400);
+  await env.DB.prepare("UPDATE billing_invoices SET exception='On Hold', remarks=?, updated_by=?, updated_at=datetime('now') WHERE id=?").bind(reason, user!.sub, id).run();
+  await audit(env, user, "BILLING_HOLD", "billing_invoice", id, undefined, reason.slice(0, 80));
+  return json({ ok: true, exception: "On Hold" });
+}
+// POST /api/billing/invoices/:id/unhold — release a hold.
+async function handleUnholdBillingInvoice(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBillingWrite(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const id = path.split("/")[4];
+  const inv = await env.DB.prepare("SELECT exception FROM billing_invoices WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!inv) return json({ error: "Invoice not found" }, 404);
+  if (String(inv.exception || "") !== "On Hold") return json({ ok: true, exception: inv.exception || null });
+  await env.DB.prepare("UPDATE billing_invoices SET exception=NULL, updated_by=?, updated_at=datetime('now') WHERE id=?").bind(user!.sub, id).run();
+  await audit(env, user, "BILLING_UNHOLD", "billing_invoice", id);
+  return json({ ok: true, exception: null });
 }
 
 // POST /api/billing/invoices/:id/submission — record submission channel dates.
