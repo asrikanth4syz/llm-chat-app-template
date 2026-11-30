@@ -32,12 +32,30 @@ function btInjectCss() {
   .btreg th .ar{font-size:.6rem;color:var(--text-muted)}
   .btreg td{white-space:nowrap}
   .btreg tbody tr:hover{background:var(--bg,var(--surface-2))}
+  .bttw{border-collapse:separate;border-spacing:0;width:100%;font-size:.83rem}
+  .bttw th,.bttw td{padding:8px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--border)}
+  .bttw thead th{position:sticky;top:0;background:var(--surface-2,var(--bg));z-index:3;font-size:.68rem;text-transform:uppercase;letter-spacing:.03em;color:var(--text-muted);font-weight:700}
+  .bttw th.l,.bttw td.l{text-align:left}
+  .bttw th.fz,.bttw td.fz{position:sticky;left:0;z-index:2;background:var(--surface)}
+  .bttw thead th.fz{z-index:4;background:var(--surface-2,var(--bg))}
+  .bttw tbody tr.cli{cursor:pointer}
+  .bttw tbody tr.cli:hover td,.bttw tbody tr.cli:hover td.fz{background:var(--bg,var(--surface-2))}
+  .bttw tr.cat td{background:var(--bg,var(--surface-2));font-size:.8rem}
+  .bttw tr.cat td.catn{padding-left:30px;color:var(--text-muted)}
+  .bttw tfoot td{position:sticky;bottom:0;background:var(--surface-2,var(--bg));font-weight:800;border-top:2px solid var(--border)}
+  .bttw .tw-num.clk{cursor:pointer} .bttw .tw-num.clk:hover{color:var(--navy);text-decoration:underline}
+  .bttw .zero{color:var(--text-muted)}
+  .bttw .twirl{display:inline-block;width:14px;color:var(--text-muted);transition:transform .15s}
+  .bttw tr.on .twirl{transform:rotate(90deg)}
+  .tw-prog{display:flex;gap:6px;align-items:center;justify-content:flex-end}
+  .tw-prog .tk{width:52px;height:6px;border-radius:9px;background:var(--border);overflow:hidden}
+  .tw-prog .fl{height:100%;background:var(--navy)} .tw-prog.ok .fl{background:var(--success)} .tw-prog.bad .fl{background:var(--danger)}
   @media (max-width:560px){ .btdrawer{width:100%} }
   `;
   document.head.appendChild(s);
 }
 async function renderBillingTracker(el) {
-  APP._bt = APP._bt || { tab: 'overview', clientId: '', periodId: '', sel: {} };
+  APP._bt = APP._bt || { tab: 'tower', clientId: '', periodId: '', sel: {} };
   btInjectCss();
   APP._bt.el = el;
   el.innerHTML = `<div class="u-muted" style="padding:16px">Loading…</div>`;
@@ -58,6 +76,7 @@ function btRender() {
   const el = APP._bt.el; if (!el) return;
   el.innerHTML = `
     <div class="tabs" style="margin-bottom:14px">
+      ${btSubtab('tower', 'Control Tower')}
       ${btSubtab('overview', 'Overview')}
       ${btSubtab('mytasks', 'My Tasks')}
       ${btSubtab('tobill', 'To Be Billed')}
@@ -72,6 +91,7 @@ function btGo(tab) { APP._bt.tab = tab; btRender(); }
 
 async function btBody() {
   const body = document.getElementById('bt-body'); if (!body) return;
+  if (APP._bt.tab === 'tower') return btTower(body);
   if (APP._bt.tab === 'overview') return btOverview(body);
   if (APP._bt.tab === 'mytasks') return btMyTasks(body);
   if (APP._bt.tab === 'tobill') return btToBill(body);
@@ -123,6 +143,187 @@ async function btGenerate() {
   if (!r) return;
   showToast(`Generated ${r.cyclesCreated} cycle${r.cyclesCreated === 1 ? '' : 's'} and ${r.tasksCreated} task${r.tasksCreated === 1 ? '' : 's'}.`);
   btRender();
+}
+
+// ── Control Tower (PRD v1.2, slice 1) ────────────────────────────────────────
+function btMonthLabel(m) {
+  if (!m || !/^\d{4}-\d{2}$/.test(m)) return m || '—';
+  const d = new Date(m + '-01T00:00:00Z');
+  return d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+}
+function btTowerState() { APP._bt.tower = APP._bt.tower || { month: '', location: '', status: '', expanded: {}, allExpanded: false }; return APP._bt.tower; }
+function btTowerCols() {
+  const n = (k, crit) => i => btTwNum(i[k], crit, i.client_name);
+  const m = k => i => btTwMoney(i[k], i.client_name);
+  return [
+    { k: 'company', label: 'Company', always: 1, fz: 1, l: 1 },
+    { k: 'tasks', label: 'Tasks', def: 1, get: n('tasks') },
+    { k: 'tobill', label: 'To bill', def: 1, get: n('tobill') },
+    { k: 'invoiced', label: 'Invoiced', def: 1, get: n('invoiced') },
+    { k: 'tosubmit', label: 'To submit', def: 1, get: n('tosubmit') },
+    { k: 'submitted', label: 'Submitted', def: 1, get: n('submitted') },
+    { k: 'overdue', label: 'Overdue', def: 1, get: n('overdue', 1) },
+    { k: 'unbilled_value', label: 'Unbilled value', def: 1, get: m('unbilled_value') },
+    { k: 'invoiced_value', label: 'Invoiced value', def: 0, get: m('invoiced_value') },
+    { k: 'billing_pct', label: 'Billing %', def: 0, get: i => `<span class="tw-num">${i.billing_pct}%</span>` },
+    { k: 'submission_pct', label: 'Submission %', def: 0, get: i => `<span class="tw-num">${i.submission_pct}%</span>` },
+    { k: 'progress', label: 'Progress', def: 1, special: 'progress' },
+    { k: 'status', label: 'Status', def: 1, special: 'status' },
+  ];
+}
+function btTowerVisible() {
+  const cols = btTowerCols();
+  let stored = null; try { stored = JSON.parse(localStorage.getItem('bt.tower.cols') || 'null'); } catch (e) {}
+  if (!stored || !Array.isArray(stored)) return cols.filter(c => c.always || c.def);
+  return cols.filter(c => c.always || stored.includes(c.k));
+}
+function btTwNum(v, crit, name) {
+  v = Number(v) || 0;
+  if (v === 0) return '<span class="zero">0</span>';
+  return `<span class="tw-num clk"${crit ? ' style="color:var(--danger);font-weight:700"' : ''} ${dataAct('btTowerDrill', name)}>${v}</span>`;
+}
+function btTwMoney(v, name) {
+  v = Number(v) || 0;
+  return v ? `<span class="tw-num clk" ${dataAct('btTowerDrill', name)}>${fmt(v)}</span>` : `<span class="zero">${fmt(0)}</span>`;
+}
+async function btTower(body) {
+  const st = btTowerState();
+  const qs = new URLSearchParams();
+  if (st.month) qs.set('month', st.month);
+  if (st.location) qs.set('location', st.location);
+  body.innerHTML = `<div class="u-muted" style="padding:16px">Loading…</div>`;
+  const r = await api('/billing/control-tower' + (qs.toString() ? '?' + qs : '')); if (!r) return;
+  APP._bt.towerData = r;
+  if (!st.month) st.month = r.month;
+  btTowerRender(body);
+}
+function btTowerRender(body) {
+  body = body || document.getElementById('bt-body'); if (!body) return;
+  const st = btTowerState(), r = APP._bt.towerData || { rows: [], totals: {}, months: [], locations: [] };
+  const T = r.totals || {};
+  let rows = (r.rows || []).filter(x => !st.status || x.status === st.status);
+  const vis = btTowerVisible();
+  const kpi = (label, val, alert) => `<div class="tile" style="padding:11px 13px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
+    <div style="font-family:var(--font-head,inherit);font-size:1.4rem;font-weight:700${alert && val ? ';color:var(--danger)' : ''}">${val}</div>
+    <div class="u-subtiny">${label}</div></div>`;
+  const vcard = (label, val, bg, col) => `<div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:${bg}">
+    <div class="u-subtiny" style="${col ? 'color:' + col : ''}">${label}</div>
+    <div style="font-size:1.35rem;font-weight:700;margin-top:3px;${col ? 'color:' + col : ''}">${fmt(val || 0)}</div></div>`;
+  const th = c => `<th class="${c.fz ? 'fz ' : ''}${c.l ? 'l' : ''}">${h(c.label)}</th>`;
+  const bodyRows = rows.map(x => {
+    const open = !!st.expanded[x.key];
+    let tds = vis.map(c => {
+      if (c.k === 'company') return `<td class="fz l"><span style="display:flex;gap:7px;align-items:flex-start"><span class="twirl">▸</span><span style="min-width:0"><b>${clientLabel(x.client_name, x.client_display_name)}</b>${x.location_name ? `<div class="u-subtiny">${h(x.location_name)}</div>` : ''}</span></span></td>`;
+      if (c.special === 'status') return `<td>${btTowerStatus(x.status)}</td>`;
+      if (c.special === 'progress') { const p = x.progress_pct || 0, cls = p >= 100 ? 'ok' : (x.overdue > 0 ? 'bad' : ''); return `<td><span class="tw-prog ${cls}"><span class="tk"><span class="fl" style="width:${p}%"></span></span><span class="u-subtiny">${p}%</span></span></td>`; }
+      return `<td>${c.get(x)}</td>`;
+    }).join('');
+    let out = `<tr class="cli ${open ? 'on' : ''}" ${dataAct('btTowerToggle', x.key)}>${tds}</tr>`;
+    if (open) (x.categories || []).forEach(cat => {
+      out += '<tr class="cat">' + vis.map(c => {
+        if (c.k === 'company') return `<td class="fz catn">↳ ${h(cat.category)}</td>`;
+        if (c.special === 'status') return '<td></td>';
+        if (c.special === 'progress') { const p = cat.tasks ? Math.round(cat.submitted / cat.tasks * 100) : 0; return `<td class="u-subtiny">${p}%</td>`; }
+        if (c.k === 'unbilled_value') return `<td class="u-subtiny">${fmt(cat.unbilled_value || 0)}</td>`;
+        if (c.k === 'invoiced_value') return `<td class="u-subtiny">${fmt(cat.invoiced_value || 0)}</td>`;
+        if (c.k === 'billing_pct') { const p = cat.tasks ? Math.round(cat.invoiced / cat.tasks * 100) : 0; return `<td class="u-subtiny">${p}%</td>`; }
+        if (c.k === 'submission_pct') { const p = cat.invoiced ? Math.round(cat.submitted / cat.invoiced * 100) : 0; return `<td class="u-subtiny">${p}%</td>`; }
+        return `<td class="u-subtiny">${Number(cat[c.k]) || 0}</td>`;
+      }).join('') + '</tr>';
+    });
+    return out;
+  }).join('');
+  const foot = '<tr>' + vis.map(c => {
+    if (c.k === 'company') return '<td class="fz l">Total</td>';
+    if (c.special === 'status') return '<td></td>';
+    if (c.special === 'progress') { const p = T.tasks ? Math.round(T.submitted / T.tasks * 100) : 0; return `<td>${p}%</td>`; }
+    if (c.k === 'billing_pct') return `<td>${T.billing_pct || 0}%</td>`;
+    if (c.k === 'submission_pct') { const p = T.invoiced ? Math.round(T.submitted / T.invoiced * 100) : 0; return `<td>${p}%</td>`; }
+    if (c.k === 'unbilled_value' || c.k === 'invoiced_value') return `<td>${fmt(T[c.k] || 0)}</td>`;
+    return `<td>${Number(T[c.k]) || 0}</td>`;
+  }).join('') + '</tr>';
+  body.innerHTML = `
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:14px">
+      <div><label class="u-subtiny" style="display:block;margin-bottom:3px">BILLING MONTH</label>
+        <select id="tw-month" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)">
+          ${(r.months || [st.month]).map(m => `<option value="${h(m)}" ${st.month === m ? 'selected' : ''}>${h(btMonthLabel(m))}</option>`).join('')}</select></div>
+      <div><label class="u-subtiny" style="display:block;margin-bottom:3px">LOCATION</label>
+        <select id="tw-loc" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)">
+          <option value="">All locations</option>${(r.locations || []).map(l => `<option value="${h(l.id)}" ${st.location === l.id ? 'selected' : ''}>${h(l.name)}</option>`).join('')}</select></div>
+      <div><label class="u-subtiny" style="display:block;margin-bottom:3px">STATUS</label>
+        <select id="tw-status" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)">
+          <option value="">All statuses</option>${['Open', 'Overdue', 'Completed'].map(s => `<option ${st.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
+      <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+        <button class="btn btn-secondary btn-sm" ${dataAct('btTowerColsMenu')}>⚙ Columns</button>
+        <button class="btn btn-secondary btn-sm" ${dataAct('btTowerExpandAll')}>${st.allExpanded ? '⊟ Collapse all' : '⊞ Expand all'}</button>
+        <button class="btn btn-secondary btn-sm" ${dataAct('btTowerCopy')}>⧉ Copy to Excel</button>
+      </div>
+    </div>
+    <div class="tile-grid" style="grid-template-columns:repeat(auto-fill,minmax(130px,1fr));margin-bottom:12px">
+      ${kpi('Total clients', T.clients || 0)}${kpi('Billing tasks', T.tasks || 0)}${kpi('Yet to be billed', T.tobill || 0)}
+      ${kpi('Pending submission', T.tosubmit || 0)}${kpi('Submitted', T.submitted || 0)}${kpi('Overdue tasks', T.overdue || 0, 1)}
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:16px">
+      ${vcard('Total monthly billing scope', T.scope, 'var(--navy)', '#fff').replace('var(--border)', 'transparent')}
+      ${vcard('Yet to bill (estimated)', T.unbilled_value, 'var(--amber-bg,#fbf0d8)', 'var(--amber-text,#9a6400)')}
+      ${vcard('Invoiced, pending submission', T.pending_value, 'var(--bg)', '')}
+      ${vcard('Submitted invoice value', T.submitted_value, 'var(--success-bg,#e3f3ea)', 'var(--success)')}
+    </div>
+    <div class="card" style="padding:0"><div class="table-wrap" style="max-height:60vh;overflow:auto"><table class="bttw">
+      <thead><tr>${vis.map(th).join('')}</tr></thead>
+      <tbody>${bodyRows || `<tr><td colspan="${vis.length}" class="u-empty" style="text-align:center;padding:24px">No billing activity for ${h(btMonthLabel(st.month))}.</td></tr>`}</tbody>
+      <tfoot>${foot}</tfoot>
+    </table></div></div>
+    <div class="u-subtiny" style="margin-top:8px">${rows.length} of ${(r.rows || []).length} rows · click a company or a number to open its invoices · ${h(btMonthLabel(st.month))}</div>`;
+  const mo = document.getElementById('tw-month'); if (mo) mo.onchange = () => { st.month = mo.value; btTower(body); };
+  const lo = document.getElementById('tw-loc'); if (lo) lo.onchange = () => { st.location = lo.value; btTower(body); };
+  const so = document.getElementById('tw-status'); if (so) so.onchange = () => { st.status = so.value; btTowerRender(body); };
+}
+function btTowerStatus(s) {
+  const map = { Completed: 'var(--success)', Open: 'var(--text-muted)', Overdue: 'var(--danger)' };
+  return `<span class="badge" style="background:var(--bg);border:1px solid var(--border);color:${map[s] || 'var(--text-muted)'};font-size:.68rem">${h(s)}</span>`;
+}
+function btTowerToggle(key) { const st = btTowerState(); st.expanded[key] = !st.expanded[key]; btTowerRender(); }
+function btTowerExpandAll() {
+  const st = btTowerState(); st.allExpanded = !st.allExpanded;
+  (APP._bt.towerData?.rows || []).forEach(x => { st.expanded[x.key] = st.allExpanded; });
+  btTowerRender();
+}
+function btTowerDrill(name) { const s = btRegState(); s.q = name; s.status = ''; s.page = 0; APP._bt.tab = 'invoices'; btRender(); }
+function btTowerColsMenu() {
+  const cols = btTowerCols().filter(c => !c.always);
+  const visKeys = new Set(btTowerVisible().map(c => c.k));
+  openModal('Control Tower columns',
+    `<div style="display:grid;gap:4px">${cols.map(c => `<label style="display:flex;gap:8px;align-items:center;padding:4px 2px;font-size:.86rem"><input type="checkbox" data-twcol="${c.k}" ${visKeys.has(c.k) ? 'checked' : ''}> ${h(c.label)}</label>`).join('')}</div>`,
+    `<button class="btn btn-primary" ${dataAct('closeModal')}>Done</button>`);
+  setTimeout(() => {
+    document.querySelectorAll('[data-twcol]').forEach(cb => cb.addEventListener('change', () => {
+      const keys = [...document.querySelectorAll('[data-twcol]')].filter(x => x.checked).map(x => x.getAttribute('data-twcol'));
+      try { localStorage.setItem('bt.tower.cols', JSON.stringify(keys)); } catch (e) {}
+      btTowerRender();
+    }));
+  }, 0);
+}
+function btTowerCopy() {
+  const vis = btTowerVisible().filter(c => c.special !== 'progress');
+  const rows = (APP._bt.towerData?.rows || []).filter(x => { const st = btTowerState(); return !st.status || x.status === st.status; });
+  const head = vis.map(c => c.k === 'company' ? 'Company / location' : c.label);
+  const lines = [head.join('\t')];
+  rows.forEach(x => lines.push(vis.map(c => {
+    if (c.k === 'company') return x.client_name + (x.location_name ? ' — ' + x.location_name : '');
+    if (c.special === 'status') return x.status;
+    if (c.k === 'billing_pct' || c.k === 'submission_pct') return x[c.k] + '%';
+    return Number(x[c.k]) || 0;
+  }).join('\t')));
+  const text = lines.join('\n');
+  const done = () => showToast('Control Tower copied — paste into Excel.');
+  try { navigator.clipboard.writeText(text).then(done, () => btFallbackCopy(text, done)); } catch (e) { btFallbackCopy(text, done); }
+}
+function btFallbackCopy(text, done) {
+  const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); done(); } catch (e) { showToast('Copy not available here', 'error'); }
+  document.body.removeChild(ta);
 }
 
 // ── Overview ────────────────────────────────────────────────────────────────

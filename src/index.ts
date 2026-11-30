@@ -7382,6 +7382,7 @@ export default {
       // Billing & Invoice Tracker
       if (path==="/api/billing/overview"                         && method==="GET")  return handleBillingOverview(request,env);
       if (path==="/api/billing/reports"                          && method==="GET")  return handleBillingReports(request,env);
+      if (path==="/api/billing/control-tower"                     && method==="GET")  return handleBillingControlTower(request,env);
       if (path==="/api/billing/invoices"                         && method==="GET")  return handleListBillingInvoices(request,env);
       if (path==="/api/billing/invoices"                         && method==="POST") return handleCreateBillingInvoice(request,env,path);
       if (path.match(/^\/api\/billing\/invoices\/[^/]+\/history$/)&& method==="GET")  return handleBillingInvoiceHistory(request,env,path);
@@ -14076,6 +14077,124 @@ async function handleBillingReports(request: Request, env: Env): Promise<Respons
     po_wise: group((t) => String(t.po_number || "—"), (t) => String(t.po_number || "No PO")),
   };
   return json({ kpis, reports });
+}
+
+// GET /api/billing/control-tower?month=YYYY-MM&location=<id> — the Super Admin
+// Monthly Billing Control Tower (PRD v1.2, slice 1): one row per client+location
+// for the selected month, with category breakdown, the unbilled DC backlog, and
+// grand totals. Reads the single authoritative billing dataset. View-gated.
+async function handleBillingControlTower(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
+  await ensureBillingSchema(env);
+  const q = new URL(request.url).searchParams;
+  const today = new Date().toISOString().slice(0, 10);
+  const month = (q.get("month") || today.slice(0, 7)).slice(0, 7);
+  const locFilter = (q.get("location") || "").trim();
+  const num = (v: unknown) => Number(v || 0);
+
+  const locRows = ((await env.DB.prepare("SELECT id, display_name FROM client_locations WHERE active=1").all().catch(() => ({ results: [] }))).results || []) as Array<{ id: string; display_name: string }>;
+  const locName = new Map(locRows.map((l) => [String(l.id), String(l.display_name)]));
+
+  // Month's billing tasks. A task's month is its billing-period target (falling back
+  // to the invoice date, then creation). Location comes from the task's rule.
+  const { results: taskRows } = await env.DB.prepare(
+    `SELECT bi.id, bi.client_id, bi.category, bi.status, bi.submission_status, bi.exception,
+       bi.allocated_value, bi.total_amount, bi.invoice_target_date, bi.submission_target_date, bi.submitted_date,
+       c.name AS client_name, c.display_name AS client_display_name, r.location_id AS location_id
+     FROM billing_invoices bi LEFT JOIN clients c ON bi.client_id=c.id LEFT JOIN billing_rules r ON bi.rule_id=r.id
+     WHERE bi.status!='Cancelled' AND substr(COALESCE(bi.invoice_target_date, bi.invoice_date, bi.created_at),1,7)=?`
+  ).bind(month).all();
+
+  // Unbilled DC backlog (all-time), by client + delivery location.
+  const { results: unbRows } = await env.DB.prepare(
+    `SELECT o.client_id AS client_id, o.location_id AS location_id, COUNT(*) AS n, COALESCE(SUM(COALESCE(o.grand_total,0)),0) AS v
+     FROM delivery_challans dc LEFT JOIN orders o ON dc.order_id=o.id
+     WHERE dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0 AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)
+     GROUP BY o.client_id, o.location_id`
+  ).all();
+  const { results: clientRows } = await env.DB.prepare("SELECT id, name, display_name FROM clients").all();
+  const cName = new Map((clientRows as Array<Record<string, unknown>>).map((c) => [String(c.id), { name: String(c.name || ""), display: c.display_name != null ? String(c.display_name) : null }]));
+
+  type Agg = Record<string, unknown>;
+  const rowMap = new Map<string, Agg>();
+  const keyOf = (cid: string, lid: string) => cid + "\u0001" + (lid || "");
+  const mkRow = (cid: string, lid: string, cn: string, cd: string | null): Agg => ({
+    key: keyOf(cid, lid), client_id: cid, client_name: cn, client_display_name: cd,
+    location_id: lid || null, location_name: lid ? (locName.get(lid) || null) : null,
+    tasks: 0, tobill: 0, invoiced: 0, tosubmit: 0, submitted: 0, overdue: 0,
+    unbilled_count: 0, unbilled_value: 0, invoiced_value: 0, pending_value: 0, submitted_value: 0,
+    next_deadline: null as string | null, _cats: new Map<string, Agg>(),
+  });
+  const catOf = (row: Agg, cat: string): Agg => {
+    const m = row._cats as Map<string, Agg>;
+    if (!m.has(cat)) m.set(cat, { category: cat, tasks: 0, tobill: 0, invoiced: 0, tosubmit: 0, submitted: 0, overdue: 0, unbilled_value: 0, invoiced_value: 0, submitted_value: 0 });
+    return m.get(cat)!;
+  };
+  const bump = (o: Agg, k: string, by = 1) => { o[k] = num(o[k]) + by; };
+
+  for (const t0 of taskRows as Array<Record<string, unknown>>) {
+    const lid = t0.location_id ? String(t0.location_id) : "";
+    if (locFilter && lid !== locFilter) continue;
+    const cid = String(t0.client_id);
+    const key = keyOf(cid, lid);
+    if (!rowMap.has(key)) rowMap.set(key, mkRow(cid, lid, String(t0.client_name || ""), t0.client_display_name != null ? String(t0.client_display_name) : null));
+    const row = rowMap.get(key)!;
+    const cat = catOf(row, String(t0.category || "—"));
+    const rec = t0.status === "Recorded";
+    const sub = t0.submission_status === "Submitted";
+    const prepOverdue = !rec && t0.invoice_target_date && String(t0.invoice_target_date) < today;
+    const subOverdue = rec && !sub && t0.submission_target_date && String(t0.submission_target_date) < today;
+    const over = prepOverdue || subOverdue;
+    for (const o of [row, cat]) {
+      bump(o, "tasks"); if (!rec) bump(o, "tobill");
+      if (rec) { bump(o, "invoiced"); bump(o, "invoiced_value", num(t0.total_amount)); }
+      if (rec && !sub) { bump(o, "tosubmit"); bump(o, "pending_value", num(t0.total_amount)); }
+      if (sub) { bump(o, "submitted"); bump(o, "submitted_value", num(t0.total_amount)); }
+      if (over) bump(o, "overdue");
+    }
+    // Earliest open deadline (invoice target if not recorded, else submission target).
+    if (!sub) {
+      const dl = !rec ? (t0.invoice_target_date ? String(t0.invoice_target_date) : null) : (t0.submission_target_date ? String(t0.submission_target_date) : null);
+      if (dl && (!row.next_deadline || dl < String(row.next_deadline))) row.next_deadline = dl;
+    }
+  }
+  for (const u of unbRows as Array<Record<string, unknown>>) {
+    if (!u.client_id) continue;
+    const lid = u.location_id ? String(u.location_id) : "";
+    if (locFilter && lid !== locFilter) continue;
+    const cid = String(u.client_id);
+    const key = keyOf(cid, lid);
+    if (!rowMap.has(key)) { const c = cName.get(cid); rowMap.set(key, mkRow(cid, lid, c?.name || cid, c?.display || null)); }
+    const row = rowMap.get(key)!;
+    bump(row, "unbilled_count", num(u.n)); bump(row, "unbilled_value", num(u.v));
+  }
+
+  const finalRows = [...rowMap.values()].map((r) => {
+    const tasks = num(r.tasks), invoiced = num(r.invoiced), submitted = num(r.submitted);
+    const status = num(r.overdue) > 0 ? "Overdue" : (tasks > 0 && num(r.tobill) === 0 && num(r.tosubmit) === 0) ? "Completed" : "Open";
+    const cats = [...(r._cats as Map<string, Agg>).values()].sort((a, b) => num(b.invoiced_value) - num(a.invoiced_value));
+    delete r._cats;
+    return { ...r, status, categories: cats,
+      billing_pct: tasks ? Math.round(invoiced / tasks * 100) : 0,
+      submission_pct: invoiced ? Math.round(submitted / invoiced * 100) : 0,
+      progress_pct: tasks ? Math.round(submitted / tasks * 100) : 0 };
+  }).sort((a: any, b: any) => String(a.client_name).localeCompare(String(b.client_name)) || String(a.location_name || "").localeCompare(String(b.location_name || "")));
+
+  const totals = finalRows.reduce((t: Record<string, number>, r) => {
+    for (const k of ["tasks", "tobill", "invoiced", "tosubmit", "submitted", "overdue", "unbilled_count", "unbilled_value", "invoiced_value", "pending_value", "submitted_value"]) t[k] = (t[k] || 0) + num((r as Record<string, unknown>)[k]);
+    return t;
+  }, {});
+  totals.scope = num(totals.unbilled_value) + num(totals.invoiced_value);
+  const clientSet = new Set(finalRows.map((r: any) => r.client_id));
+  totals.clients = clientSet.size;
+  totals.billing_pct = totals.tasks ? Math.round(totals.invoiced / totals.tasks * 100) : 0;
+
+  // Month options from the dataset (plus the current month).
+  const { results: monthRows } = await env.DB.prepare(
+    `SELECT DISTINCT substr(COALESCE(invoice_target_date, invoice_date, created_at),1,7) AS m FROM billing_invoices WHERE status!='Cancelled' ORDER BY m DESC LIMIT 36`
+  ).all();
+  const months = [...new Set([today.slice(0, 7), ...(monthRows as Array<{ m: string }>).map((x) => x.m).filter(Boolean)])].sort().reverse();
+  return json({ month, months, locations: locRows.map((l) => ({ id: l.id, name: l.display_name })), rows: finalRows, totals });
 }
 
 // ── Billing rules + scheduler (phase 2 backbone) ─────────────────────────────
