@@ -1771,13 +1771,13 @@ async function zohoDcImportStart(id) {
   if (!res || res.error) { openModal('Import delivery from Zoho', `<div class="u-muted">${h((res && res.error) || 'Could not load candidates.')}</div>`, _zdcClose()); return; }
   const rows = res.candidates || [];
   if (!rows.length) {
-    openModal('Import delivery from Zoho', `<div class="u-muted" style="padding:6px 2px">No unlinked Zoho delivery challans match <b>${h(res.client_name || 'this client')}</b>.<br><span style="font-size:.82rem">Client names must match between Zoho and SmartPantry; run a Zoho DC sync if a recent challan is missing.</span></div>`, _zdcClose());
+    openModal('Import delivery from Zoho', `<div class="u-muted" style="padding:6px 2px">No unlinked Zoho delivery challans match <b>${h(res.client_name || 'this client')}</b>.<br><span style="font-size:.82rem">Client names must match between Zoho and Vistarone; run a Zoho DC sync if a recent challan is missing.</span></div>`, _zdcClose());
     return;
   }
   const list = rows.map(r => `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px">
     <div style="min-width:0"><b style="color:var(--navy)">${h(String(r.dc_number || r.zoho_dc_id))}</b>
       <span class="u-muted" style="font-size:.8rem">${h(r.dc_date || '')} · ${r.line_count} items · ${Number(r.qty_count || 0).toLocaleString('en-IN')} units</span>
-      ${r.already_in_smartpantry ? '<div style="color:var(--danger);font-size:.76rem;font-weight:700">⚠ A challan with this number already exists in SmartPantry</div>' : ''}
+      ${r.already_in_smartpantry ? '<div style="color:var(--danger);font-size:.76rem;font-weight:700">⚠ A challan with this number already exists in Vistarone</div>' : ''}
       ${!r.detail_ready ? '<div style="color:var(--amber-text);font-size:.76rem">Line items not synced yet</div>' : ''}</div>
     <button class="btn btn-secondary btn-sm" ${dataAct('zohoDcImportPreview', id, String(r.zoho_dc_id))}>Review →</button>
   </div>`).join('');
@@ -1799,7 +1799,7 @@ async function zohoDcImportPreview(id, zohoId) {
   }).join('');
   const banners = [];
   if (!p.client_match) banners.push(_zdcWarn('Client name does not match this order — import blocked.'));
-  if (p.duplicate) banners.push(_zdcWarn(p.duplicate_reason || 'This challan is already in SmartPantry.'));
+  if (p.duplicate) banners.push(_zdcWarn(p.duplicate_reason || 'This challan is already in Vistarone.'));
   if (!p.lines_detail_ready) banners.push(_zdcWarn('Line items are not synced yet — run a Zoho sync and retry.'));
   if (p.totals && p.totals.unmatched_lines) banners.push(_zdcNote(`${p.totals.unmatched_lines} line(s) have no matching SKU and will be skipped.`));
   if (p.totals && p.totals.over_qty) banners.push(_zdcNote(`${Number(p.totals.over_qty).toLocaleString('en-IN')} unit(s) over-delivered — allowed and flagged.`));
@@ -1826,7 +1826,7 @@ async function zohoDcWorklist() {
   const res = await api('/zoho-dc-worklist').catch(() => null);
   if (!res || res.error) { openModal('Import from Zoho', `<div class="u-muted">${h((res && res.error) || 'Could not load the worklist.')}</div>`, _zdcClose()); return; }
   const rows = res.rows || [];
-  if (!rows.length) { openModal('Import from Zoho', `<div class="u-muted" style="padding:6px 2px">No unlinked Zoho delivery challans match an open order.<br><span style="font-size:.82rem">A challan appears here once its client name matches a SmartPantry client and its line items are synced.</span></div>`, _zdcClose()); return; }
+  if (!rows.length) { openModal('Import from Zoho', `<div class="u-muted" style="padding:6px 2px">No unlinked Zoho delivery challans match an open order.<br><span style="font-size:.82rem">A challan appears here once its client name matches a Vistarone client and its line items are synced.</span></div>`, _zdcClose()); return; }
   const list = rows.map(r => {
     const action = r.suggested_order_id
       ? `<button class="btn btn-secondary btn-sm" ${dataAct('zohoWorklistReview', String(r.suggested_order_id), String(r.zoho_dc_id))}>Review → ${h(String(r.suggested_order_ref || r.suggested_order_id))}</button>`
@@ -1835,7 +1835,7 @@ async function zohoDcWorklist() {
       <div style="min-width:0"><b style="color:var(--navy)">${h(String(r.dc_number || r.zoho_dc_id))}</b>
         <span class="u-muted" style="font-size:.8rem">${h(r.dc_date || '')} · ${r.line_count} items · ${Number(r.qty_count || 0).toLocaleString('en-IN')} units</span>
         <div class="u-muted" style="font-size:.78rem">${h(r.matched_client_name || '')}${r.open_order_count > 1 ? ` · ${r.open_order_count} open orders` : ''}</div>
-        ${r.already_in_smartpantry ? '<div style="color:var(--danger);font-size:.76rem;font-weight:700">⚠ A challan with this number already exists in SmartPantry</div>' : ''}</div>
+        ${r.already_in_smartpantry ? '<div style="color:var(--danger);font-size:.76rem;font-weight:700">⚠ A challan with this number already exists in Vistarone</div>' : ''}</div>
       ${action}
     </div>`;
   }).join('');

@@ -1962,7 +1962,7 @@ async function loadTicketChat(ticketId) {
   const items = [];
   if (t.created_at)  items.push({ kind:'evt', ic:'🎫', text:`Ticket raised${t.raiser_name?` by ${h(t.raiser_name)}`:''}`, at:tkParseTs(t.created_at), time:fmtDT(t.created_at) });
   comments.forEach(c => items.push({ kind:'msg', c, at:tkParseTs(c.created_at), time:fmtDT(c.created_at) }));
-  if (t.resolved_at) items.push({ kind:'evt', ic:'🟢', text:'Marked resolved by Smart Pantry Support', at:tkParseTs(t.resolved_at), time:fmtDT(t.resolved_at) });
+  if (t.resolved_at) items.push({ kind:'evt', ic:'🟢', text:'Marked resolved by Vistarone Support', at:tkParseTs(t.resolved_at), time:fmtDT(t.resolved_at) });
   if (t.closed_at)   items.push({ kind:'evt', ic:'⚫', text:'Ticket closed', at:tkParseTs(t.closed_at), time:fmtDT(t.closed_at) });
   items.sort((a,b)=> a.at - b.at);
 
@@ -1977,7 +1977,7 @@ async function loadTicketChat(ticketId) {
     const who = mine
       ? 'You'
       : (isSupportAuthor
-          ? (c.author_name ? `${h(c.author_name)} · Smart Pantry Support` : 'Smart Pantry Support')
+          ? (c.author_name ? `${h(c.author_name)} · Vistarone Support` : 'Vistarone Support')
           : h(c.author_name || 'Requester'));
     const bubbleBg = mine ? 'var(--primary)' : (isSupportAuthor ? '#eef2ff' : '#f3f4f6');
     const textCol  = mine ? '#fff' : 'var(--text)';

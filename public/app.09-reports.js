@@ -730,7 +730,7 @@ async function printReport(key) {
     th,td{padding:8px;border:1px solid #ddd;text-align:left} th{background:#16284a;color:#fff}
     h2{color:#16284a}
   </style></head><body>
-  <h2>Smart Pantry — ${def.title}</h2>
+  <h2>Vistarone — ${def.title}</h2>
   <p>Generated: ${new Date().toLocaleString('en-IN')}</p>
   <table><thead><tr>${def.labels.map(l=>`<th>${l}</th>`).join('')}</tr></thead>
   <tbody>${(Array.isArray(rows)?rows:[]).map(row=>`<tr>${def.cols.map(c=>`<td>${row[c]!=null?row[c]:'—'}</td>`).join('')}</tr>`).join('')}</tbody>

@@ -229,7 +229,7 @@ async function sendEmail(env: Env, to: string, subject: string, text: string, ht
     headers: {"content-type":"application/json"},
     body: JSON.stringify({
       personalizations: [{to:[{email:to}]}],
-      from: {email: env.EMAIL_FROM, name: "Smart Pantry"},
+      from: {email: env.EMAIL_FROM, name: "Vistarone"},
       subject,
       content: [{type:"text/plain",value:text}, ...(html?[{type:"text/html",value:html}]:[])],
     }),
@@ -6253,7 +6253,7 @@ async function handleQuoteConvert(request: Request, env: Env, id: string): Promi
   if (!lines.length) return json({ error: "quote has no lines", code: "E_NO_LINES" }, 409);
 
   // ── Catalogue linkage ───────────────────────────────────────────────────
-  // Resolve every quote line to a real Smart Pantry catalogue SKU where we can,
+  // Resolve every quote line to a real Vistarone catalogue SKU where we can,
   // so the order references the catalogue instead of the shared "QUOTE" / "CHARGE"
   // placeholders (which collided during amend). The convert dialog sends an explicit
   // per-line mapping; an empty body (API callers, older clients) falls back to
@@ -6775,7 +6775,7 @@ function giftApprovePage(title: string, inner: string): Response {
   form{margin:0}textarea{width:100%;box-sizing:border-box;border:1.5px solid #cbd5e1;border-radius:9px;padding:9px;font:inherit;font-size:.9rem;margin-top:8px}
   .btn{display:block;width:100%;box-sizing:border-box;border:0;border-radius:10px;padding:12px;font:inherit;font-size:.95rem;font-weight:700;cursor:pointer;margin-top:10px;color:#fff}
   .ok{background:#16a34a}.no{background:#dc2626}.note{font-size:.78rem;color:#64748b;margin-top:14px}.big{font-size:1.4rem;font-weight:800;margin:8px 0}</style></head>
-  <body><div class="card"><div class="head">🎁 Smart Pantry — Branding approval</div><div class="body">${inner}</div></div></body></html>`;
+  <body><div class="card"><div class="head">🎁 Vistarone — Branding approval</div><div class="body">${inner}</div></div></body></html>`;
   return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
 }
 async function handleGiftApprove(request: Request, env: Env, url: URL): Promise<Response> {
@@ -7765,9 +7765,9 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
     const exp = new Date(Date.now() + parseInt(env.OTP_EXPIRY_MINUTES||"5") * 60000).toISOString();
     await env.DB.prepare("INSERT OR REPLACE INTO otp_store (email,code,expires_at,attempts) VALUES (?,?,?,0)")
       .bind(email, otp, exp).run();
-    await sendEmail(env, email, "Smart Pantry OTP",
+    await sendEmail(env, email, "Vistarone OTP",
       `Your login OTP is: ${otp}\nValid for ${env.OTP_EXPIRY_MINUTES||5} minutes.`,
-      `<p>Your Smart Pantry login OTP is: <b style="font-size:24px">${otp}</b></p><p>Valid for ${env.OTP_EXPIRY_MINUTES||5} minutes.</p>`);
+      `<p>Your Vistarone login OTP is: <b style="font-size:24px">${otp}</b></p><p>Valid for ${env.OTP_EXPIRY_MINUTES||5} minutes.</p>`);
     return json({otp_required: true, email});
   }
 
@@ -7784,7 +7784,7 @@ async function handleOTPSend(request: Request, env: Env): Promise<Response> {
   const exp = new Date(Date.now() + parseInt(env.OTP_EXPIRY_MINUTES||"5") * 60000).toISOString();
   await env.DB.prepare("INSERT OR REPLACE INTO otp_store (email,code,expires_at,attempts) VALUES (?,?,?,0)")
     .bind(email, otp, exp).run();
-  await sendEmail(env, email, "Smart Pantry OTP", `Your OTP is: ${otp}`);
+  await sendEmail(env, email, "Vistarone OTP", `Your OTP is: ${otp}`);
   if (user.phone) await sendSMS(env, user.phone, otp);
   return json({ok:true});
 }
@@ -10838,7 +10838,7 @@ async function handleSendCriticalAlerts(request: Request, env: Env): Promise<Res
   <thead style="background:#fef2f2"><tr><th>SKU</th><th>Item</th><th>Stock</th><th>Reorder Level</th><th>Vendor</th></tr></thead>
   <tbody>${results.map(r=>`<tr><td>${r.sku}</td><td><strong>${r.name}</strong></td><td style="color:#dc2626;font-weight:bold">${r.stock}</td><td>${r.reorder_level}</td><td>${r.vendor_name||'—'}</td></tr>`).join('')}</tbody>
 </table>
-<p style="margin-top:16px">Please raise purchase orders immediately from the <a href="#">Smart Pantry Procurement</a> module.</p>`;
+<p style="margin-top:16px">Please raise purchase orders immediately from the <a href="#">Vistarone Procurement</a> module.</p>`;
 
   await sendEmail(env, user!.email, subject, `Critical Stock Alert\n\n${results.length} item(s) need reorder:\n\n${itemLines}\n\nRaise POs immediately.`, html);
   return json({ok:true, count:results.length});
@@ -11207,8 +11207,8 @@ async function handleAddVendor(request: Request, env: Env): Promise<Response> {
       (body.gst_filing_frequency==='Monthly'||body.gst_filing_frequency==='Quarterly')?body.gst_filing_frequency:null).run();
   const subErr = await saveVendorSubResources(env, id, body);
   if (subErr) return json({ error: subErr }, 400);
-  await sendEmail(env, body.contact_email as string, "Welcome to Smart Pantry Vendor Portal",
-    `Dear ${body.name},\n\nYou have been registered as a vendor on the Smart Pantry platform.\n\nVendor Code: ${vendorCode}\n\nRegards,\n4SYZ Smart Pantry Team`);
+  await sendEmail(env, body.contact_email as string, "Welcome to Vistarone Vendor Portal",
+    `Dear ${body.name},\n\nYou have been registered as a vendor on the Vistarone platform.\n\nVendor Code: ${vendorCode}\n\nRegards,\n4SYZ Vistarone Team`);
   await audit(env, user, "CREATE", "vendor", id, undefined, body.name as string);
   return json({id}, 201);
 }
@@ -11364,7 +11364,7 @@ async function handleCreatePO(request: Request, env: Env): Promise<Response> {
     const vendor = await env.DB.prepare("SELECT * FROM vendors WHERE id=?").bind(body.vendor_id).first() as Record<string,string>|null;
     if (vendor?.contact_email) {
       await sendEmail(env, vendor.contact_email, `New Purchase Order ${id}`,
-        `Dear ${vendor.name},\n\nPO ${id} has been raised for ₹${grand_total.toLocaleString("en-IN")}.\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ Smart Pantry`);
+        `Dear ${vendor.name},\n\nPO ${id} has been raised for ₹${grand_total.toLocaleString("en-IN")}.\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ Vistarone`);
     }
     await pushNotification(env, "vendor_admin", `New PO ${id} received — ₹${grand_total.toLocaleString("en-IN")}`);
   }
@@ -11491,7 +11491,7 @@ async function handlePOFromDemand(request: Request, env: Env): Promise<Response>
       const vendor = await env.DB.prepare("SELECT contact_email,name FROM vendors WHERE id=?").bind(g.vendor_id).first() as Record<string,string>|null;
       if (vendor?.contact_email) {
         await sendEmail(env, vendor.contact_email, `New Purchase Order ${id}`,
-          `Dear ${vendor.name},\n\nPO ${id} has been raised for ₹${g.grand_total.toLocaleString("en-IN")} (${g.lines.length} items).\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ Smart Pantry`);
+          `Dear ${vendor.name},\n\nPO ${id} has been raised for ₹${g.grand_total.toLocaleString("en-IN")} (${g.lines.length} items).\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ Vistarone`);
       }
       await pushNotification(env, "vendor_admin", `New PO ${id} received — ₹${g.grand_total.toLocaleString("en-IN")}`);
     }
@@ -11538,7 +11538,7 @@ async function handlePatchPO(request: Request, env: Env, path: string): Promise<
       const vendor = await env.DB.prepare("SELECT contact_email,name FROM vendors WHERE id=?").bind(po.vendor_id).first() as Record<string,string>|null;
       if (vendor?.contact_email) {
         await sendEmail(env, vendor.contact_email, `New Purchase Order ${id}`,
-          `Dear ${vendor.name},\n\nPO ${id} has been approved and raised for ₹${Number(po.grand_total).toLocaleString("en-IN")}.\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ Smart Pantry`);
+          `Dear ${vendor.name},\n\nPO ${id} has been approved and raised for ₹${Number(po.grand_total).toLocaleString("en-IN")}.\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ Vistarone`);
       }
       await pushNotification(env, "vendor_admin", `New PO ${id} received — ₹${Number(po.grand_total).toLocaleString("en-IN")}`);
     }
@@ -11853,7 +11853,7 @@ async function dcImportReconcile(env: Env, order: Record<string, unknown>, zohoD
   const already_linked = !!linkedRow?.id;
   const number_exists = numExists;
   const duplicate = already_linked || number_exists;
-  const duplicate_reason = already_linked ? "This Zoho DC is already imported." : number_exists ? "A challan with this number already exists in SmartPantry." : "";
+  const duplicate_reason = already_linked ? "This Zoho DC is already imported." : number_exists ? "A challan with this number already exists in Vistarone." : "";
 
   const lines_detail_ready = Number(header.detail_ok) === 1 && zohoLines.length > 0;
   const can_commit = client_match && !duplicate && lines_detail_ready && recon.totals.matched_lines > 0;
@@ -15063,8 +15063,8 @@ async function handleCreateUser(request: Request, env: Env): Promise<Response> {
 
   await env.DB.prepare("INSERT INTO users (id,email,password_hash,role,name,org,initials,client_id,location_id) VALUES (?,?,?,?,?,?,?,?,?)")
     .bind(id,body.email,ph,body.role,body.name,org,initials,clientId,locationId).run();
-  await sendEmail(env, body.email, "Welcome to Smart Pantry",
-    `Dear ${body.name},\n\nYour Smart Pantry account has been created.\n\nEmail: ${body.email}\nTemporary Password: ${body.password||"password"}\n\nPlease log in and change your password immediately.\n\nRegards,\n4SYZ Platform`);
+  await sendEmail(env, body.email, "Welcome to Vistarone",
+    `Dear ${body.name},\n\nYour Vistarone account has been created.\n\nEmail: ${body.email}\nTemporary Password: ${body.password||"password"}\n\nPlease log in and change your password immediately.\n\nRegards,\n4SYZ Platform`);
   await audit(env, user, "CREATE", "user", id, undefined, `email:${body.email},role:${body.role}`);
   return json({id}, 201);
 }
@@ -19664,7 +19664,7 @@ async function runDeliveryReminders(env: Env): Promise<{t1:number; dayof:number;
     if (rows.length && emails.length) {
       const lines = rows.map(r => `• ${r.dc_number||r.id} — ${r.client_name||'client'}${r.scheduled_time?` at ${r.scheduled_time}`:''}`).join('\n');
       for (const to of emails) {
-        await sendEmail(env, to, `Smart Pantry — ${rows.length} deliver${rows.length===1?'y':'ies'} due tomorrow`,
+        await sendEmail(env, to, `Vistarone — ${rows.length} deliver${rows.length===1?'y':'ies'} due tomorrow`,
           `Deliveries scheduled for tomorrow:\n\n${lines}\n\nOpen the Delivery Calendar to review or reschedule.`);
       }
     }

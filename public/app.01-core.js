@@ -1,5 +1,5 @@
 /* ============================================================
-   Smart Pantry — Full Production SPA
+   Vistarone — Full Production SPA
    ============================================================ */
 
 // ── State ──────────────────────────────────────────────────
@@ -649,7 +649,7 @@ function initApp() {
 function setText(id, v) { const el = document.getElementById(id); if (el) el.textContent = v; }
 
 /* ── Update watcher ──────────────────────────────────────────────────────
-   Smart Pantry is a single-page app: once a tab is open it keeps running the
+   Vistarone is a single-page app: once a tab is open it keeps running the
    JS it first downloaded and never picks up a new deploy until a full reload.
    People leave ERP tabs open for hours, so we periodically re-fetch the
    (no-cache) shell, read the asset version stamped on its scripts, and if it
@@ -691,7 +691,7 @@ function showUpdateBanner() {
   const bar = document.createElement('div');
   bar.id = 'sp-update-bar';
   bar.setAttribute('role', 'status');
-  bar.innerHTML = `<span>✨ A new version of Smart Pantry is available.</span>
+  bar.innerHTML = `<span>✨ A new version of Vistarone is available.</span>
     <span class="sp-ub-actions">
       <button type="button" id="sp-update-reload">Reload</button>
       <button type="button" id="sp-update-dismiss" aria-label="Dismiss">✕</button>
