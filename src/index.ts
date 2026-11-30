@@ -11624,13 +11624,15 @@ async function handleListDCs(request: Request, env: Env): Promise<Response> {
   const denied = requireUser(user); if (denied) return denied;
 
   const isClient = ["client_admin","client_approver","client_user"].includes(user!.role);
-  let query = `SELECT dc.*,o.client_id,c.name as client_name,o.grand_total as order_value,
+  let query = `SELECT dc.*,o.client_id,c.name as client_name,c.display_name AS client_display_name,o.grand_total as order_value,
     c.address AS client_address, c.location AS client_location, c.zone AS client_zone,
     c.map_pin AS client_map_pin, c.contact_name AS client_contact_name, c.contact_phone AS client_contact_phone,
+    cl.display_name AS site_name, cl.shipping_address AS site_address, cl.contact_name AS site_contact, cl.contact_phone AS site_phone,
     COALESCE((SELECT COUNT(*) FROM dc_documents d WHERE d.dc_id=dc.id),0) AS doc_count,
     COALESCE((SELECT COUNT(*) FROM dc_items di WHERE di.dc_id=dc.id),0) AS item_count,
     COALESCE((SELECT SUM(di.qty_ordered) FROM dc_items di WHERE di.dc_id=dc.id),0) AS total_qty
     FROM delivery_challans dc LEFT JOIN orders o ON dc.order_id=o.id LEFT JOIN clients c ON o.client_id=c.id
+    LEFT JOIN client_locations cl ON o.location_id=cl.id
     WHERE 1=1`;
   const params: string[] = [];
 
@@ -11664,11 +11666,13 @@ async function handleGetDC(request: Request, env: Env, path: string): Promise<Re
   const denied = requireUser(user); if (denied) return denied;
   const id = path.split("/").pop()!;
   const dc = await env.DB.prepare(
-    `SELECT dc.*, c.name as client_name, o.client_id AS _owner_client_id,
+    `SELECT dc.*, c.name as client_name, c.display_name AS client_display_name, o.client_id AS _owner_client_id,
        c.address AS client_address, c.location AS client_location, c.zone AS client_zone,
-       c.map_pin AS client_map_pin, c.contact_name AS client_contact_name, c.contact_phone AS client_contact_phone
+       c.map_pin AS client_map_pin, c.contact_name AS client_contact_name, c.contact_phone AS client_contact_phone,
+       cl.display_name AS site_name, cl.shipping_address AS site_address, cl.contact_name AS site_contact, cl.contact_phone AS site_phone
      FROM delivery_challans dc
-     LEFT JOIN orders o ON dc.order_id=o.id LEFT JOIN clients c ON o.client_id=c.id WHERE dc.id=?`
+     LEFT JOIN orders o ON dc.order_id=o.id LEFT JOIN clients c ON o.client_id=c.id
+     LEFT JOIN client_locations cl ON o.location_id=cl.id WHERE dc.id=?`
   ).bind(id).first() as Record<string, unknown> | null;
   if (!dc) return json({error:"Not found"}, 404);
   const cross = await denyClientCrossAccess(env, user!, dc._owner_client_id); if (cross) return cross;

@@ -1703,6 +1703,38 @@ function clientLabelText(legal, display) {
   const D = (display == null ? '' : String(display)).trim();
   return (D && D !== L) ? `${L} · ${D}` : (L || D || '—');
 }
+// DC identity (two-line): primary = client display name · site; secondary (muted) =
+// legal name. Reads client_name / client_display_name / site_name off a DC row.
+// Feature flag with instant fallback: set DC_IDENTITY_V2 = false to restore the
+// legacy legal-name-only display everywhere at once.
+const DC_IDENTITY_V2 = true;
+function _dcParts(dc) {
+  dc = dc || {};
+  return {
+    legal: String(dc.client_name == null ? '' : dc.client_name).trim(),
+    disp: String(dc.client_display_name == null ? '' : dc.client_display_name).trim(),
+    site: String(dc.site_name == null ? '' : dc.site_name).trim(),
+  };
+}
+function dcIdentityText(dc) {
+  const { legal, disp, site } = _dcParts(dc);
+  if (!DC_IDENTITY_V2) return legal || 'Unknown client';
+  const name = disp || legal || 'Unknown client';
+  return site ? `${name} · ${site}` : name;
+}
+function dcIdentityHtml(dc) {
+  const { legal, disp, site } = _dcParts(dc);
+  if (!DC_IDENTITY_V2) return `<span>${h(legal || 'Unknown client')}</span>`;
+  const name = disp || legal || 'Unknown client';
+  const primary = site ? `${name} · ${site}` : name;
+  const admin = ['super_admin', 'ops_admin', 'ops_manager', 'warehouse_exec'].includes(APP.user?.role || '');
+  let sec = '';
+  if (disp && legal && legal.toLowerCase() !== disp.toLowerCase()) sec = h(legal);
+  else if (!disp && admin) sec = '<span style="font-style:italic">No display name set</span>';
+  const trunc = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%';
+  return `<div style="min-width:0"><div title="${h(primary)}" style="${trunc};font-weight:600;color:var(--text)">${h(primary)}</div>` +
+    (sec ? `<div title="${h(legal)}" style="${trunc};font-size:.74rem;color:var(--text-muted);font-weight:400">${sec}</div>` : '') + `</div>`;
+}
 // Variant for handlers whose original inline form passed `this` (the clicked
 // element) as the last argument, e.g. a tab switcher called with (key, this).
 function dataActEl(fn, ...args) {

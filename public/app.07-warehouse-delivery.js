@@ -1495,7 +1495,7 @@ async function renderDelivery(el) {
           <span style="font-weight:700;font-size:.95rem">DC ${dc.dc_number||dc.id}</span>
           <span style="font-size:.75rem;color:var(--text-muted)">Order ${dc.order_id}</span>
         </div>
-        <div style="font-size:.82rem;color:var(--text-muted)">${dc.client_name||'Unknown Client'}</div>
+        <div style="font-size:.82rem;color:var(--text-muted)">${dcIdentityHtml(dc)}</div>
       </div>
       <div style="padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:8px">
         <div style="font-size:.82rem;color:var(--text-muted)">
@@ -1526,7 +1526,7 @@ async function renderDelivery(el) {
           </div>
           <span style="font-size:.75rem;color:var(--text-muted)">Order ${dc.order_id}</span>
         </div>
-        <div style="font-size:.82rem;font-weight:600;margin-bottom:2px">${dc.client_name||'Unknown Client'}</div>
+        <div style="font-size:.82rem;font-weight:600;margin-bottom:2px">${dcIdentityHtml(dc)}</div>
         <div style="font-size:.78rem;color:var(--text-muted);margin-top:2px">${dcCountsHtml(dc)}</div>
         ${dc.driver_name ? `<div style="font-size:.78rem;color:var(--text-muted)">🚚 ${dc.vehicle_no||'—'} · ${dc.driver_name}</div>` : ''}
       </div>
@@ -1571,7 +1571,7 @@ async function renderDelivery(el) {
       const rows = (list) => list.map(dc=>`<tr>
         <td><b>${dc.dc_number||dc.id}</b></td>
         <td>${dc.order_id}</td>
-        <td>${dc.client_name||'—'}</td>
+        <td>${dcIdentityHtml(dc)}</td>
         <td style="text-align:center">${dc.item_count != null ? dc.item_count : '—'}</td>
         <td style="color:var(--success);font-weight:600;text-align:center">${dc.delivered_qty||dc.total_qty||'—'}</td>
         <td>${dc.driver_name||'—'}</td>
@@ -1619,7 +1619,7 @@ async function renderDelivery(el) {
     }
     if (tab === 'returns') {
       if (!returns.length && !returnPending.length) return `<div class="card" style="padding:40px;text-align:center;color:var(--text-muted)"><div style="font-size:2rem;margin-bottom:8px">↩</div>No returns recorded</div>`;
-      const retRow = (dc, status) => `<tr><td><b>${dc.dc_number||dc.id}</b></td><td>${dc.order_id}</td><td>${dc.client_name||'—'}</td><td>${dc.total_qty||'—'}</td><td>${dc.driver_name||'—'}</td><td>${fmtDate(dc.dispatched_at)}</td><td>${status}</td></tr>`;
+      const retRow = (dc, status) => `<tr><td><b>${dc.dc_number||dc.id}</b></td><td>${dc.order_id}</td><td>${dcIdentityHtml(dc)}</td><td>${dc.total_qty||'—'}</td><td>${dc.driver_name||'—'}</td><td>${fmtDate(dc.dispatched_at)}</td><td>${status}</td></tr>`;
       const tbl = (list, status) => `<div class="card"><div class="table-wrap"><table class="table"><thead><tr><th>DC #</th><th>Order</th><th>Client</th><th>Total Qty</th><th>Driver</th><th>Dispatched At</th><th>Status</th></tr></thead><tbody>${list.map(dc=>retRow(dc, status)).join('')}</tbody></table></div></div>`;
       let html = '';
       if (returnPending.length) html += `<div style="font-size:.78rem;text-transform:uppercase;letter-spacing:.06em;color:var(--warning);font-weight:600;margin-bottom:8px">Awaiting approval (${returnPending.length})${canReviewReturns()?' — approve from the queue above':''}</div>${tbl(returnPending, '<span class="badge badge-warning">Return pending</span>')}<div style="margin-bottom:16px"></div>`;
@@ -1639,7 +1639,7 @@ async function renderDelivery(el) {
         const od = dc.expected_delivery_date && new Date(dc.expected_delivery_date) < today && dc.status !== 'DELIVERED';
         return `<tr data-status="${dc.status}" style="${od?'background:#fff8e6':''}">
           <td><b>${dc.dc_number||dc.id}</b>${od?'<span class="badge badge-danger" style="margin-left:4px;font-size:.65rem">OD</span>':''}</td>
-          <td>${dc.order_id}</td><td>${dc.client_name||'—'}</td><td>${statusBadge(dc.status)}</td>
+          <td>${dc.order_id}</td><td>${dcIdentityHtml(dc)}</td><td>${statusBadge(dc.status)}</td>
           <td>${dc.total_qty||'—'}</td><td>${dc.vehicle_no||'—'}</td><td>${dc.driver_name||'—'}</td>
           <td>${fmtDate(dc.dispatched_at)}</td>
           <td style="color:${od?'var(--danger)':'inherit'}">${dc.expected_delivery_date?fmtDate(dc.expected_delivery_date):'—'}</td>
@@ -1692,7 +1692,7 @@ async function switchDeliveryTab(tab, btn) {
               <span style="font-weight:700;font-size:.95rem">DC ${dc.dc_number||dc.id}</span>
               <span style="font-size:.75rem;color:var(--text-muted)">Order ${dc.order_id}</span>
             </div>
-            <div style="font-size:.82rem;color:var(--text-muted)">${dc.client_name||'Unknown Client'}</div>
+            <div style="font-size:.82rem;color:var(--text-muted)">${dcIdentityHtml(dc)}</div>
           </div>
           <div style="padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div style="font-size:.82rem;color:var(--text-muted)">
@@ -1725,7 +1725,7 @@ async function switchDeliveryTab(tab, btn) {
                 ${isOverdue?'<span class="badge badge-danger" style="margin-left:6px">Overdue</span>':''}</div>
               <span style="font-size:.75rem;color:var(--text-muted)">Order ${dc.order_id}</span>
             </div>
-            <div style="font-size:.82rem;font-weight:600;margin-bottom:2px">${dc.client_name||'Unknown Client'}</div>
+            <div style="font-size:.82rem;font-weight:600;margin-bottom:2px">${dcIdentityHtml(dc)}</div>
             <div style="font-size:.78rem;color:var(--text-muted);margin-top:2px">${dcCountsHtml(dc)}</div>
             ${dc.driver_name?`<div style="font-size:.78rem;color:var(--text-muted)">🚚 ${dc.vehicle_no||'—'} · ${dc.driver_name}</div>`:''}
           </div>
@@ -1756,7 +1756,7 @@ async function switchDeliveryTab(tab, btn) {
       const needsAction = delivered.filter(d => !d.pod_uploaded || !d.billed);
       const complete    = delivered.filter(d => d.pod_uploaded && d.billed);
       const rows = (list) => list.map(dc=>`<tr>
-        <td><b>${dc.dc_number||dc.id}</b></td><td>${dc.order_id}</td><td>${dc.client_name||'—'}</td>
+        <td><b>${dc.dc_number||dc.id}</b></td><td>${dc.order_id}</td><td>${dcIdentityHtml(dc)}</td>
         <td style="text-align:center">${dc.item_count != null ? dc.item_count : '—'}</td>
         <td style="color:var(--success);font-weight:600;text-align:center">${dc.delivered_qty||dc.total_qty||'—'}</td>
         <td>${dc.driver_name||'—'}</td><td>${fmtDate(dc.delivered_at)}</td>
@@ -1811,7 +1811,7 @@ async function switchDeliveryTab(tab, btn) {
       if (!returns.length && !returnPending.length) {
         content.innerHTML = `<div class="card" style="padding:40px;text-align:center;color:var(--text-muted)"><div style="font-size:2rem;margin-bottom:8px">↩</div>No returns recorded</div>`;
       } else {
-        const retRow = (dc, status) => `<tr><td><b>${dc.dc_number||dc.id}</b></td><td>${dc.order_id}</td><td>${dc.client_name||'—'}</td><td>${dc.total_qty||'—'}</td><td>${dc.driver_name||'—'}</td><td>${fmtDate(dc.dispatched_at)}</td><td>${status}</td></tr>`;
+        const retRow = (dc, status) => `<tr><td><b>${dc.dc_number||dc.id}</b></td><td>${dc.order_id}</td><td>${dcIdentityHtml(dc)}</td><td>${dc.total_qty||'—'}</td><td>${dc.driver_name||'—'}</td><td>${fmtDate(dc.dispatched_at)}</td><td>${status}</td></tr>`;
         const tbl = (list, status) => `<div class="card"><div class="table-wrap"><table class="table"><thead><tr><th>DC #</th><th>Order</th><th>Client</th><th>Total Qty</th><th>Driver</th><th>Dispatched At</th><th>Status</th></tr></thead><tbody>${list.map(dc=>retRow(dc, status)).join('')}</tbody></table></div></div>`;
         let html = '';
         if (returnPending.length) html += `<div style="font-size:.78rem;text-transform:uppercase;letter-spacing:.06em;color:var(--warning);font-weight:600;margin-bottom:8px">Awaiting approval (${returnPending.length})${canReviewReturns()?' — approve from the queue above':''}</div>${tbl(returnPending, '<span class="badge badge-warning">Return pending</span>')}<div style="margin-bottom:16px"></div>`;
@@ -1832,7 +1832,7 @@ async function switchDeliveryTab(tab, btn) {
           const od = dc.expected_delivery_date && new Date(dc.expected_delivery_date) < today && dc.status !== 'DELIVERED';
           return `<tr data-status="${dc.status}" style="${od?'background:#fff8e6':''}">
             <td><b>${dc.dc_number||dc.id}</b>${od?'<span class="badge badge-danger" style="margin-left:4px;font-size:.65rem">OD</span>':''}</td>
-            <td>${dc.order_id}</td><td>${dc.client_name||'—'}</td><td>${statusBadge(dc.status)}</td>
+            <td>${dc.order_id}</td><td>${dcIdentityHtml(dc)}</td><td>${statusBadge(dc.status)}</td>
             <td>${dc.total_qty||'—'}</td><td>${dc.vehicle_no||'—'}</td><td>${dc.driver_name||'—'}</td>
             <td>${fmtDate(dc.dispatched_at)}</td>
             <td style="color:${od?'var(--danger)':'inherit'}">${dc.expected_delivery_date?fmtDate(dc.expected_delivery_date):'—'}</td>
@@ -1859,7 +1859,7 @@ function podScanRow(dc) {
   const podEff = podOk || scanOk;
   const complete = podEff && scanOk;
   const docCount = dc.doc_count || 0;
-  const search = (dc.id+' '+(dc.order_id||'')+' '+(dc.client_name||'')+' '+(dc.driver_name||'')).toLowerCase();
+  const search = (dc.id+' '+(dc.order_id||'')+' '+(dc.client_name||'')+' '+(dc.client_display_name||'')+' '+(dc.site_name||'')+' '+(dc.driver_name||'')).toLowerCase();
 
   const podCell = podOk
     ? `<span class="badge badge-success">✓ Uploaded</span> <button class="btn btn-secondary btn-sm" style="margin-left:4px" ${dataAct('markPOD', dc.id)}>Re-upload</button>`
@@ -1884,7 +1884,7 @@ function podScanRow(dc) {
   return `<tr data-search="${search}">
     <td><b>${dc.dc_number||dc.id}</b></td>
     <td>${dc.order_id}</td>
-    <td>${dc.client_name||'—'}</td>
+    <td>${dcIdentityHtml(dc)}</td>
     <td>${dc.driver_name||'—'}</td>
     <td>${fmtDate(dc.delivered_at)}</td>
     <td>${podCell}</td>
@@ -1989,6 +1989,20 @@ async function toggleDCItemsInline(dcId, btn) {
   if (btn) btn.textContent = 'Hide Items';
 }
 
+// "Deliver to" block for the DC view: client display name · site, then address and
+// contact. Falls back to the client's address/contact when no site is linked.
+function dcDeliverToBlock(dc) {
+  if (!dc || !DC_IDENTITY_V2) return '';
+  const addr = String(dc.site_address || dc.client_address || '').trim();
+  const contact = String(dc.site_contact || dc.client_contact_name || '').trim();
+  const phone = String(dc.site_phone || dc.client_contact_phone || '').trim();
+  const rows = [`<div style="font-weight:700">${h(dcIdentityText(dc))}</div>`];
+  if (addr) rows.push(`<div style="font-size:.82rem;color:var(--text-muted)">${h(addr)}</div>`);
+  if (contact || phone) rows.push(`<div style="font-size:.82rem;color:var(--text-muted)">${h(contact)}${contact && phone ? ' · ' : ''}${h(phone)}</div>`);
+  return `<div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px;background:var(--surface-2,var(--bg))">
+    <div style="font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted);font-weight:700;margin-bottom:4px">Deliver to</div>
+    ${rows.join('')}</div>`;
+}
 async function dispatchDCModal(dcId) {
   // Single dispatch capture (gate-out): everything is entered once, here. The challan
   // number is system-owned, so it's shown read-only, never typed. Existing values are
@@ -2014,6 +2028,7 @@ async function dispatchDCModal(dcId) {
          <input type="text" value="${h(dcNumber)}" disabled style="background:var(--surface-2);color:var(--text-muted)"></div>`;
   openModal(`Dispatch DC — ${dcNumber}`,
     `<p style="margin-bottom:12px;color:var(--text-muted)">Confirm the vehicle and driver to dispatch this challan. The challan moves to <b>In Transit</b> and the order to <b>In Shipment</b>.</p>
+     ${dcDeliverToBlock(dc)}
      ${dcNumField}
      <div class="form-group"><label>Assign Staff</label><select id="dp-staff"><option value="">— Unassigned —</option>${staffOpts}</select></div>
      <div class="form-group"><label>Scheduled Time</label><input type="time" id="dp-time" value="${v(dc&&dc.scheduled_time)}"></div>
@@ -2382,7 +2397,7 @@ async function reviewDeliveryModal(dcId) {
   }).join('') : '<div style="color:var(--text-muted);font-size:.82rem">No voice note attached</div>';
   openModal(`Review Delivery — ${dc.dc_number||dcId}`, `
     <div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">
-      ${h(dc.client_name||'')} · Order ${dc.order_id||'—'} · submitted by ${h(dc.variance_by||'—')}
+      ${h(dcIdentityText(dc))} · Order ${dc.order_id||'—'} · submitted by ${h(dc.variance_by||'—')}
     </div>
     <table class="table" style="margin-bottom:12px">
       <thead><tr><th>SKU</th><th>Item</th><th class="u-center">Dispatched</th><th class="u-center">Delivered</th><th class="u-center">Δ</th></tr></thead>
