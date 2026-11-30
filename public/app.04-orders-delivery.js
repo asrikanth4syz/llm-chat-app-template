@@ -2871,14 +2871,24 @@ async function applyRepriceToClientPrice(id) {
 function amendRowHTML(it) {
   const price = Number(it.unit_price) || 0;
   const delivered = Number(it.delivered) || 0;
-  const minQty = delivered > 0 ? delivered : 1;
-  const startQty = Math.max(Number(it.qty) || 1, minQty);
+  const ordered = Math.max(0, Number(it.qty) || 0);
+  const over = delivered > ordered; // over-delivered: stored ordered already sits below delivered
+  // Keep the stored ordered quantity exactly — never auto-bump it, so a line the
+  // user doesn't touch stays unchanged and isn't re-validated on save.
+  const startQty = Math.max(1, ordered);
+  // Let the field hold the stored value: a normal part-delivered line still can't go
+  // below delivered, but an over-delivered line may stay at its (lower) stored qty.
+  const minQty = delivered > 0 ? Math.max(1, Math.min(delivered, ordered || delivered)) : 1;
   // A per-row id independent of SKU: order lines can share a blank or duplicated
   // SKU, so remove/merge must target the exact row the user clicked, not the
   // first row that happens to match a SKU.
   const rid = 'ar' + (APP._amendRid = (APP._amendRid || 0) + 1);
+  const dnote = delivered > 0
+    ? (over ? `<div style="font-size:.68rem;color:var(--amber-text,#92400e);font-weight:600">${delivered} delivered (over-delivery) · a change must be ≥ ${delivered}</div>`
+            : `<div style="font-size:.68rem;color:var(--success,#0d9488);font-weight:600">${delivered} delivered · min qty ${delivered}</div>`)
+    : '';
   return `<tr class="amend-row" data-rid="${rid}" data-sku="${h(it.sku)}" data-name="${h(it.name)}" data-delivered="${delivered}">
-    <td>${h(it.name)}${priceSrcBadge(it)}<div class="u-subtiny" style="font-family:monospace">${h(it.sku)||'—'}</div>${delivered>0?`<div style="font-size:.68rem;color:var(--success,#0d9488);font-weight:600">${delivered} delivered · min qty ${delivered}</div>`:''}</td>
+    <td>${h(it.name)}${priceSrcBadge(it)}<div class="u-subtiny" style="font-family:monospace">${h(it.sku)||'—'}</div>${dnote}<div class="amend-err" style="display:none;font-size:.7rem;color:var(--danger,#dc2626);font-weight:600;margin-top:3px"></div></td>
     <td><input type="number" min="${minQty}" step="1" class="amend-qty" value="${startQty}" ${dataInput('amendRecalc')}
       style="width:66px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;text-align:right;font-size:.86rem"></td>
     <td><input type="number" min="0" step="0.01" class="amend-price" value="${price}" ${dataInput('amendRecalc')}
@@ -2995,6 +3005,7 @@ function amendRecalc() {
 async function submitAmendOrder(id) {
   const reason = (document.getElementById('amend-reason')?.value || '').trim();
   if (!reason) { showToast('Please enter a reason for the change', 'error'); return; }
+  document.querySelectorAll('.amend-row .amend-err').forEach(e => { e.style.display = 'none'; e.textContent = ''; });
   const items = [...document.querySelectorAll('.amend-row')].map(r => ({
     sku: r.dataset.sku, name: r.dataset.name,
     qty: parseInt(r.querySelector('.amend-qty')?.value, 10) || 0,
@@ -3003,13 +3014,43 @@ async function submitAmendOrder(id) {
   if (!items.length) { showToast('Add at least one item', 'error'); return; }
   const btn = document.querySelector('#modal-footer .btn-primary');
   if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
-  const res = await api(`/orders/${id}/amend`, { method: 'POST', body: JSON.stringify({ items, reason }) });
-  closeModal();
+  // Use a raw fetch (not api()) so a 400 body — including per-line errors — reaches
+  // us and the modal stays open with the user's edits intact.
+  let res;
+  try {
+    const r = await fetch('/api/orders/' + id + '/amend', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(APP.token ? { Authorization: 'Bearer ' + APP.token } : {}) },
+      body: JSON.stringify({ items, reason }),
+    });
+    if (r.status === 401) { doLogout(); return; }
+    res = await r.json().catch(() => ({ error: r.statusText }));
+    if (!r.ok && !res.error) res.error = r.statusText;
+  } catch (e) { res = { error: 'Network error — please retry' }; }
   if (res && !res.error) {
-    showToast(`Order ${id} amended (rev ${res.revision}) — sent for re-approval`);
+    closeModal();
+    showToast(res.unchanged ? `No changes to save on order ${id}` : `Order ${id} amended (rev ${res.revision}) — sent for re-approval`);
     afterOrderAction(id, 'orders');
-  } else if (res && res.error) {
-    showToast(res.error, 'error');
+    return;
+  }
+  // Error — keep the modal open, attach each failure to its line, re-enable Save.
+  if (btn) { btn.disabled = false; btn.innerHTML = 'Save &amp; Re-submit for Approval'; }
+  const les = (res && Array.isArray(res.line_errors)) ? res.line_errors : [];
+  if (les.length) {
+    les.forEach(le => {
+      const sel = (window.CSS && CSS.escape) ? CSS.escape(String(le.sku)) : String(le.sku).replace(/"/g, '\\"');
+      const row = document.querySelector('.amend-row[data-sku="' + sel + '"]');
+      const box = row && row.querySelector('.amend-err');
+      if (box) {
+        box.textContent = le.submitted === null
+          ? `Can't remove — ${le.delivered} delivered (this line can't be removed).`
+          : `Ordered ${le.ordered}, ${le.delivered} delivered · minimum allowed ${le.min}.`;
+        box.style.display = '';
+      }
+    });
+    showToast(les.length === 1 ? (res.error || 'One line needs fixing') : `${les.length} lines need fixing — see the highlighted rows`, 'error');
+  } else {
+    showToast((res && res.error) || 'Could not save the amendment', 'error');
   }
 }
 

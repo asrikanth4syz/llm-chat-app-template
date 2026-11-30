@@ -9861,14 +9861,51 @@ async function handleAmendOrder(request: Request, env: Env, path: string): Promi
   ).bind(id).all() as { results: Array<{ sku: string; delivered: number }> };
   const deliveredBySku: Record<string, number> = {};
   for (const r of delRows) { const d = Number(r.delivered) || 0; if (d > 0) deliveredBySku[r.sku] = d; }
+  // Load the stored lines up front so we can tell which submitted lines actually
+  // changed. Only changed lines are validated and re-priced; unchanged lines are
+  // carried through exactly as stored.
+  const { results: oldItems } = await env.DB.prepare("SELECT * FROM order_items WHERE order_id=?").bind(id).all() as { results: Record<string, unknown>[] };
+  const oldBySku = new Map(oldItems.map(i => [String(i.sku), i]));
+
+  // Delivered-quantity floor — enforced ONLY on lines this amendment changes.
+  // An unmodified line (quantity equal to what is stored) is never re-validated, so
+  // an over-delivered line left untouched cannot block changes to other lines. A
+  // part-delivered line still cannot be removed (rule: removal stays blocked). All
+  // offending lines are reported together so the set can be fixed in one pass; the
+  // amend is atomic (totals and approval are recomputed for the whole order), so a
+  // failing line blocks the save and names every line that failed.
   const newBySku = new Map(newItems.map(i => [i.sku, i]));
+  const lineErrors: Array<{ sku: string; name: string; ordered: number; delivered: number; min: number; submitted: number | null }> = [];
   for (const [sku, delivered] of Object.entries(deliveredBySku)) {
+    const old = oldBySku.get(sku);
+    const storedQty = old ? Number(old.qty) || 0 : 0;
     const nl = newBySku.get(sku);
-    if (!nl) return json({ error: `Cannot remove a line that is already part-delivered (${sku}: ${delivered} delivered). You can only amend the undelivered balance.` }, 400);
-    if (nl.qty < delivered) return json({ error: `Cannot reduce ${nl.name || sku} to ${nl.qty} — ${delivered} already delivered. The amended quantity cannot go below what has shipped.` }, 400);
+    if (!nl) { lineErrors.push({ sku, name: String(old?.name || sku), ordered: storedQty, delivered, min: delivered, submitted: null }); continue; }
+    if (nl.qty === storedQty) continue;            // unchanged quantity — not re-validated
+    if (nl.qty < delivered) lineErrors.push({ sku, name: nl.name || String(old?.name || sku), ordered: storedQty, delivered, min: delivered, submitted: nl.qty });
+  }
+  if (lineErrors.length) {
+    const f = lineErrors[0];
+    const summary = f.submitted === null
+      ? `Cannot remove ${f.name} — ${f.delivered} already delivered. A part-delivered line can't be removed.`
+      : `Cannot reduce ${f.name} to ${f.submitted} — ${f.delivered} already delivered. The amended quantity cannot go below what has shipped (minimum ${f.min}).`;
+    return json({ error: summary, line_errors: lineErrors }, 400);
   }
 
-  const { results: oldItems } = await env.DB.prepare("SELECT * FROM order_items WHERE order_id=?").bind(id).all() as { results: Record<string, unknown>[] };
+  // A save with no actual change must succeed and change nothing: no re-approval,
+  // no revision bump, no re-pricing, no audit. Detect any real change first.
+  const normVal = (v: unknown) => (v == null ? "" : String(v));
+  let anyChange = newItems.length !== oldItems.length
+    || !!body.reprice_all || (body.reprice_skus || []).length > 0 || Object.keys(body.overrides || {}).length > 0;
+  if (!anyChange) for (const it of newItems) {
+    const old = oldBySku.get(it.sku);
+    if (!old || (Number(old.qty) || 0) !== it.qty || (Number(old.unit_price) || 0) !== it.unit_price
+      || normVal(old.name) !== normVal(it.name) || normVal(old.item_note) !== normVal(it.note)) { anyChange = true; break; }
+  }
+  if (!anyChange) for (const o of oldItems) if (!newBySku.has(String(o.sku))) { anyChange = true; break; }
+  if (!anyChange) {
+    return json({ id, status: String(order.status), revision: Number(order.revision) || 1, grand_total: Number(order.grand_total) || 0, unchanged: true });
+  }
 
   // Price every amended line through the single resolver, as of the amendment date:
   //  • a delivered line is never re-priced (keeps its stored price + source);
@@ -9876,7 +9913,6 @@ async function handleAmendOrder(request: Request, env: Env, path: string): Promi
   //  • a newly added line, or any line flagged for reprice, gets the current client price;
   //  • an existing line edited inline to a different price is a flagged override;
   //  • otherwise the line keeps its existing price (a quantity-only change).
-  const oldBySku = new Map(oldItems.map(i => [String(i.sku), i]));
   const amendDate = new Date().toISOString().slice(0, 10);
   const repAll = !!body.reprice_all;
   const repSet = new Set((body.reprice_skus || []).map(String));
