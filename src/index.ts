@@ -2173,6 +2173,7 @@ const ZOHO_DC = {
   WRITE_CHUNK: 100,        // D1 statements per batch() call (each batch = one subrequest)
   RECENT_MONTHS: 6,        // how far back detail is pulled eagerly; older challans are detailed on demand
   DETAIL_NOW_MAX: 50,      // cap for an on-demand "load detail for these rows" call
+  RECONCILE_CAP: 150,      // per-run cap for the deleted-DC reconcile probe (rate-limit safe)
   MAX_RETRIES: 4,
   RETRY_BASE_MS: 1000,
   RETRY_CAP_MS: 20000,
@@ -2206,6 +2207,11 @@ async function ensureZohoDCTable(env: Env): Promise<void> {
   await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN ship_address_id TEXT").run().catch(() => {});
   // Manual product-category classification of a Zoho DC (Pantry / Stationary / ...).
   await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN category TEXT").run().catch(() => {});
+  // Reconcile flag: a DC no longer present in Zoho (detail 404) is FLAGGED, never
+  // auto-deleted; a super admin reviews and removes it. missing_checked_at records the
+  // last reconcile probe so the bounded pass cycles through least-recently-checked rows.
+  await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN missing_in_zoho INTEGER DEFAULT 0").run().catch(() => {});
+  await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN missing_checked_at TEXT").run().catch(() => {});
   _zdcReady = true;
 }
 
@@ -2319,6 +2325,71 @@ async function zohoDCFetchDetail(
     const data = await res.json().catch(() => ({})) as { deliverychallan?: Record<string, unknown> };
     return data.deliverychallan || null;
   }
+}
+
+// Probe Zoho for one challan id's current existence: "exists" (200), "deleted" (404 —
+// removed in Zoho), or "error" (transient; the caller should stop and retry later).
+// Throws ZohoAuthError on 401 so the caller can re-auth once.
+async function zohoDCProbe(env: Env, token: string, id: string, fetchImpl: FetchImpl): Promise<{ state: "exists" | "deleted" | "error"; dc?: Record<string, unknown> | null }> {
+  const orgId = env.ZOHO_INVENTORY_ORG_ID || env.ZOHO_BOOKS_ORG_ID || "";
+  const qs = new URLSearchParams({ organization_id: orgId });
+  const url = `https://www.zohoapis.${zohoDc(env)}/inventory/v1/deliverychallans/${encodeURIComponent(id)}?${qs.toString()}`;
+  for (let attempt = 0; attempt <= ZOHO_DC.MAX_RETRIES; attempt++) {
+    const res = await fetchImpl(url, { headers: { "Authorization": `Zoho-oauthtoken ${token}` } });
+    if (res.status === 401) throw new ZohoAuthError(`401 on DC probe ${id}`);
+    if (res.status === 404) return { state: "deleted" };
+    if (res.status === 429 || res.status >= 500) { await _zSleep(Math.min(ZOHO_DC.RETRY_CAP_MS, ZOHO_DC.RETRY_BASE_MS * 2 ** attempt)); continue; }
+    if (!res.ok) return { state: "error" };
+    const data = await res.json().catch(() => ({})) as { deliverychallan?: Record<string, unknown> };
+    return { state: "exists", dc: data.deliverychallan || null };
+  }
+  return { state: "error" };
+}
+
+interface ZohoDCReconcileResult { status: "ok" | "not_configured"; checked: number; flagged: number; cleared: number; errors: string[] }
+// Bounded, FLAG-ONLY reconcile: probe up to `cap` mirrored challans against Zoho and
+// set missing_in_zoho=1 for any that 404 (deleted in Zoho), or clear the flag for ones
+// that still exist. It NEVER deletes a row — a super admin reviews and removes flagged
+// rows. Candidates are ordered duplicate-group rows first (where ghosts hide), then
+// least-recently-checked, so repeated runs cycle through the whole mirror. A transient
+// Zoho error stops the run cleanly, leaving the rest for next time.
+async function reconcileZohoDCDeleted(env: Env, opts: { fetchImpl?: FetchImpl; cap?: number } = {}): Promise<ZohoDCReconcileResult> {
+  const fetchImpl = opts.fetchImpl || fetch;
+  const cap = Math.max(1, Math.min(opts.cap ?? ZOHO_DC.RECONCILE_CAP, 1000));
+  const r: ZohoDCReconcileResult = { status: "ok", checked: 0, flagged: 0, cleared: 0, errors: [] };
+  await ensureZohoDCTable(env);
+  if ((await zohoMissingSecrets(env)).length) { r.status = "not_configured"; return r; }
+  let token = await zohoGetToken(env, fetchImpl);
+  const SEP = "|~|";
+  const { results } = await env.DB.prepare(
+    `SELECT z.zoho_dc_id,
+            CASE WHEN (COALESCE(z.customer_id,'')||?||COALESCE(z.dc_number,'')) IN (
+              SELECT COALESCE(customer_id,'')||?||COALESCE(dc_number,'') FROM zoho_delivery_challans
+              WHERE COALESCE(dc_number,'')<>'' GROUP BY customer_id, dc_number HAVING COUNT(*)>1) THEN 1 ELSE 0 END AS is_dup
+       FROM zoho_delivery_challans z
+      ORDER BY is_dup DESC, (z.missing_checked_at IS NULL) DESC, z.missing_checked_at ASC, z.dc_date DESC
+      LIMIT ?`
+  ).bind(SEP, SEP, cap).all();
+  const up = env.DB.prepare("UPDATE zoho_delivery_challans SET missing_in_zoho=?, missing_checked_at=? WHERE zoho_dc_id=?");
+  const now = new Date().toISOString();
+  let reAuthed = false;
+  const writes: D1PreparedStatement[] = [];
+  for (const row of results as Array<{ zoho_dc_id: string }>) {
+    const id = String(row.zoho_dc_id);
+    let probe: { state: "exists" | "deleted" | "error" } | undefined;
+    try { probe = await zohoDCProbe(env, token, id, fetchImpl); }
+    catch (e) {
+      if (e instanceof ZohoAuthError && !reAuthed) { token = await zohoGetToken(env, fetchImpl, true); reAuthed = true; try { probe = await zohoDCProbe(env, token, id, fetchImpl); } catch { break; } }
+      else break;
+    }
+    if (!probe || probe.state === "error") break; // transient — stop and retry next run
+    const miss = probe.state === "deleted" ? 1 : 0;
+    writes.push(up.bind(miss, now, id)); r.checked++; miss ? r.flagged++ : r.cleared++;
+    if (writes.length >= ZOHO_DC.WRITE_CHUNK) { try { await env.DB.batch(writes.splice(0)); } catch (e) { r.errors.push(String(e)); } }
+  }
+  if (writes.length) { try { await env.DB.batch(writes); } catch (e) { r.errors.push(String(e)); } }
+  await setConfig(env, "zoho_dc_reconcile_result", JSON.stringify({ ...r, at: now })).catch(() => {});
+  return r;
 }
 
 interface ZohoDCSyncResult {
@@ -2657,7 +2728,7 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   // The display name comes from the SmartPantry client record: match the Zoho contact
   // id first, then fall back to the legal name (clients.name) for clients that were
   // never linked by Zoho id. This keeps the column populated across the board.
-  const sql = `SELECT z.zoho_dc_id,z.dc_number,z.dc_date,z.ym,z.customer_id,z.customer_name,z.line_count,z.qty_count,z.invoiced_status,z.invoice_numbers,z.total,z.currency_code,z.detail_ok,z.category,
+  const sql = `SELECT z.zoho_dc_id,z.dc_number,z.dc_date,z.ym,z.customer_id,z.customer_name,z.line_count,z.qty_count,z.invoiced_status,z.invoice_numbers,z.total,z.currency_code,z.detail_ok,z.category,z.missing_in_zoho,
                  COALESCE(
                    (SELECT c1.display_name FROM clients c1 WHERE c1.zoho_contact_id = z.customer_id AND COALESCE(c1.display_name,'') <> '' LIMIT 1),
                    (SELECT c2.display_name FROM clients c2 WHERE LOWER(c2.name) = LOWER(z.customer_name) AND COALESCE(c2.display_name,'') <> '' LIMIT 1)
@@ -2778,7 +2849,7 @@ async function handleZohoDCDuplicates(request: Request, env: Env): Promise<Respo
   const { results } = await env.DB.prepare(
     `SELECT z.zoho_dc_id, z.dc_number, z.customer_id, z.customer_name, z.dc_date, z.ym,
             z.invoiced_status, z.invoice_numbers, z.line_count, z.qty_count, z.total,
-            z.detail_ok, z.zoho_modified, z.synced_at,
+            z.detail_ok, z.zoho_modified, z.synced_at, z.missing_in_zoho, z.missing_checked_at,
             CASE WHEN z.zoho_dc_id IN (SELECT dc_id FROM billing_invoice_dcs) THEN 1 ELSE 0 END AS reserved
        FROM zoho_delivery_challans z
       WHERE (COALESCE(z.customer_id,'') || ? || COALESCE(z.dc_number,'')) IN (
@@ -2799,6 +2870,7 @@ async function handleZohoDCDuplicates(request: Request, env: Env): Promise<Respo
       zoho_dc_id: rw.zoho_dc_id, dc_date: rw.dc_date, ym: rw.ym, invoiced_status: rw.invoiced_status,
       invoice_numbers: invNos, line_count: rw.line_count, qty_count: rw.qty_count, total: rw.total,
       detail_ok: rw.detail_ok, zoho_modified: rw.zoho_modified, synced_at: rw.synced_at, reserved: !!Number(rw.reserved),
+      missing_in_zoho: !!Number(rw.missing_in_zoho), missing_checked_at: rw.missing_checked_at || null,
     });
     g.total_value = Number(g.total_value) + Number(rw.total || 0);
     if (invoiced) g.invoiced_count = Number(g.invoiced_count) + 1;
@@ -2816,23 +2888,38 @@ async function handleVerifyZohoDC(request: Request, env: Env): Promise<Response>
   const id = (new URL(request.url).searchParams.get("id") || "").trim();
   if (!id) return json({ error: "id is required" }, 400);
   if (!(await zohoConfigured(env))) return json({ status: "not_configured", error: "Zoho is not configured" });
-  const orgId = env.ZOHO_INVENTORY_ORG_ID || env.ZOHO_BOOKS_ORG_ID || "";
-  const qs = new URLSearchParams({ organization_id: orgId });
-  const url = `https://www.zohoapis.${zohoDc(env)}/inventory/v1/deliverychallans/${encodeURIComponent(id)}?${qs.toString()}`;
   let token = await zohoGetToken(env, fetch);
-  let reAuthed = false;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const res = await fetch(url, { headers: { "Authorization": `Zoho-oauthtoken ${token}` } });
-    if (res.status === 401 && !reAuthed) { token = await zohoGetToken(env, fetch, true); reAuthed = true; continue; }
-    if (res.status === 404) return json({ exists_in_zoho: false, deleted: true, zoho_dc_id: id });
-    if (res.status === 429 || res.status >= 500) { await _zSleep(400 * (attempt + 1)); continue; }
-    if (!res.ok) return json({ exists_in_zoho: null, status: res.status, note: "Zoho returned an unexpected status; could not confirm." });
-    const data = await res.json().catch(() => ({})) as { deliverychallan?: Record<string, unknown> };
-    const dc = data.deliverychallan || null;
+  let probe;
+  try { probe = await zohoDCProbe(env, token, id, fetch); }
+  catch (e) {
+    if (e instanceof ZohoAuthError) { token = await zohoGetToken(env, fetch, true); try { probe = await zohoDCProbe(env, token, id, fetch); } catch { probe = { state: "error" as const }; } }
+    else probe = { state: "error" as const };
+  }
+  const now = new Date().toISOString();
+  if (probe.state === "deleted") {
+    await env.DB.prepare("UPDATE zoho_delivery_challans SET missing_in_zoho=1, missing_checked_at=? WHERE zoho_dc_id=?").bind(now, id).run().catch(() => {});
+    return json({ exists_in_zoho: false, deleted: true, zoho_dc_id: id });
+  }
+  if (probe.state === "exists") {
+    await env.DB.prepare("UPDATE zoho_delivery_challans SET missing_in_zoho=0, missing_checked_at=? WHERE zoho_dc_id=?").bind(now, id).run().catch(() => {});
+    const dc = (probe as { dc?: Record<string, unknown> | null }).dc || null;
     return json({ exists_in_zoho: true, deleted: false, zoho_dc_id: id,
       invoiced_status: dc?.invoiced_status ?? null, invoice_numbers: zohoDcInvoiceNumbers(dc, {}) });
   }
-  return json({ exists_in_zoho: null, note: "Could not reach Zoho after retries." });
+  return json({ exists_in_zoho: null, note: "Could not reach Zoho to confirm; try again shortly." });
+}
+
+// POST /api/integrations/zoho-inventory/delivery-challans/reconcile — bounded, flag-only
+// background pass that marks challans deleted in Zoho (never deletes). Finance roles.
+async function handleZohoDCReconcile(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (!FIN_FULL_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureZohoDCTable(env);
+  if (!(await zohoConfigured(env))) return json({ status: "not_configured", error: "Zoho is not configured", missing_secrets: await zohoMissingSecrets(env) });
+  const body = await request.json().catch(() => ({})) as { cap?: number };
+  await audit(env, user, "ZOHO_DC_RECONCILE", "integration", "zoho_delivery_challans", undefined, "flag challans deleted in Zoho");
+  ctx.waitUntil(reconcileZohoDCDeleted(env, { cap: body.cap }));
+  return json({ status: "started", async: true });
 }
 
 // DELETE /api/integrations/zoho-inventory/delivery-challans/row?id=<zoho_dc_id> —
@@ -5299,6 +5386,7 @@ export { istToday, daysBetweenIST, overdueDays, toPaise, fromPaise, formatMoney,
          agingBucket, selectTier, computeDSO, ensureArSchema, DEFAULT_TIER_RULES,
          SEND_CRON, BOOKS_SYNC_CRON, CONTACT_SYNC_CRON, runBooksScheduledDelta, resolveEffectiveDue, addDaysIST, computeArKpis, _arLedger, indianFYRange };
 export { runZohoContactSync };
+export { reconcileZohoDCDeleted, zohoDCProbe };
 
 // ============================================================================
 // Milestone 006 — Quotations: entitlement gate (Slice 2).
@@ -7235,6 +7323,10 @@ export default {
       // failure from touching the inventory pull above.
       try { await runZohoDCSync(env, { actor: "cron", full: true }); }
       catch (e) { console.error("zoho DC sync cron error:", String(e)); }
+      // Flag-only reconcile: mark challans deleted in Zoho (never auto-deletes). Bounded
+      // per run, so it stays within Zoho rate limits and cycles through the mirror.
+      try { const rc = await reconcileZohoDCDeleted(env, {}); if (rc.flagged || rc.cleared) console.log("zoho DC reconcile:", JSON.stringify(rc)); }
+      catch (e) { console.error("zoho DC reconcile cron error:", String(e)); }
     })());
   },
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -7601,6 +7693,7 @@ export default {
       if (path==="/api/integrations/zoho-inventory/delivery-challans/category" && method==="POST") return handleSetZohoDCCategory(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/duplicates" && method==="GET") return handleZohoDCDuplicates(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/verify" && method==="GET") return handleVerifyZohoDC(request,env);
+      if (path==="/api/integrations/zoho-inventory/delivery-challans/reconcile" && method==="POST") return handleZohoDCReconcile(request,env,ctx);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/row" && method==="DELETE") return handleDeleteZohoDC(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/detail-now" && method==="POST") return handleZohoDCDetailNow(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/webhook"        && method==="POST") return handleZohoDCWebhook(request,env,ctx);

@@ -1436,6 +1436,7 @@ function _zdcPaint(main) {
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcCsv')}>Export CSV</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcRefresh')}>Refresh</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcDuplicates')} title="Find DC numbers that map to more than one Zoho challan (duplicates / recreations / stale ghosts of deleted challans)">Duplicates</button>
+        <button class="btn btn-secondary btn-sm" ${dataAct('zdcReconcile')} title="Background check: flag challans that were deleted in Zoho (never auto-deletes — a super admin reviews and removes them)">Reconcile</button>
         ${_zdcShownMissing().length ? `<button class="btn btn-secondary btn-sm" ${dataAct('zdcLoadShown')} title="Fetch line/qty/invoice detail now for the challans shown below that aren’t loaded yet">Load detail (${_zdcShownMissing().length})</button>` : ''}
         <button class="btn btn-primary btn-sm" ${dataAct('zdcSync')}>↻ Sync now</button>
       </div>
@@ -1465,6 +1466,12 @@ async function zdcDuplicates() {
   _ZDC.dups = r.groups || []; _ZDC.dupPending = null;
   _zdcDupRerender();
 }
+async function zdcReconcile() {
+  const r = await api('/integrations/zoho-inventory/delivery-challans/reconcile', { method: 'POST', body: JSON.stringify({}) });
+  if (!r) return;
+  if (r.status === 'not_configured') { showToast('Zoho is not configured', 'error'); return; }
+  showToast('Reconcile started — challans deleted in Zoho will be flagged (not removed). Re-open Duplicates or Refresh shortly to see flags.');
+}
 function _zdcDupRerender() {
   const b = document.getElementById('modal-body'); if (b) b.innerHTML = _zdcDupHtml();
 }
@@ -1482,7 +1489,10 @@ function _zdcDupHtml() {
     const invBadge = (String(rec.invoiced_status || '').toLowerCase() === 'invoiced' || (rec.invoice_numbers || []).length)
       ? `<span class="badge" style="background:#E7F6EC;border:1px solid #Bfe6CB;color:#1C7A3E">Invoiced</span>`
       : `<span class="badge" style="background:#FDEEDB;border:1px solid #F3CE95;color:#9A5B14">Not invoiced</span>`;
-    const chk = rec._zoho === true ? '<span style="color:var(--success);font-weight:600">● exists in Zoho</span>'
+    const flagged = rec.missing_in_zoho
+      ? `<span class="badge" title="Flagged by reconcile on ${h(String(rec.missing_checked_at || '').slice(0, 10))} — not found in Zoho" style="background:#FDE8E8;border:1px solid #F3B4B4;color:#B42318">deleted in Zoho</span>` : '';
+    const chk = rec._zoho === 'loading' ? '<span style="color:var(--text-muted)">checking…</span>'
+      : rec._zoho === true ? '<span style="color:var(--success);font-weight:600">● exists in Zoho</span>'
       : rec._zoho === false ? '<span style="color:var(--danger);font-weight:600">✗ deleted in Zoho</span>'
       : rec._zoho === null ? '<span style="color:var(--text-muted)">could not confirm</span>' : '';
     let actions = `<button class="btn btn-secondary btn-sm" ${dataAct('zdcVerifyDup', rec.zoho_dc_id)}>Check in Zoho</button>`;
@@ -1492,7 +1502,7 @@ function _zdcDupHtml() {
       else actions += ` <button class="btn btn-secondary btn-sm" ${dataAct('zdcAskDeleteDup', rec.zoho_dc_id)}>Delete…</button>`;
     }
     return `<tr>
-      <td style="font-family:monospace;font-size:.76rem">${h(String(rec.zoho_dc_id))}</td>
+      <td style="font-family:monospace;font-size:.76rem">${h(String(rec.zoho_dc_id))}${flagged ? `<div style="margin-top:3px">${flagged}</div>` : ''}</td>
       <td>${h(String(rec.dc_date || '—'))}</td>
       <td>${invBadge}${invNos ? ` <span style="font-size:.72rem;color:var(--text-muted)">${h(invNos)}</span>` : ''}</td>
       <td class="u-right">${rec.line_count ?? 0}</td>
@@ -1632,7 +1642,7 @@ function _zdcRenderTable() {
     // a hint, instead of a misleading 0, until detail is fetched on demand.
     const na = '<span class="zdc-dash" title="Detail not loaded yet — use “Load detail”">·</span>';
     return `<tr>
-      <td data-label="DC number" class="zdc-dcno">${h(String(r.dc_number || ''))}</td>
+      <td data-label="DC number" class="zdc-dcno">${h(String(r.dc_number || ''))}${r.missing_in_zoho ? ` <span class="badge" title="Flagged by reconcile — not found in Zoho (deleted there). A super admin can remove it from Duplicates." style="background:#FDE8E8;border:1px solid #F3B4B4;color:#B42318;font-size:.6rem">deleted in Zoho</span>` : ''}</td>
       <td data-label="DC date" class="zdc-muted">${h(String(r.dc_date || ''))}</td>
       <td data-label="Billed to (legal)" style="font-weight:600">${h(String(r.customer_name || ''))}</td>
       <td data-label="Display name">${r.client_display_name ? h(String(r.client_display_name)) : '<span class="zdc-muted">—</span>'}</td>
