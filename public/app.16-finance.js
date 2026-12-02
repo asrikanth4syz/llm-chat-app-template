@@ -1435,6 +1435,7 @@ function _zdcPaint(main) {
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcWebhookSetup')} title="Set up Zoho to push each challan to the app as it's created or edited">Live updates</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcCsv')}>Export CSV</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcRefresh')}>Refresh</button>
+        <button class="btn btn-secondary btn-sm" ${dataAct('zdcDuplicates')} title="Find DC numbers that map to more than one Zoho challan (duplicates / recreations / stale ghosts of deleted challans)">Duplicates</button>
         ${_zdcShownMissing().length ? `<button class="btn btn-secondary btn-sm" ${dataAct('zdcLoadShown')} title="Fetch line/qty/invoice detail now for the challans shown below that aren’t loaded yet">Load detail (${_zdcShownMissing().length})</button>` : ''}
         <button class="btn btn-primary btn-sm" ${dataAct('zdcSync')}>↻ Sync now</button>
       </div>
@@ -1452,6 +1453,90 @@ function _zdcPaint(main) {
   _zdcRenderTable();
   if (!_ZDC._outsideBound) { _ZDC._outsideBound = true; document.addEventListener('click', _zdcOutside, true); }
 }
+
+// ── Duplicate DC numbers (audit + super-admin delete) ──
+// A DC number mapping to more than one Zoho challan id. These are real Zoho-side
+// records (duplicates, recreations, or stale ghosts of DCs deleted in Zoho) that the
+// mirror faithfully keeps — our sync never deletes rows that drop out of Zoho's list.
+async function zdcDuplicates() {
+  openModal('Duplicate DC numbers', `<div class="loading-state"><div class="spinner"></div><p>Scanning the mirror…</p></div>`);
+  const r = await api('/integrations/zoho-inventory/delivery-challans/duplicates');
+  if (!r) { const b = document.getElementById('modal-body'); if (b) b.innerHTML = `<p>Unable to load.</p>`; return; }
+  _ZDC.dups = r.groups || []; _ZDC.dupPending = null;
+  _zdcDupRerender();
+}
+function _zdcDupRerender() {
+  const b = document.getElementById('modal-body'); if (b) b.innerHTML = _zdcDupHtml();
+}
+function _zdcDupHtml() {
+  const groups = _ZDC.dups || [];
+  const isSuper = !!(APP.user && APP.user.role === 'super_admin');
+  if (!groups.length) return `<p style="color:var(--text-muted)">No duplicate DC numbers found — every number maps to a single Zoho challan.</p>`;
+  const intro = `<p style="font-size:.85rem;color:var(--text-muted);margin:0 0 12px">
+    Each group is one DC number mapped to more than one Zoho challan id. This happens when a challan is
+    duplicated, recreated, or <b>deleted in Zoho</b> (the sync never removes rows that drop out of Zoho's list,
+    so a deleted challan lingers here). Use <b>Check in Zoho</b> to confirm whether an id still exists, then
+    ${isSuper ? 'delete the stale one.' : '(deletion is restricted to super admins).'}</p>`;
+  const rows = (g) => (g.records || []).map(rec => {
+    const invNos = (rec.invoice_numbers || []).join(', ');
+    const invBadge = (String(rec.invoiced_status || '').toLowerCase() === 'invoiced' || (rec.invoice_numbers || []).length)
+      ? `<span class="badge" style="background:#E7F6EC;border:1px solid #Bfe6CB;color:#1C7A3E">Invoiced</span>`
+      : `<span class="badge" style="background:#FDEEDB;border:1px solid #F3CE95;color:#9A5B14">Not invoiced</span>`;
+    const chk = rec._zoho === true ? '<span style="color:var(--success);font-weight:600">● exists in Zoho</span>'
+      : rec._zoho === false ? '<span style="color:var(--danger);font-weight:600">✗ deleted in Zoho</span>'
+      : rec._zoho === null ? '<span style="color:var(--text-muted)">could not confirm</span>' : '';
+    let actions = `<button class="btn btn-secondary btn-sm" ${dataAct('zdcVerifyDup', rec.zoho_dc_id)}>Check in Zoho</button>`;
+    if (isSuper) {
+      if (rec.reserved) actions += ` <span class="badge" title="Attached to a billing invoice — remove it there first" style="background:var(--bg);border:1px solid var(--border)">reserved · can't delete</span>`;
+      else if (_ZDC.dupPending === rec.zoho_dc_id) actions += ` <button class="btn btn-sm" style="background:var(--danger);color:#fff" ${dataAct('zdcDeleteDup', rec.zoho_dc_id)}>Confirm delete</button> <button class="btn btn-secondary btn-sm" ${dataAct('zdcDeleteDupCancel')}>Cancel</button>`;
+      else actions += ` <button class="btn btn-secondary btn-sm" ${dataAct('zdcAskDeleteDup', rec.zoho_dc_id)}>Delete…</button>`;
+    }
+    return `<tr>
+      <td style="font-family:monospace;font-size:.76rem">${h(String(rec.zoho_dc_id))}</td>
+      <td>${h(String(rec.dc_date || '—'))}</td>
+      <td>${invBadge}${invNos ? ` <span style="font-size:.72rem;color:var(--text-muted)">${h(invNos)}</span>` : ''}</td>
+      <td class="u-right">${rec.line_count ?? 0}</td>
+      <td class="u-right">${rec.qty_count ?? 0}</td>
+      <td class="u-right" style="font-variant-numeric:tabular-nums">${fmt(rec.total)}</td>
+      <td style="font-size:.72rem;color:var(--text-muted)">${h(String(rec.synced_at || '').slice(0, 10))}</td>
+      <td style="white-space:nowrap">${actions}<div style="margin-top:3px;font-size:.72rem">${chk}</div></td>
+    </tr>`;
+  }).join('');
+  const blocks = groups.map(g => `
+    <div class="card" style="margin-bottom:12px;padding:0;overflow:hidden">
+      <div class="card-header"><span><b>${h(String(g.dc_number || '—'))}</b> · ${h(String(g.customer_name || '—'))}</span>
+        <span style="font-size:.8rem;color:var(--text-muted)">${(g.records || []).length} records · ${g.invoiced_count || 0} invoiced · total ${fmt(g.total_value)}</span></div>
+      <div class="table-wrap"><table class="table" style="margin:0">
+        <thead><tr><th>Zoho id</th><th>Date</th><th>Invoice state</th><th class="u-right">Lines</th><th class="u-right">Qty</th><th class="u-right">Total</th><th>Synced</th><th>Actions</th></tr></thead>
+        <tbody>${rows(g)}</tbody></table></div>
+    </div>`).join('');
+  return intro + blocks;
+}
+async function zdcVerifyDup(id) {
+  const rec = _zdcFindDup(id); if (rec) { rec._zoho = 'loading'; }
+  const r = await api(`/integrations/zoho-inventory/delivery-challans/verify?id=${encodeURIComponent(id)}`);
+  if (rec) {
+    if (!r) rec._zoho = null;
+    else if (r.status === 'not_configured') { rec._zoho = null; showToast('Zoho is not configured', 'error'); }
+    else rec._zoho = (r.exists_in_zoho === true) ? true : (r.exists_in_zoho === false ? false : null);
+  }
+  _zdcDupRerender();
+}
+function zdcAskDeleteDup(id) { _ZDC.dupPending = id; _zdcDupRerender(); }
+function zdcDeleteDupCancel() { _ZDC.dupPending = null; _zdcDupRerender(); }
+async function zdcDeleteDup(id) {
+  const r = await api(`/integrations/zoho-inventory/delivery-challans/row?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!r) { _ZDC.dupPending = null; _zdcDupRerender(); return; } // api() already toasted the error
+  // Remove the deleted record; drop groups that no longer have a duplicate.
+  for (const g of (_ZDC.dups || [])) g.records = (g.records || []).filter(x => x.zoho_dc_id !== id);
+  _ZDC.dups = (_ZDC.dups || []).filter(g => (g.records || []).length > 1);
+  _ZDC.dupPending = null;
+  showToast('Deleted from the mirror.');
+  _zdcDupRerender();
+  _ZDC.data = await api('/integrations/zoho-inventory/delivery-challans'); // refresh the register behind the modal
+  _zdcRenderTable();
+}
+function _zdcFindDup(id) { for (const g of (_ZDC.dups || [])) { const r = (g.records || []).find(x => x.zoho_dc_id === id); if (r) return r; } return null; }
 
 // ── Month multi-select (checkbox dropdown + presets) ──
 function _zdcAvailMonths() { return (_ZDC.data && _ZDC.data.months) || []; }

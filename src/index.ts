@@ -2765,6 +2765,98 @@ async function handleSetZohoDCCategory(request: Request, env: Env): Promise<Resp
   return json({ ok: true, category: cat || null });
 }
 
+// GET /api/integrations/zoho-inventory/delivery-challans/duplicates — audit view of
+// DC numbers that map to more than one Zoho challan id (same customer + number). This
+// surfaces Zoho-side duplicates/recreations and stale ghosts of deleted challans, so a
+// super admin can reconcile and delete the ones that are no longer needed.
+async function handleZohoDCDuplicates(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (!FIN_FULL_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureZohoDCTable(env); await ensureBillingSchema(env);
+  // Group key = customer_id | dc_number; a plain string concat keeps this portable.
+  const SEP = "|~|";
+  const { results } = await env.DB.prepare(
+    `SELECT z.zoho_dc_id, z.dc_number, z.customer_id, z.customer_name, z.dc_date, z.ym,
+            z.invoiced_status, z.invoice_numbers, z.line_count, z.qty_count, z.total,
+            z.detail_ok, z.zoho_modified, z.synced_at,
+            CASE WHEN z.zoho_dc_id IN (SELECT dc_id FROM billing_invoice_dcs) THEN 1 ELSE 0 END AS reserved
+       FROM zoho_delivery_challans z
+      WHERE (COALESCE(z.customer_id,'') || ? || COALESCE(z.dc_number,'')) IN (
+              SELECT COALESCE(customer_id,'') || ? || COALESCE(dc_number,'')
+                FROM zoho_delivery_challans
+               WHERE COALESCE(dc_number,'') <> ''
+               GROUP BY customer_id, dc_number HAVING COUNT(*) > 1)
+      ORDER BY z.dc_number, z.customer_id, z.invoiced_status DESC, z.dc_date`
+  ).bind(SEP, SEP).all();
+  const groups = new Map<string, Record<string, unknown>>();
+  for (const rw of results as Array<Record<string, unknown>>) {
+    const key = `${rw.customer_id || ""}${SEP}${rw.dc_number || ""}`;
+    if (!groups.has(key)) groups.set(key, { dc_number: rw.dc_number, customer_id: rw.customer_id, customer_name: rw.customer_name, records: [], total_value: 0, invoiced_count: 0 });
+    const g = groups.get(key)!;
+    const invNos = (() => { try { return JSON.parse(String(rw.invoice_numbers || "[]")); } catch { return []; } })();
+    const invoiced = String(rw.invoiced_status || "").toLowerCase() === "invoiced" || (Array.isArray(invNos) && invNos.length > 0);
+    (g.records as unknown[]).push({
+      zoho_dc_id: rw.zoho_dc_id, dc_date: rw.dc_date, ym: rw.ym, invoiced_status: rw.invoiced_status,
+      invoice_numbers: invNos, line_count: rw.line_count, qty_count: rw.qty_count, total: rw.total,
+      detail_ok: rw.detail_ok, zoho_modified: rw.zoho_modified, synced_at: rw.synced_at, reserved: !!Number(rw.reserved),
+    });
+    g.total_value = Number(g.total_value) + Number(rw.total || 0);
+    if (invoiced) g.invoiced_count = Number(g.invoiced_count) + 1;
+  }
+  return json({ groups: [...groups.values()], count: groups.size });
+}
+
+// GET /api/integrations/zoho-inventory/delivery-challans/verify?id=<zoho_dc_id> —
+// ask Zoho whether this challan id still exists (404 = deleted in Zoho). Lets a super
+// admin confirm a stale ghost before deleting it from the mirror.
+async function handleVerifyZohoDC(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (!FIN_FULL_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureZohoDCTable(env);
+  const id = (new URL(request.url).searchParams.get("id") || "").trim();
+  if (!id) return json({ error: "id is required" }, 400);
+  if (!(await zohoConfigured(env))) return json({ status: "not_configured", error: "Zoho is not configured" });
+  const orgId = env.ZOHO_INVENTORY_ORG_ID || env.ZOHO_BOOKS_ORG_ID || "";
+  const qs = new URLSearchParams({ organization_id: orgId });
+  const url = `https://www.zohoapis.${zohoDc(env)}/inventory/v1/deliverychallans/${encodeURIComponent(id)}?${qs.toString()}`;
+  let token = await zohoGetToken(env, fetch);
+  let reAuthed = false;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const res = await fetch(url, { headers: { "Authorization": `Zoho-oauthtoken ${token}` } });
+    if (res.status === 401 && !reAuthed) { token = await zohoGetToken(env, fetch, true); reAuthed = true; continue; }
+    if (res.status === 404) return json({ exists_in_zoho: false, deleted: true, zoho_dc_id: id });
+    if (res.status === 429 || res.status >= 500) { await _zSleep(400 * (attempt + 1)); continue; }
+    if (!res.ok) return json({ exists_in_zoho: null, status: res.status, note: "Zoho returned an unexpected status; could not confirm." });
+    const data = await res.json().catch(() => ({})) as { deliverychallan?: Record<string, unknown> };
+    const dc = data.deliverychallan || null;
+    return json({ exists_in_zoho: true, deleted: false, zoho_dc_id: id,
+      invoiced_status: dc?.invoiced_status ?? null, invoice_numbers: zohoDcInvoiceNumbers(dc, {}) });
+  }
+  return json({ exists_in_zoho: null, note: "Could not reach Zoho after retries." });
+}
+
+// DELETE /api/integrations/zoho-inventory/delivery-challans/row?id=<zoho_dc_id> —
+// super-admin-only hard delete of one mirrored challan (and its line items). Refuses
+// a row already reserved in a SmartPantry billing invoice, so a billed DC can never be
+// orphaned. Fully audited with the removed row's key facts.
+async function handleDeleteZohoDC(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may delete a Zoho delivery challan." }, 403);
+  await ensureZohoDCTable(env); await ensureBillingSchema(env);
+  const id = (new URL(request.url).searchParams.get("id") || "").trim();
+  if (!id) return json({ error: "id is required" }, 400);
+  const row = await env.DB.prepare("SELECT zoho_dc_id, dc_number, customer_name, invoiced_status, total FROM zoho_delivery_challans WHERE zoho_dc_id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!row) return json({ error: "Delivery challan not found in the mirror." }, 404);
+  const reserved = await env.DB.prepare("SELECT bi.id AS invoice_id, bi.status FROM billing_invoice_dcs d JOIN billing_invoices bi ON bi.id=d.invoice_id WHERE d.dc_id=?").bind(id).first() as Record<string, unknown> | null;
+  if (reserved) return json({ error: `This challan is attached to billing invoice ${reserved.invoice_id} (${reserved.status}). Remove it from that invoice before deleting.`, code: "RESERVED", invoice_id: reserved.invoice_id }, 409);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM zoho_dc_items WHERE zoho_dc_id=?").bind(id),
+    env.DB.prepare("DELETE FROM zoho_delivery_challans WHERE zoho_dc_id=?").bind(id),
+  ]);
+  await audit(env, user, "ZOHO_DC_DELETE", "zoho_delivery_challan", id, `${row.dc_number} · ${row.customer_name} · ${row.invoiced_status} · ₹${Math.round(Number(row.total || 0))}`, "(deleted)");
+  return json({ ok: true, deleted: id });
+}
+
 // POST /api/integrations/zoho-inventory/delivery-challans/sync — pull from Zoho now.
 // Body {full:true} runs the complete header + detail backfill in the background
 // (it can be long) and returns immediately; the default does one bounded batch.
@@ -7507,6 +7599,9 @@ export default {
       if (path==="/api/integrations/zoho-inventory/delivery-challans"      && method==="GET")  return handleZohoDCList(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/sync" && method==="POST") return handleZohoDCSync(request,env,ctx);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/category" && method==="POST") return handleSetZohoDCCategory(request,env);
+      if (path==="/api/integrations/zoho-inventory/delivery-challans/duplicates" && method==="GET") return handleZohoDCDuplicates(request,env);
+      if (path==="/api/integrations/zoho-inventory/delivery-challans/verify" && method==="GET") return handleVerifyZohoDC(request,env);
+      if (path==="/api/integrations/zoho-inventory/delivery-challans/row" && method==="DELETE") return handleDeleteZohoDC(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/detail-now" && method==="POST") return handleZohoDCDetailNow(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/webhook"        && method==="POST") return handleZohoDCWebhook(request,env,ctx);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/webhook-info"   && method==="GET")  return handleZohoDCWebhookInfo(request,env);
