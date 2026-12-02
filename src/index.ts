@@ -13550,6 +13550,9 @@ async function ensureBillingSchema(env: Env): Promise<void> {
   for (const c of ["rule_id TEXT", "cycle_id TEXT", "lifecycle TEXT", "category TEXT", "po_number TEXT", "auto_generated INTEGER DEFAULT 0", "exception TEXT", "ack_reference TEXT", "ack_date TEXT", "variance_reason TEXT", "verified_by TEXT", "verified_by_name TEXT", "verified_at TEXT", "reversed_by TEXT", "reversed_by_name TEXT", "reversed_at TEXT", "reversal_reason TEXT"])
     await env.DB.prepare(`ALTER TABLE billing_invoices ADD COLUMN ${c}`).run().catch(() => {});
   await env.DB.prepare("ALTER TABLE billing_configs ADD COLUMN verify_required INTEGER NOT NULL DEFAULT 0").run().catch(() => {});
+  // Billing now sources pending DCs from the imported Zoho tracker for Zoho-linked
+  // clients; make sure the link column exists wherever billing runs (self-heal).
+  await env.DB.prepare("ALTER TABLE clients ADD COLUMN zoho_contact_id TEXT").run().catch(() => {});
   _billingReady = true;
 }
 
@@ -13696,16 +13699,69 @@ async function handleMarkNoBilling(request: Request, env: Env, path: string): Pr
 
 // GET /api/billing/clients/:clientId/unbilled?period_id= — eligible unbilled DCs,
 // split into in-period and carry-forward, excluding ones reserved in a live invoice.
+// A Zoho DC (imported tracker) is "pending for billing" when it carries no Zoho
+// invoice (invoiced_status not invoiced, no invoice numbers) and is not already
+// attached to a SmartPantry billing invoice. `z` is the zoho_delivery_challans alias.
+const ZOHO_PENDING = `(z.invoice_numbers IS NULL OR z.invoice_numbers IN ('','[]'))
+  AND LOWER(COALESCE(z.invoiced_status,'')) <> 'invoiced'
+  AND z.zoho_dc_id NOT IN (SELECT dc_id FROM billing_invoice_dcs)`;
+// Headline "pending for billing" KPI (Overview + Reports): count/value of Zoho DCs
+// that carry no Zoho invoice and are not yet reserved in a SmartPantry invoice.
+async function zohoUnbilledKpi(env: Env): Promise<{ n: number; v: number }> {
+  const r = await env.DB.prepare(
+    `SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(z.total,0)),0) AS v FROM zoho_delivery_challans z WHERE ${ZOHO_PENDING}`
+  ).first() as { n: number; v: number } | null;
+  return { n: Number(r?.n || 0), v: Number(r?.v || 0) };
+}
+async function clientZohoContact(env: Env, clientId: string): Promise<string> {
+  const c = await env.DB.prepare("SELECT zoho_contact_id FROM clients WHERE id=?").bind(clientId).first() as { zoho_contact_id?: string } | null;
+  return c && c.zoho_contact_id ? String(c.zoho_contact_id) : "";
+}
+// Resolve a billing month window [from,to] (YYYY-MM): explicit from/to win, else a
+// period_id's months, else the current month.
+async function billingMonthRange(env: Env, clientId: string, u: URLSearchParams): Promise<{ from: string; to: string; period: Record<string, unknown> | null }> {
+  let from = (u.get("from") || "").slice(0, 7), to = (u.get("to") || "").slice(0, 7);
+  const periodId = u.get("period_id") || "";
+  let period: Record<string, unknown> | null = null;
+  if ((!from || !to) && periodId) {
+    period = await env.DB.prepare("SELECT * FROM billing_periods WHERE id=? AND client_id=?").bind(periodId, clientId).first() as Record<string, unknown> | null;
+    if (period) { from = from || String(period.period_start).slice(0, 7); to = to || String(period.period_end).slice(0, 7); }
+  }
+  if (!from) from = new Date().toISOString().slice(0, 7);
+  if (!to) to = from;
+  if (to < from) { const t = from; from = to; to = t; }
+  return { from, to, period };
+}
 async function handleBillingUnbilled(request: Request, env: Env, path: string): Promise<Response> {
   const user = await getUser(request, env); const d = requireBilling(user); if (d) return d;
   await ensureBillingSchema(env);
   const clientId = path.split("/")[4];
-  const periodId = new URL(request.url).searchParams.get("period_id") || "";
-  const period = periodId ? await env.DB.prepare("SELECT * FROM billing_periods WHERE id=? AND client_id=?").bind(periodId, clientId).first() as Record<string, unknown> | null : null;
+  const u = new URL(request.url).searchParams;
+  const { from, to, period } = await billingMonthRange(env, clientId, u);
+  const sum = (a: unknown[]) => billMoney((a as Array<Record<string, unknown>>).reduce((s, x) => s + Number(x.dc_value || 0), 0));
+  const inPeriod: unknown[] = [], carry: unknown[] = [];
+  const contact = await clientZohoContact(env, clientId);
+  if (contact) {
+    // Zoho-linked client: pending DCs come from the imported Zoho DC tracker.
+    const { results } = await env.DB.prepare(
+      `SELECT z.zoho_dc_id AS id, z.dc_number, z.dc_date AS delivered_at, z.category, COALESCE(z.total,0) AS dc_value,
+              z.customer_name AS client_name, z.invoiced_status AS zoho_status, z.invoice_numbers,
+              COALESCE(NULLIF(z.ym,''), substr(z.dc_date,1,7)) AS ym, 'zoho' AS src
+       FROM zoho_delivery_challans z
+       WHERE z.customer_id=? AND ${ZOHO_PENDING} AND COALESCE(NULLIF(z.ym,''), substr(z.dc_date,1,7)) <= ?
+       ORDER BY z.dc_date ASC`
+    ).bind(contact, to).all();
+    for (const r of results as Array<Record<string, unknown>>) {
+      const ym = String(r.ym || "");
+      if (ym >= from && ym <= to) inPeriod.push(r); else if (ym && ym < from) carry.push(r);
+    }
+    return json({ from, to, source: "zoho", period, in_period: inPeriod, carry_forward: carry, in_period_value: sum(inPeriod), carry_forward_value: sum(carry) });
+  }
+  // Fallback: a client with no Zoho contact bills from internal order-flow challans.
   const cname = await clientNameFor(env, clientId);
   const { results } = await env.DB.prepare(
     `SELECT dc.id, dc.dc_number, dc.category, dc.status, dc.delivered_at, dc.dispatched_at, dc.order_id,
-            COALESCE(o.grand_total,0) AS dc_value, COALESCE(c.name, dc.client_name) AS client_name
+            COALESCE(o.grand_total,0) AS dc_value, COALESCE(c.name, dc.client_name) AS client_name, 'internal' AS src
      FROM delivery_challans dc
      LEFT JOIN orders o ON dc.order_id=o.id
      LEFT JOIN clients c ON o.client_id=c.id
@@ -13714,18 +13770,11 @@ async function handleBillingUnbilled(request: Request, env: Env, path: string): 
        AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)
      ORDER BY COALESCE(dc.delivered_at, dc.dispatched_at) ASC`
   ).bind(clientId, cname).all();
-  const start = period ? String(period.period_start) : null;
-  const end = period ? String(period.period_end) : null;
-  const inPeriod: unknown[] = [], carry: unknown[] = [];
   for (const r of results as Array<Record<string, unknown>>) {
-    const dd = String(r.delivered_at || r.dispatched_at || "").slice(0, 10);
-    if (period && start && end && dd >= start && dd <= end) inPeriod.push(r);
-    else if (period && start && dd && dd < start) carry.push(r);
-    else if (!period) inPeriod.push(r);
-    else carry.push(r); // after the period (or undated) — show as carry/other so nothing hides
+    const ym = String(r.delivered_at || r.dispatched_at || "").slice(0, 7);
+    if (ym >= from && ym <= to) inPeriod.push(r); else if (ym && ym < from) carry.push(r); else if (!ym) inPeriod.push(r);
   }
-  const sum = (a: unknown[]) => billMoney((a as Array<Record<string, unknown>>).reduce((s, x) => s + Number(x.dc_value || 0), 0));
-  return json({ period, in_period: inPeriod, carry_forward: carry, in_period_value: sum(inPeriod), carry_forward_value: sum(carry) });
+  return json({ from, to, source: "internal", period, in_period: inPeriod, carry_forward: carry, in_period_value: sum(inPeriod), carry_forward_value: sum(carry) });
 }
 
 // POST /api/billing/invoices { client_id, period_id, dc_ids[], owner? } — create a draft
@@ -13740,17 +13789,29 @@ async function handleCreateBillingInvoice(request: Request, env: Env, _path: str
   if (!dcIds.length) return json({ error: "Select at least one delivery challan." }, 400);
   const cfg = await getBillingConfigRow(env, clientId);
   const cname = await clientNameFor(env, clientId);
-  // Re-validate the DCs server-side: delivered, unbilled, this client, not reserved.
+  const contact = await clientZohoContact(env, clientId);
+  // Re-validate the DCs server-side: pending, this client, not already reserved here.
   const ph = dcIds.map(() => "?").join(",");
-  const { results } = await env.DB.prepare(
-    `SELECT dc.id, dc.dc_number, COALESCE(o.grand_total,0) AS dc_value
-     FROM delivery_challans dc LEFT JOIN orders o ON dc.order_id=o.id LEFT JOIN clients c ON o.client_id=c.id
-     WHERE dc.id IN (${ph}) AND dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0
-       AND (o.client_id=? OR (dc.order_id IS NULL AND dc.client_name=?))
-       AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)`
-  ).bind(...dcIds, clientId, cname).all();
-  const valid = results as Array<Record<string, unknown>>;
-  if (valid.length !== dcIds.length) return json({ error: "Some DCs are no longer eligible (already billed, reserved in another invoice, or not this client's). Refresh and try again." }, 409);
+  let valid: Array<Record<string, unknown>>;
+  if (contact) {
+    // Zoho-linked client: validate against the imported Zoho DC tracker.
+    const { results } = await env.DB.prepare(
+      `SELECT z.zoho_dc_id AS id, z.dc_number, COALESCE(z.total,0) AS dc_value
+       FROM zoho_delivery_challans z
+       WHERE z.zoho_dc_id IN (${ph}) AND z.customer_id=? AND ${ZOHO_PENDING}`
+    ).bind(...dcIds, contact).all();
+    valid = results as Array<Record<string, unknown>>;
+  } else {
+    const { results } = await env.DB.prepare(
+      `SELECT dc.id, dc.dc_number, COALESCE(o.grand_total,0) AS dc_value
+       FROM delivery_challans dc LEFT JOIN orders o ON dc.order_id=o.id LEFT JOIN clients c ON o.client_id=c.id
+       WHERE dc.id IN (${ph}) AND dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0
+         AND (o.client_id=? OR (dc.order_id IS NULL AND dc.client_name=?))
+         AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)`
+    ).bind(...dcIds, clientId, cname).all();
+    valid = results as Array<Record<string, unknown>>;
+  }
+  if (valid.length !== dcIds.length) return json({ error: "Some DCs are no longer eligible (already billed in Zoho, reserved in another invoice, or not this client's). Refresh and try again." }, 409);
   const invId = uid();
   const allocated = billMoney(valid.reduce((s, r) => s + Number(r.dc_value || 0), 0));
   let ownerId = b.owner ? String(b.owner) : (cfg.default_owner ? String(cfg.default_owner) : null);
@@ -14128,11 +14189,7 @@ async function handleBillingOverview(request: Request, env: Env): Promise<Respon
   await ensureBillingSchema(env);
   const today = new Date().toISOString().slice(0, 10);
   const month = today.slice(0, 7);
-  const unbilled = await env.DB.prepare(
-    `SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(o.grand_total,0)),0) AS v FROM delivery_challans dc
-     LEFT JOIN orders o ON dc.order_id=o.id
-     WHERE dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0 AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)`
-  ).first() as { n: number; v: number };
+  const unbilled = await zohoUnbilledKpi(env);
   const drafts = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(allocated_value),0) AS v FROM billing_invoices WHERE status='Draft'").first() as { n: number; v: number };
   const pendingSub = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(total_amount),0) AS v FROM billing_invoices WHERE status='Recorded' AND submission_status!='Submitted'").first() as { n: number; v: number };
   const overdueSub = await env.DB.prepare("SELECT COUNT(*) AS n FROM billing_invoices WHERE status='Recorded' AND submission_status!='Submitted' AND submission_target_date IS NOT NULL AND submission_target_date<?").bind(today).first() as { n: number };
@@ -14171,11 +14228,8 @@ async function handleBillingReports(request: Request, env: Env): Promise<Respons
   const isSub = (t: Record<string, unknown>) => t.submission_status === "Submitted";
   const subOverdue = (t: Record<string, unknown>) => isRec(t) && !isSub(t) && t.submission_target_date && String(t.submission_target_date) < today;
   const prepOverdue = (t: Record<string, unknown>) => !isRec(t) && t.invoice_target_date && String(t.invoice_target_date) < today;
-  // KPIs (FR-014)
-  const unbilled = await env.DB.prepare(
-    `SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(o.grand_total,0)),0) AS v FROM delivery_challans dc LEFT JOIN orders o ON dc.order_id=o.id
-     WHERE dc.status='DELIVERED' AND COALESCE(dc.billed,0)=0 AND dc.id NOT IN (SELECT dc_id FROM billing_invoice_dcs)`
-  ).first() as { n: number; v: number };
+  // KPIs (FR-014) — "unbilled" headline is the Zoho pending-for-billing total.
+  const unbilled = await zohoUnbilledKpi(env);
   const generated = rows.filter(isRec);
   const submitted = generated.filter(isSub);
   const onTime = submitted.filter((t) => !t.submission_target_date || String(t.submitted_date || "") <= String(t.submission_target_date));

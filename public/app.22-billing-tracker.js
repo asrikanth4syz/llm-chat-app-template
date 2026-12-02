@@ -531,9 +531,15 @@ async function btToBill(body) {
     </div></div>
     <div id="bt-unbilled"></div>`;
   const sel = document.getElementById('bt-client');
-  if (sel) sel.onchange = () => { APP._bt.clientId = sel.value; APP._bt.periodId = ''; APP._bt.sel = {}; btToBill(body); };
+  if (sel) sel.onchange = () => { APP._bt.clientId = sel.value; APP._bt.sel = {}; btToBill(body); };
   if (APP._bt.clientId) await btLoadPeriods();
 }
+
+// Default the month range to the current IST month (both ends). Everything billed
+// before "from" still surfaces in the carry-forward bucket, so a one-month default
+// never hides older pending DCs.
+function btCurMonth() { const d = new Date(Date.now() + 5.5 * 3600 * 1000); return d.toISOString().slice(0, 7); }
+function fmtMonth(ym) { if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return ym || '—'; const m = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']; return `${m[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}`; }
 
 async function btLoadPeriods() {
   const wrap = document.getElementById('bt-period-wrap'); if (!wrap) return;
@@ -542,22 +548,29 @@ async function btLoadPeriods() {
     api(`/billing/clients/${APP._bt.clientId}/periods`),
   ]);
   APP._bt.config = cfg; APP._bt.periods = (pr && pr.periods) || [];
-  if (!APP._bt.periodId && pr) { const cur = APP._bt.periods.find(p => p.period_key === pr.current_key); if (cur) APP._bt.periodId = cur.id; }
-  wrap.innerHTML = `<label style="font-size:.72rem;font-weight:700;color:var(--text-muted);display:block;margin-bottom:3px">BILLING PERIOD · ${h((cfg && cfg.frequency) || 'Monthly')}</label>
-    <select id="bt-period" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;min-width:200px;background:var(--surface);color:var(--text)">
-      ${APP._bt.periods.map(p => `<option value="${h(p.id)}" ${APP._bt.periodId === p.id ? 'selected' : ''}>${h(p.label)}${p.status === 'no_billing' ? ' · No billing' : ''}</option>`).join('')}
-    </select>`;
-  const psel = document.getElementById('bt-period');
-  if (psel) psel.onchange = () => { APP._bt.periodId = psel.value; APP._bt.sel = {}; btUnbilled(); };
+  if (!APP._bt.from) APP._bt.from = btCurMonth();
+  if (!APP._bt.to) APP._bt.to = btCurMonth();
+  wrap.innerHTML = `
+    <div><label style="font-size:.72rem;font-weight:700;color:var(--text-muted);display:block;margin-bottom:3px">FROM MONTH</label>
+      <input type="month" id="bt-from" value="${h(APP._bt.from)}" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)"></div>
+    <div><label style="font-size:.72rem;font-weight:700;color:var(--text-muted);display:block;margin-bottom:3px">TO MONTH</label>
+      <input type="month" id="bt-to" value="${h(APP._bt.to)}" style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text)"></div>`;
+  const f = document.getElementById('bt-from'), t = document.getElementById('bt-to');
+  const onRange = () => { APP._bt.from = (f.value || btCurMonth()); APP._bt.to = (t.value || btCurMonth()); APP._bt.sel = {}; btUnbilled(); };
+  if (f) f.onchange = onRange;
+  if (t) t.onchange = onRange;
   await btUnbilled();
 }
 
 async function btUnbilled() {
   const host = document.getElementById('bt-unbilled'); if (!host) return;
-  if (!APP._bt.periodId) { host.innerHTML = ''; return; }
-  const r = await api(`/billing/clients/${APP._bt.clientId}/unbilled?period_id=${APP._bt.periodId}`);
+  if (!APP._bt.clientId) { host.innerHTML = ''; return; }
+  const from = APP._bt.from || btCurMonth(), to = APP._bt.to || btCurMonth();
+  const r = await api(`/billing/clients/${APP._bt.clientId}/unbilled?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
   if (!r) return;
   APP._bt._unbilled = [...(r.in_period || []), ...(r.carry_forward || [])];
+  APP._bt._source = r.source;
+  const rangeLabel = from === to ? fmtMonth(from) : `${fmtMonth(from)} – ${fmtMonth(to)}`;
   const rows = (list, tag) => list.map(dc => `<tr>
       <td style="width:34px"><input type="checkbox" data-btdc="${h(dc.id)}" ${APP._bt.sel[dc.id] ? 'checked' : ''}></td>
       <td><b>${h(dc.dc_number || dc.id)}</b>${tag ? ` <span class="badge" style="font-size:.6rem;background:var(--bg);border:1px solid var(--border)">carry-forward</span>` : ''}</td>
@@ -566,17 +579,20 @@ async function btUnbilled() {
       <td class="u-right" style="font-variant-numeric:tabular-nums">${fmt(dc.dc_value)}</td>
     </tr>`).join('');
   const empty = !(r.in_period || []).length && !(r.carry_forward || []).length;
+  const srcNote = r.source === 'zoho'
+    ? `<span class="badge" style="font-size:.6rem;background:#EAF3FF;border:1px solid #BcD8FF;color:#1F5BB5">Zoho DC tracker</span>`
+    : `<span class="badge" style="font-size:.6rem;background:var(--bg);border:1px solid var(--border)" title="This client has no Zoho contact linked — showing internal order-flow challans.">Internal DCs</span>`;
   host.innerHTML = `
     <div class="card">
-      <div class="card-header"><span>Eligible delivery challans</span>
-        <span style="font-size:.82rem;color:var(--text-muted)">In period ${fmt(r.in_period_value)}${(r.carry_forward || []).length ? ` · carry-forward ${fmt(r.carry_forward_value)}` : ''}</span></div>
+      <div class="card-header"><span>Eligible delivery challans · ${h(rangeLabel)} ${srcNote}</span>
+        <span style="font-size:.82rem;color:var(--text-muted)">In range ${fmt(r.in_period_value)}${(r.carry_forward || []).length ? ` · carry-forward ${fmt(r.carry_forward_value)}` : ''}</span></div>
       <div class="table-wrap"><table class="table">
         <thead><tr><th><input type="checkbox" id="bt-all"></th><th>DC #</th><th>Category</th><th>Delivered</th><th class="u-right">Value</th></tr></thead>
         <tbody>
           ${rows(r.in_period || [], false)}
-          ${(r.carry_forward || []).length ? `<tr><td colspan="5" style="background:var(--bg);font-size:.72rem;font-weight:700;color:var(--text-muted)">Earlier unbilled (carry-forward)</td></tr>` : ''}
+          ${(r.carry_forward || []).length ? `<tr><td colspan="5" style="background:var(--bg);font-size:.72rem;font-weight:700;color:var(--text-muted)">Earlier unbilled (before ${h(fmtMonth(from))}) — carry-forward</td></tr>` : ''}
           ${rows(r.carry_forward || [], true)}
-          ${empty ? `<tr><td colspan="5" class="u-empty">Nothing unbilled for this period. ${APP._bt.periods.find(p => p.id === APP._bt.periodId)?.status !== 'no_billing' ? `<button class="btn btn-sm btn-secondary" ${dataAct('btNoBilling')} style="margin-left:8px">Mark “No billing required”</button>` : '<b>Marked: No billing required</b>'}</td></tr>` : ''}
+          ${empty ? `<tr><td colspan="5" class="u-empty">Nothing pending for billing in this range${r.source === 'zoho' ? ' (not invoiced in Zoho, not yet billed here)' : ''}.</td></tr>` : ''}
         </tbody>
       </table></div>
     </div>
@@ -609,7 +625,7 @@ async function btCreateInvoice() {
   const chosen = (APP._bt._unbilled || []).filter(d => APP._bt.sel[d.id]).map(d => d.id);
   if (!chosen.length) return;
   const owner = document.getElementById('bt-owner')?.value || '';
-  const r = await api('/billing/invoices', { method: 'POST', body: JSON.stringify({ client_id: APP._bt.clientId, period_id: APP._bt.periodId, dc_ids: chosen, owner }) });
+  const r = await api('/billing/invoices', { method: 'POST', body: JSON.stringify({ client_id: APP._bt.clientId, period_id: APP._bt.periodId || '', from: APP._bt.from, to: APP._bt.to, dc_ids: chosen, owner }) });
   if (!r) return;
   APP._bt.sel = {};
   showToast(`Draft invoice created — ${r.dc_count} DC${r.dc_count > 1 ? 's' : ''}, ${fmt(r.allocated_value)}. Record it under Invoices.`);
