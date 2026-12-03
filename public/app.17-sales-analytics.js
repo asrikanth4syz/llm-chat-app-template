@@ -750,3 +750,263 @@ async function _saRetention(body) {
         <tbody>${rows || `<tr><td style="padding:16px;color:var(--muted)">No cohort data.</td></tr>`}</tbody>
       </table></div>`;
 }
+
+// ════════════════════════════════════════════════════════════════════════
+// Sales (Zoho) — super-admin sales dashboard wired to the Zoho Books invoice
+// mirror (ar_invoices / ar_credit_notes). Month / Quarter / Indian FY / previous
+// years / custom range, with client filter and invoice-number search. Money is
+// RUPEES from the API. Counts by invoice date (stated on screen).
+// ════════════════════════════════════════════════════════════════════════
+const _SD = { view:'month', fy:null, clients:null, allClients:[], basis:'before', q:'',
+  from:'', to:'', open:new Set(), openCl:new Set(), data:null, cache:{}, loading:false };
+const _SD_MON = ['Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec','Jan','Feb','Mar'];
+function _sdCur(){ const d=new Date(Date.now()+5.5*3600*1000); return d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0'); }
+function _sdCal(s,i){ const mm=4+i; return mm<=12?{y:s,m:mm}:{y:s+1,m:mm-12}; }
+function _sdYm(s,i){ const c=_sdCal(s,i); return c.y+'-'+String(c.m).padStart(2,'0'); }
+function _sdLast(y,m){ return new Date(y,m,0).getDate(); }
+function _sdFyLabel(s){ return 'FY '+s+'-'+String((s+1)%100).padStart(2,'0'); }
+function _sdINR(n){ try{return '₹'+Math.round(n).toLocaleString('en-IN');}catch(e){return '₹'+Math.round(n);} }
+function _sdShort(n){ n=Math.round(n); const a=Math.abs(n);
+  if(a>=1e7)return '₹'+(n/1e7).toFixed(2)+' Cr'; if(a>=1e5)return '₹'+(n/1e5).toFixed(2)+' L'; return '₹'+n.toLocaleString('en-IN'); }
+function _sdPct(c,p){ if(!p)return null; return (c-p)/p*100; }
+function _sdDelta(c,p){ const x=_sdPct(c,p); if(x===null)return '<span style="color:var(--muted)">—</span>';
+  const up=x>=0; return '<span style="font-weight:700;color:'+(up?'var(--success,#17774a)':'var(--danger,#b43a2c)')+'">'+(up?'▲':'▼')+' '+Math.abs(x).toFixed(1)+'%</span>'; }
+
+function _sdClientsCsv(){ // '' = all; '__none__' = none selected
+  if(!_SD.clients) return '';
+  if(_SD.clients.size===0) return '__none__';
+  if(_SD.clients.size===_SD.allClients.length) return '';
+  return [..._SD.clients].join(',');
+}
+async function _sdFetch(){
+  _SD.loading=true; _SD.cache={};
+  const csv=_sdClientsCsv();
+  if(csv==='__none__'){ _SD.data={months:{},clients:_SD.allClients,fys:_SD.data?_SD.data.fys:[],last_synced:_SD.data&&_SD.data.last_synced,non_inr:0}; _SD.loading=false; return; }
+  const r=await api('/analytics/sales/details'+(csv?('?clients='+encodeURIComponent(csv)):''));
+  _SD.loading=false;
+  if(!r) return;
+  _SD.data=r;
+  if(!_SD.allClients.length) _SD.allClients=r.clients||[];
+  if(!_SD.clients) _SD.clients=new Set((r.clients||[]).map(c=>c.id));
+  if(_SD.fy===null){ const f=(r.fys||[]); _SD.fy=f.length?f[f.length-1]:(+_sdCur().slice(0,4)); }
+}
+async function renderSalesDetails(main){
+  if(!main) return;
+  if(APP.user && APP.user.role!=='super_admin'){ main.innerHTML='<div class="card" style="padding:20px">This page is available to super admins only.</div>'; return; }
+  main.innerHTML='<div class="loading-state"><div class="spinner"></div><p>Loading sales from Zoho Books…</p></div>';
+  if(!_SD.data) await _sdFetch();
+  _sdPaint(main);
+}
+function _sdRerender(){ const m=document.getElementById('main-content'); if(m) _sdPaint(m); }
+
+function _sdPeriods(){
+  const cur=_sdCur(); const fut=ym=>ym>cur;
+  if(_SD.view==='month'){
+    return _SD_MON.map((lab,i)=>{ const ym=_sdYm(_SD.fy,i); const c=_sdCal(_SD.fy,i);
+      return {key:'m'+i,label:lab+' '+c.y,refs:[ym],prev:[_sdYm(_SD.fy-1,i)],future:fut(ym),
+        from:ym+'-01',to:ym+'-'+String(_sdLast(c.y,c.m)).padStart(2,'0')}; });
+  }
+  if(_SD.view==='quarter'){
+    const Q=[['Q1 Apr–Jun',[0,1,2]],['Q2 Jul–Sep',[3,4,5]],['Q3 Oct–Dec',[6,7,8]],['Q4 Jan–Mar',[9,10,11]]];
+    return Q.map((q,qi)=>{ const refs=q[1].map(i=>_sdYm(_SD.fy,i)); const prev=q[1].map(i=>_sdYm(_SD.fy-1,i));
+      const c0=_sdCal(_SD.fy,q[1][0]),c1=_sdCal(_SD.fy,q[1][2]);
+      return {key:'q'+qi,label:q[0],refs:refs,prev:prev,future:refs.every(fut),
+        from:refs[0]+'-01',to:c1.y+'-'+String(c1.m).padStart(2,'0')+'-'+String(_sdLast(c1.y,c1.m)).padStart(2,'0')}; });
+  }
+  if(_SD.view==='year'){
+    const fys=(_SD.data&&_SD.data.fys&&_SD.data.fys.length)?_SD.data.fys:[_SD.fy];
+    return fys.map(s=>{ const refs=[],prev=[]; for(let i=0;i<12;i++){refs.push(_sdYm(s,i));prev.push(_sdYm(s-1,i));}
+      return {key:'y'+s,label:_sdFyLabel(s),refs:refs,prev:prev,future:false,partial:(s+'-04')>cur? false : refs[11]>cur,
+        from:s+'-04-01',to:(s+1)+'-03-31'}; });
+  }
+  // custom: months in [from,to]
+  const f=_SD.from||((_SD.fy)+'-04-01'), t=_SD.to||cur+'-28';
+  let y=+f.slice(0,4),m=+f.slice(5,7); const ey=+t.slice(0,4),em=+t.slice(5,7); const out=[]; let g=0;
+  while((y<ey||(y===ey&&m<=em))&&g<60){ const ym=y+'-'+String(m).padStart(2,'0'); const s=m>=4?y:y-1,i=m>=4?m-4:m+8;
+    out.push({key:'c'+ym,label:_SD_MON[i]+' '+y,refs:[ym],prev:[_sdYm(s-1,i)],future:ym>cur,
+      from:ym+'-01',to:ym+'-'+String(_sdLast(y,m)).padStart(2,'0')}); m++; if(m>12){m=1;y++;} g++; }
+  return out;
+}
+function _sdAgg(refs){ const o={invoices:0,subtotal:0,gst:0,total:0,cn:0}; const M=(_SD.data&&_SD.data.months)||{};
+  refs.forEach(ym=>{ const d=M[ym]; if(d){o.invoices+=d.invoices;o.subtotal+=d.subtotal;o.gst+=d.gst;o.total+=d.total;o.cn+=d.credit_notes;} });
+  o.netBefore=o.subtotal-o.cn; o.netWith=(o.subtotal+o.gst)-o.cn*1.18; return o; }
+function _sdVal(a){ return _SD.basis==='before'?a.netBefore:a.netWith; }
+
+function _sdNiceMax(v){ if(v<=0)return 10; const p=Math.pow(10,Math.floor(Math.log10(v))); const n=v/p; const m=n<=1?1:n<=2?2:n<=2.5?2.5:n<=5?5:10; return m*p; }
+function _sdChartSvg(){
+  const ps=_sdPeriods(); const many=_SD.view==='month'||_SD.view==='custom';
+  const W=Math.max(520,ps.length*(many?58:150)),H=250,mL=58,mR=12,mT=12,mB=32,iw=W-mL-mR,ih=H-mT-mB;
+  const data=ps.map(p=>({label:p.label,cur:p.future?null:_sdVal(_sdAgg(p.refs)),prev:p.prev&&p.prev.length?_sdVal(_sdAgg(p.prev)):null,future:p.future}));
+  const max=_sdNiceMax(Math.max.apply(null,data.map(d=>Math.max(d.cur||0,d.prev||0)).concat([1])));
+  const g=[];
+  for(let t=0;t<=4;t++){ const yy=mT+ih-ih*t/4;
+    g.push('<line x1="'+mL+'" y1="'+yy.toFixed(1)+'" x2="'+(W-mR)+'" y2="'+yy.toFixed(1)+'" stroke="var(--border,#ddd)" stroke-dasharray="2 4" opacity=".7"/>');
+    g.push('<text x="'+(mL-7)+'" y="'+(yy+3).toFixed(1)+'" text-anchor="end" fill="var(--muted)" font-size="10.5">'+_sdShort(max*t/4).replace('₹','')+'</text>'); }
+  g.push('<line x1="'+mL+'" y1="'+(mT+ih)+'" x2="'+(W-mR)+'" y2="'+(mT+ih)+'" stroke="var(--border,#ddd)"/>');
+  const step=iw/data.length, bw=Math.min(22,step*0.30);
+  data.forEach((d,i)=>{ const cx=mL+step*i+step/2;
+    if(d.prev!=null){ const hh=ih*(d.prev/max); g.push('<rect x="'+(cx-bw-2).toFixed(1)+'" y="'+(mT+ih-hh).toFixed(1)+'" width="'+bw+'" height="'+hh.toFixed(1)+'" rx="2" fill="var(--prev,#c08a2e)" opacity=".85"><title>'+h(d.label)+' (prev): '+_sdINR(d.prev)+'</title></rect>'); }
+    if(d.cur!=null){ const h2=ih*(d.cur/max); g.push('<rect x="'+(cx+2).toFixed(1)+'" y="'+(mT+ih-h2).toFixed(1)+'" width="'+bw+'" height="'+h2.toFixed(1)+'" rx="2" fill="var(--accent,#0f766e)"><title>'+h(d.label)+': '+_sdINR(d.cur)+'</title></rect>'); }
+    const lab=_SD.view==='year'?d.label:d.label.split(' ')[0];
+    g.push('<text x="'+cx.toFixed(1)+'" y="'+(mT+ih+14)+'" text-anchor="middle" fill="var(--muted)" font-size="10">'+h(lab)+'</text>'); });
+  return '<svg viewBox="0 0 '+W+' '+H+'" style="display:block;width:100%;min-width:520px;height:250px" preserveAspectRatio="xMidYMid meet">'+g.join('')+'</svg>';
+}
+
+function _sdCss(){ if(document.getElementById('sd-css'))return ''; return `<style id="sd-css">
+.sd-wrap{--prev:#c08a2e}
+.sd-ctrls{display:flex;gap:10px 14px;flex-wrap:wrap;align-items:flex-end;margin:10px 0}
+.sd-f{display:flex;flex-direction:column;gap:4px}
+.sd-f label{font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+.sd-tabs{display:inline-flex;background:var(--bg-subtle,#f1f5f4);border:1px solid var(--border);border-radius:10px;padding:3px;gap:2px}
+.sd-tab{font:inherit;font-size:13px;font-weight:600;padding:6px 12px;border:0;border-radius:7px;background:transparent;color:var(--muted);cursor:pointer}
+.sd-tab[aria-selected=true]{background:var(--surface,#fff);color:var(--accent);box-shadow:0 1px 3px rgba(0,0,0,.1)}
+.sd-chips{display:flex;gap:6px;flex-wrap:wrap}
+.sd-chip{font:inherit;font-size:12px;font-weight:600;padding:5px 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface,#fff);color:var(--muted);cursor:pointer}
+.sd-chip[aria-pressed=true]{background:var(--accent);color:#fff;border-color:var(--accent)}
+.sd-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:14px 0}
+.sd-kpi{background:var(--surface,#fff);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+.sd-kpi .l{font-size:11px;font-weight:600;color:var(--muted)} .sd-kpi .v{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.sd-kpi .s{font-size:12px;color:var(--muted)}
+.sd-seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.sd-seg button{font:inherit;font-size:12px;font-weight:600;padding:5px 10px;border:0;background:var(--surface,#fff);color:var(--muted);cursor:pointer}
+.sd-seg button[aria-pressed=true]{background:var(--accent);color:#fff}
+.sd-tbl{width:100%;border-collapse:collapse;min-width:640px;font-size:13px}
+.sd-tbl th,.sd-tbl td{padding:8px 11px;text-align:right;white-space:nowrap}
+.sd-tbl th:first-child,.sd-tbl td:first-child{text-align:left}
+.sd-tbl thead th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);border-bottom:1px solid var(--border)}
+.sd-tbl tbody tr{border-bottom:1px solid var(--border)}
+.sd-tbl tr.p{cursor:pointer} .sd-tbl tr.p:hover{background:var(--bg-subtle,#f5f5f5)}
+.sd-tbl tr.sub td{background:var(--bg-subtle,#f5f5f5);font-size:12px}
+.sd-tbl tr.sub .cl{padding-left:28px;cursor:pointer}
+.sd-tbl tr.iv td{font-size:12px}
+.sd-tbl tr.iv .no{padding-left:44px;font-variant-numeric:tabular-nums}
+.sd-tbl tfoot td{border-top:2px solid var(--border);font-weight:700}
+.sd-car{display:inline-block;width:13px;color:var(--muted)} .sd-tbl tr.open>.one .sd-car,.sd-tbl tr.open .cl .sd-car{transform:rotate(90deg);display:inline-block}
+.sd-pill{font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;background:var(--bg-subtle,#eee);color:var(--muted)}
+.sd-pill.dr{background:#f3e7cf;color:#8a5a12}
+.sd-link{color:var(--accent);text-decoration:underline;cursor:pointer}
+.sd-hit{background:#f3e7cf;border-radius:3px;padding:0 2px}
+.sd-tnum{font-variant-numeric:tabular-nums}
+.sd-note{font-size:12px;color:var(--muted);background:var(--bg-subtle,#f5f5f5);border:1px dashed var(--border);border-radius:9px;padding:7px 11px;margin:8px 0}
+</style>`; }
+
+function _sdPaint(main){
+  const d=_SD.data||{months:{},clients:[],fys:[]};
+  const fys=(d.fys||[]).slice().reverse();
+  const cust=_SD.view==='custom', yr=_SD.view==='year';
+  if(!_SD.from)_SD.from=(_SD.fy||+_sdCur().slice(0,4))+'-04-01';
+  if(!_SD.to)_SD.to=_sdCur()+'-28';
+  const tab=(id,l)=>`<button class="sd-tab" role="tab" aria-selected="${_SD.view===id}" ${dataAct('sdSetView',id)}>${h(l)}</button>`;
+  const allSel=_SD.clients&&_SD.clients.size===_SD.allClients.length;
+  const clientChips=`<button class="sd-chip" aria-pressed="${allSel}" ${dataAct('sdAllClients')}>All</button>`+
+    _SD.allClients.map(c=>`<button class="sd-chip" aria-pressed="${_SD.clients&&_SD.clients.has(c.id)}" ${dataAct('sdToggleClient',c.id)}>${h(c.name)}</button>`).join('');
+  main.innerHTML=`${_sdCss()}<div class="sd-wrap">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <h2 style="margin:0">Sales <span style="font-size:12px;font-weight:500;color:var(--muted)">· from Zoho Books</span></h2>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span style="font-size:12px;color:var(--muted)" id="sd-sync">${d.last_synced?('Synced '+h(String(d.last_synced).replace('T',' ').slice(0,16))):'Not synced yet'}</span>
+        <button class="btn btn-secondary btn-sm" ${dataAct('sdRefresh')}>↻ Refresh</button>
+      </div>
+    </div>
+    <p style="font-size:12px;color:var(--muted);margin:2px 0 0">Super-admin only · counts by <b>invoice date</b> · ₹ INR · Void excluded, Draft only when e-invoiced.${d.non_inr?(' <b style="color:var(--danger,#b43a2c)">'+d.non_inr+' non-INR invoice(s) present</b>'):''}</p>
+    <div class="sd-ctrls">
+      <div class="sd-f"><label>View</label><div class="sd-tabs" role="tablist">${tab('month','Monthly')}${tab('quarter','Quarterly')}${tab('year','Yearly (FY)')}${tab('custom','Custom')}</div></div>
+      ${(!cust&&!yr)?`<div class="sd-f"><label>Financial year (Apr–Mar)</label><select ${dataChangeVal('sdSetFy')}>${fys.map(s=>`<option value="${s}" ${s===_SD.fy?'selected':''}>${_sdFyLabel(s)}${s===Math.max.apply(null,d.fys||[s])?' (to date)':''}</option>`).join('')}</select></div>`:''}
+      ${cust?`<div class="sd-f"><label>From</label><input type="date" value="${h(_SD.from)}" ${dataChangeVal('sdFrom')}></div><div class="sd-f"><label>To</label><input type="date" value="${h(_SD.to)}" ${dataChangeVal('sdTo')}></div>`:''}
+      <div class="sd-f" style="flex:1;min-width:200px"><label>Clients</label><div class="sd-chips">${clientChips}</div></div>
+      <div class="sd-f"><label>Search invoice</label><input type="search" placeholder="INV number…" value="${h(_SD.q)}" ${dataInputVal('sdSearch')} style="min-width:160px"></div>
+    </div>
+    <div class="sd-kpis" id="sd-kpis"></div>
+    <div class="card" style="margin:0 0 14px"><div class="card-header"><span id="sd-ct">Net sales</span>
+      <span style="display:flex;gap:14px;align-items:center;flex-wrap:wrap"><span style="font-size:12px;color:var(--muted)"><b style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--accent);vertical-align:-1px"></b> This FY &nbsp;<b style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--prev);vertical-align:-1px"></b> Prev FY</span>
+      <span class="sd-seg"><button aria-pressed="${_SD.basis==='before'}" ${dataAct('sdBasis','before')}>Before tax</button><button aria-pressed="${_SD.basis==='with'}" ${dataAct('sdBasis','with')}>With tax</button></span></span></div>
+      <div style="padding:12px 14px;overflow-x:auto" id="sd-chart"></div></div>
+    <div id="sd-search"></div>
+    <div class="card"><div class="card-header"><span id="sd-tt">Breakdown</span><span style="font-size:12px;color:var(--muted)">Click a period → clients → invoices</span></div>
+      <div style="overflow-x:auto" id="sd-table"></div></div>
+    <p style="font-size:12px;color:var(--muted);margin-top:12px">Future months show empty, not zero. Figures are from Zoho Books; this page never computes sales from orders or DCs.</p>
+  </div>`;
+  _sdKpis(); _sdChartPaint(); _sdSearch(); _sdTable();
+}
+function _sdKpis(){
+  const host=document.getElementById('sd-kpis'); if(!host)return;
+  const ps=_sdPeriods().filter(p=>!p.future);
+  let cur={subtotal:0,gst:0,cn:0,invoices:0},prev={subtotal:0,cn:0};
+  ps.forEach(p=>{ const a=_sdAgg(p.refs); cur.subtotal+=a.subtotal;cur.gst+=a.gst;cur.cn+=a.cn;cur.invoices+=a.invoices;
+    const b=_sdAgg(p.prev||[]); prev.subtotal+=b.subtotal;prev.cn+=b.cn; });
+  const netB=cur.subtotal-cur.cn, netW=(cur.subtotal+cur.gst)-cur.cn*1.18, pNetB=prev.subtotal-prev.cn;
+  const scope=_SD.view==='year'?'all FYs':(_SD.view==='custom'?'selected range':_sdFyLabel(_SD.fy));
+  const tiles=[
+    {l:'Net sales (before tax)',v:_sdShort(netB),s:_sdDelta(netB,pNetB)+' '+scope},
+    {l:'GST',v:_sdShort(cur.gst),s:'output tax'},
+    {l:'Net sales (with tax)',v:_sdShort(netW),s:'incl. GST'},
+    {l:'Invoices',v:cur.invoices.toLocaleString('en-IN'),s:(_SD.clients?_SD.clients.size:0)+' of '+_SD.allClients.length+' clients'},
+    {l:'Credit notes',v:_sdShort(cur.cn),s:cur.cn?'netted off':'none'},
+    {l:'vs last year',v:(_sdPct(netB,pNetB)===null?'—':((netB>=pNetB?'+':'')+_sdPct(netB,pNetB).toFixed(1)+'%')),s:'prior FY, same scope'},
+  ];
+  host.innerHTML=tiles.map(t=>`<div class="sd-kpi"><div class="l">${h(t.l)}</div><div class="v sd-tnum">${t.v}</div><div class="s">${t.s}</div></div>`).join('');
+}
+function _sdChartPaint(){ const el=document.getElementById('sd-chart'); if(el)el.innerHTML=_sdChartSvg();
+  const ct=document.getElementById('sd-ct'); if(ct)ct.textContent=_SD.view==='year'?'Net sales by financial year':(_SD.view==='quarter'?'Net sales by quarter — '+_sdFyLabel(_SD.fy):(_SD.view==='custom'?'Net sales — custom range':'Net sales by month — '+_sdFyLabel(_SD.fy)));
+  const tt=document.getElementById('sd-tt'); if(tt)tt.textContent=(_SD.view==='year'?'Yearly':_SD.view==='quarter'?'Quarterly':_SD.view==='custom'?'Custom range':'Monthly')+' breakdown';
+}
+function _sdHl(txt){ if(!_SD.q)return h(txt); const i=txt.toLowerCase().indexOf(_SD.q.toLowerCase()); if(i<0)return h(txt);
+  return h(txt.slice(0,i))+'<span class="sd-hit">'+h(txt.slice(i,i+_SD.q.length))+'</span>'+h(txt.slice(i+_SD.q.length)); }
+function _sdTable(){
+  const host=document.getElementById('sd-table'); if(!host)return;
+  const ps=_sdPeriods(); const rows=[]; let tot={invoices:0,subtotal:0,gst:0,cn:0,net:0};
+  ps.forEach(p=>{ const a=_sdAgg(p.refs); const net=_sdVal(a); const prevNet=p.prev&&p.prev.length?_sdVal(_sdAgg(p.prev)):null;
+    if(!p.future){tot.invoices+=a.invoices;tot.subtotal+=a.subtotal;tot.gst+=a.gst;tot.cn+=a.cn;tot.net+=net;}
+    const op=_SD.open.has(p.key);
+    rows.push('<tr class="p '+(op?'open':'')+'" style="'+(p.future?'color:var(--muted)':'')+'" '+dataAct('sdToggleRow',p.key,p.from,p.to)+'><td class="one"><span class="sd-car">▸</span> '+h(p.label)+(p.partial?' <span style="color:var(--muted)">(to date)</span>':'')+'</td>'+
+      '<td class="sd-tnum">'+(p.future?'—':a.invoices)+'</td><td class="sd-tnum">'+(p.future?'—':_sdINR(a.subtotal))+'</td><td class="sd-tnum">'+(p.future?'—':_sdINR(a.gst))+'</td>'+
+      '<td class="sd-tnum">'+(p.future?'—':(a.cn?_sdINR(a.cn):'—'))+'</td><td class="sd-tnum" style="font-weight:700">'+(p.future?'—':_sdINR(net))+'</td><td class="sd-tnum">'+(p.future?'—':_sdDelta(net,prevNet))+'</td></tr>');
+    if(op&&!p.future){
+      const bk=_SD.cache['b|'+p.from+'|'+p.to];
+      if(!bk){ rows.push('<tr class="sub"><td colspan="7" style="padding-left:28px;color:var(--muted)">Loading clients…</td></tr>'); }
+      else bk.forEach(cr=>{ const ck=p.key+'|'+cr.id; const co=_SD.openCl.has(ck); const net=_SD.basis==='before'?(cr.subtotal-cr.credit_notes):((cr.subtotal+cr.gst)-cr.credit_notes*1.18);
+        rows.push('<tr class="sub '+(co?'open':'')+'"><td class="cl" '+dataAct('sdToggleCl',ck,p.from,p.to,cr.id)+'><span class="sd-car">▸</span> '+h(cr.name)+'</td>'+
+          '<td class="sd-tnum">'+cr.invoices+'</td><td class="sd-tnum">'+_sdINR(cr.subtotal)+'</td><td class="sd-tnum">'+_sdINR(cr.gst)+'</td><td class="sd-tnum">'+(cr.credit_notes?_sdINR(cr.credit_notes):'—')+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(net)+'</td><td></td></tr>');
+        if(co){ const iv=_SD.cache['i|'+p.from+'|'+p.to+'|'+cr.id];
+          if(!iv){ rows.push('<tr class="iv"><td colspan="7" style="padding-left:44px;color:var(--muted)">Loading invoices…</td></tr>'); }
+          else if(!iv.length){ rows.push('<tr class="iv"><td colspan="7" style="padding-left:44px;color:var(--muted)">No invoices.</td></tr>'); }
+          else iv.forEach(x=>{ const draft=String(x.status||'').toLowerCase()==='draft';
+            rows.push('<tr class="iv"><td class="no"><span class="sd-link" title="Opens in Zoho">'+_sdHl(String(x.number||''))+'</span> '+(draft?'<span class="sd-pill dr">Draft</span>':'')+'</td>'+
+              '<td class="sd-tnum">'+h(x.date)+'</td><td class="sd-tnum">'+_sdINR(x.subtotal)+'</td><td class="sd-tnum">'+_sdINR(x.gst)+'</td><td>—</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(x.total)+'</td><td></td></tr>'); });
+        }
+      });
+    }
+  });
+  const colNet=_SD.basis==='before'?'Net (before tax)':'Net (with tax)';
+  host.innerHTML='<table class="sd-tbl"><thead><tr><th>Period</th><th>Invoices</th><th>Before tax</th><th>GST</th><th>Credit notes</th><th>'+colNet+'</th><th>Δ vs prev yr</th></tr></thead><tbody>'+rows.join('')+
+    '</tbody><tfoot><tr><td>Total</td><td class="sd-tnum">'+tot.invoices+'</td><td class="sd-tnum">'+_sdINR(tot.subtotal)+'</td><td class="sd-tnum">'+_sdINR(tot.gst)+'</td><td class="sd-tnum">'+(tot.cn?_sdINR(tot.cn):'—')+'</td><td class="sd-tnum">'+_sdINR(tot.net)+'</td><td></td></tr></tfoot></table>';
+}
+function _sdSearch(){
+  const host=document.getElementById('sd-search'); if(!host)return;
+  if(!_SD.q){ host.innerHTML=''; return; }
+  const key='s|'+_SD.q; const hits=_SD.cache[key];
+  if(hits===undefined){ host.innerHTML='<div class="sd-note">Searching…</div>'; return; }
+  const body=hits.length?('<div style="overflow-x:auto"><table class="sd-tbl"><thead><tr><th>Invoice</th><th>Client</th><th>Date</th><th>Before tax</th><th>GST</th><th>Total</th></tr></thead><tbody>'+
+    hits.map(x=>'<tr><td><span class="sd-link">'+_sdHl(String(x.number||''))+'</span></td><td style="text-align:left">'+h(x.client_name||'')+'</td><td class="sd-tnum">'+h(x.date)+'</td><td class="sd-tnum">'+_sdINR(x.subtotal)+'</td><td class="sd-tnum">'+_sdINR(x.gst)+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(x.total)+'</td></tr>').join('')+'</tbody></table></div>'):'<div class="sd-note">No invoices match “'+h(_SD.q)+'”.</div>';
+  host.innerHTML='<div class="card" style="margin:0 0 14px"><div class="card-header"><span>Search results'+(hits.length?' ('+hits.length+')':'')+'</span><span style="font-size:12px;color:var(--muted)">current client filter</span></div>'+body+'</div>';
+}
+// ── handlers ──
+function sdSetView(v){ _SD.view=v; _SD.open.clear(); _SD.openCl.clear(); _sdRerender(); }
+function sdSetFy(v){ _SD.fy=+v; _SD.open.clear(); _SD.openCl.clear(); _sdRerender(); }
+function sdBasis(b){ _SD.basis=b; _sdRerender(); }
+function sdFrom(v){ _SD.from=v; _SD.open.clear(); _sdRerender(); }
+function sdTo(v){ _SD.to=v; _SD.open.clear(); _sdRerender(); }
+async function sdAllClients(){ const all=_SD.clients&&_SD.clients.size===_SD.allClients.length;
+  _SD.clients=new Set(all?[]:_SD.allClients.map(c=>c.id)); _SD.open.clear();_SD.openCl.clear(); await _sdFetch(); _sdRerender(); }
+async function sdToggleClient(id){ if(!_SD.clients)_SD.clients=new Set(); if(_SD.clients.has(id))_SD.clients.delete(id); else _SD.clients.add(id);
+  _SD.open.clear();_SD.openCl.clear(); await _sdFetch(); _sdRerender(); }
+let _sdQT=null;
+function sdSearch(v){ _SD.q=(v||'').trim(); if(_sdQT)clearTimeout(_sdQT);
+  _sdQT=setTimeout(async()=>{ if(_SD.q){ const key='s|'+_SD.q; if(_SD.cache[key]===undefined){ _SD.cache[key]=undefined; _sdSearch();
+    const csv=_sdClientsCsv(); const r=await api('/analytics/sales/details/invoices?from=0000&to=9999&q='+encodeURIComponent(_SD.q)+(csv&&csv!=='__none__'?'&clients='+encodeURIComponent(csv):'')); _SD.cache[key]=(r&&r.invoices)||[]; } }
+    _sdSearch(); _sdTable(); },300); }
+async function sdRefresh(){ showToast('Refreshing from Zoho Books…'); _SD.data=null; await _sdFetch(); _sdRerender(); }
+async function sdToggleRow(key,from,to){ if(_SD.open.has(key)){_SD.open.delete(key);_sdTable();return;} _SD.open.add(key); _sdTable();
+  const ck='b|'+from+'|'+to; if(_SD.cache[ck]===undefined){ const csv=_sdClientsCsv(); const r=await api('/analytics/sales/details/breakdown?from='+from+'&to='+to+(csv&&csv!=='__none__'?'&clients='+encodeURIComponent(csv):'')); _SD.cache[ck]=(r&&r.clients)||[]; _sdTable(); } }
+async function sdToggleCl(ck,from,to,cid){ if(_SD.openCl.has(ck)){_SD.openCl.delete(ck);_sdTable();return;} _SD.openCl.add(ck); _sdTable();
+  const ik='i|'+from+'|'+to+'|'+cid; if(_SD.cache[ik]===undefined){ const r=await api('/analytics/sales/details/invoices?from='+from+'&to='+to+'&client_id='+encodeURIComponent(cid)); _SD.cache[ik]=(r&&r.invoices)||[]; _sdTable(); } }

@@ -201,6 +201,7 @@ const NAV = {
     { id:'zoho_dc',         label:'Delivery Challans (Zoho)', icon:iconTruck, badge:null },
     { section:'Reports & Insights' },
     { id:'sales_analytics',      label:'Sales Analytics',     icon:iconPie,     badge:null },
+    { id:'sales_details',        label:'Sales (Zoho)',        icon:iconPie,     badge:null, only:['super_admin'] },
     { id:'exec_bi',              label:'Executive BI',        icon:iconPie,     badge:null },
     { id:'consolidated_report',  label:'Consolidated Report', icon:iconFile,    badge:null },
     { id:'reports',              label:'Reports & BI',        icon:iconReports, badge:null },
@@ -873,8 +874,10 @@ function canAccessPage(page) {
   // boot (loadQuoteAccess); absent → denied (fail-closed, and keeps the offline
   // smoke's nav-guard happy since the tile is never in the static NAV).
   if (page === 'quotations') return !!(APP.quoteAccess && APP.quoteAccess.enabled);
-  // Allowed if the page is in the role's own sidebar nav …
-  if ((NAV[APP.user.nav] || []).some(i => i.id === page)) return true;
+  // Allowed if the page is in the role's own sidebar nav … (honouring a per-item
+  // `only` role allow-list, so e.g. Sales (Zoho) stays super-admin only).
+  const navItem = (NAV[APP.user.nav] || []).find(i => i.id === page);
+  if (navItem) return !navItem.only || navItem.only.includes(APP.user.role);
   // … or it's an off-nav action page this role may reach via a button/menu —
   // e.g. the profile-menu Settings link, or ops/procurement placing an order on
   // a client's behalf from the order queue.
@@ -964,6 +967,9 @@ function buildNav() {
   } else {
     items = base;
   }
+  // Per-item role gate: an item with `only` shows only to those roles (sections and
+  // items without `only` are unaffected).
+  items = items.filter(it => !it.only || (APP.user && it.only.includes(APP.user.role)));
   navPrefLoad();
 
   // Group items into sections
@@ -1228,6 +1234,8 @@ const PAGE_MAP = {
   my_invoices: 'renderMyInvoices',
   // Sales Analytics (app.17) — super-admin only (platform nav).
   sales_analytics: 'renderSalesAnalytics',
+  // Sales (Zoho) details — super-admin only; Zoho Books invoice mirror.
+  sales_details: 'renderSalesDetails',
   // Zoho Delivery Challans — read-only finance register (Billing & Finance).
   zoho_dc: 'renderZohoDC',
   // Smart Paste Order (app.19) — off-nav page reached via the ordering surface;

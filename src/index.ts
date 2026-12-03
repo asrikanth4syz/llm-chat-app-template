@@ -7708,6 +7708,9 @@ export default {
       if (path==="/api/finance/ar/by-customer" && method==="GET") return handleArByCustomer(request,env);
       if (path==="/api/finance/kpis"         && method==="GET") return handleFinanceKpis(request,env);
       if (path==="/api/analytics/sales/overview" && method==="GET") return handleSalesOverview(request,env);
+      if (path==="/api/analytics/sales/details" && method==="GET") return handleSalesDetails(request,env);
+      if (path==="/api/analytics/sales/details/breakdown" && method==="GET") return handleSalesDetailsBreakdown(request,env);
+      if (path==="/api/analytics/sales/details/invoices" && method==="GET") return handleSalesDetailsInvoices(request,env);
       if (path==="/api/analytics/sales/matrix" && method==="GET") return handleSalesMatrix(request,env);
       if (path==="/api/analytics/sales/waterfall" && method==="GET") return handleSalesWaterfall(request,env);
       if (path==="/api/analytics/sales/health" && method==="GET") return handleSalesHealth(request,env);
@@ -16815,6 +16818,117 @@ async function handleSalesOverview(request: Request, env: Env): Promise<Response
     },
     trend, client_performance,
   });
+}
+
+// ── Sales details (Zoho) — super-admin only. Reads the Zoho Books invoice/credit-note
+// mirror (ar_invoices / ar_credit_notes), never orders or DCs. Money is returned in
+// RUPEES (paise/100). "Real" sales exclude Void and Draft (a Draft is counted only once
+// the e-invoice field exists; until then all Drafts are excluded, per the PRD fallback).
+function salesClientsClause(csv: string | null, col: string): { clause: string; binds: string[] } {
+  const ids = (csv || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!ids.length) return { clause: "", binds: [] };
+  return { clause: ` AND ${col} IN (${ids.map(() => "?").join(",")})`, binds: ids };
+}
+const _rup = (p: unknown) => Math.round(Number(p || 0) / 100);
+
+// GET /api/analytics/sales/details?clients=csv — the dashboard feed: monthly invoice
+// aggregates + credit notes across the whole mirror, the client list, the FY range and
+// last-synced. The client rolls these up into month / quarter / FY / custom and YoY.
+async function handleSalesDetails(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== SALES_ANALYTICS_ROLE) return json({ error: "Forbidden" }, 403);
+  await ensureArSchema(env);
+  const u = new URL(request.url).searchParams;
+  const ic = salesClientsClause(u.get("clients"), "client_id");
+  const invRes = await env.DB.prepare(
+    `SELECT substr(date,1,7) AS ym, COUNT(*) AS invoices,
+            COALESCE(SUM(subtotal),0) AS subtotal, COALESCE(SUM(gst),0) AS gst, COALESCE(SUM(total),0) AS total
+     FROM ar_invoices WHERE ${SALES_REAL_INVOICE} AND COALESCE(date,'')<>''${ic.clause}
+     GROUP BY ym`
+  ).bind(...ic.binds).all();
+  const cnRes = await env.DB.prepare(
+    `SELECT substr(date,1,7) AS ym, COALESCE(SUM(amount),0) AS cn
+     FROM ar_credit_notes WHERE COALESCE(date,'')<>''${ic.clause} GROUP BY ym`
+  ).bind(...ic.binds).all();
+  const months: Record<string, { invoices: number; subtotal: number; gst: number; total: number; credit_notes: number }> = {};
+  for (const r of invRes.results as Array<Record<string, unknown>>) {
+    const ym = String(r.ym);
+    months[ym] = { invoices: Number(r.invoices || 0), subtotal: _rup(r.subtotal), gst: _rup(r.gst), total: _rup(r.total), credit_notes: 0 };
+  }
+  for (const r of cnRes.results as Array<Record<string, unknown>>) {
+    const ym = String(r.ym); if (!months[ym]) months[ym] = { invoices: 0, subtotal: 0, gst: 0, total: 0, credit_notes: 0 };
+    months[ym].credit_notes = _rup(r.cn);
+  }
+  const clients = (await env.DB.prepare(
+    "SELECT client_id AS id, COALESCE(name,client_id) AS name FROM ar_clients WHERE COALESCE(name,'')<>'' ORDER BY name"
+  ).all()).results;
+  // FY start years present (Indian FY: a month in Jan–Mar belongs to the previous FY).
+  const fys = new Set<number>();
+  for (const ym of Object.keys(months)) { const y = +ym.slice(0, 4), m = +ym.slice(5, 7); fys.add(m >= 4 ? y : y - 1); }
+  const sync = await env.DB.prepare("SELECT MAX(zoho_synced_at) AS s FROM ar_invoices").first() as { s?: string } | null;
+  const nonInr = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM ar_invoices WHERE ${SALES_REAL_INVOICE} AND COALESCE(currency_code,'INR')<>'INR'`
+  ).first() as { n?: number } | null;
+  return json({ months, clients, fys: [...fys].sort(), last_synced: sync?.s || null, non_inr: Number(nonInr?.n || 0), basis: "invoice_date" });
+}
+
+// GET /api/analytics/sales/details/breakdown?from=&to=&clients= — per-client totals for
+// one period (the period→client drill). Dates are YYYY-MM-DD, inclusive.
+async function handleSalesDetailsBreakdown(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== SALES_ANALYTICS_ROLE) return json({ error: "Forbidden" }, 403);
+  await ensureArSchema(env);
+  const u = new URL(request.url).searchParams;
+  const from = u.get("from") || "0000", to = u.get("to") || "9999";
+  const ic = salesClientsClause(u.get("clients"), "i.client_id");
+  const icc = salesClientsClause(u.get("clients"), "client_id");
+  const inv = await env.DB.prepare(
+    `SELECT i.client_id AS id, COALESCE(c.name,i.client_id) AS name, COUNT(*) AS invoices,
+            COALESCE(SUM(i.subtotal),0) AS subtotal, COALESCE(SUM(i.gst),0) AS gst, COALESCE(SUM(i.total),0) AS total
+     FROM ar_invoices i LEFT JOIN ar_clients c ON c.client_id=i.client_id
+     WHERE ${SALES_REAL_INVOICE_I} AND i.date>=? AND i.date<=?${ic.clause}
+     GROUP BY i.client_id ORDER BY SUM(i.total) DESC`
+  ).bind(from, to, ...ic.binds).all();
+  const cn = await env.DB.prepare(
+    `SELECT client_id AS id, COALESCE(SUM(amount),0) AS cn FROM ar_credit_notes
+     WHERE date>=? AND date<=?${icc.clause} GROUP BY client_id`
+  ).bind(from, to, ...icc.binds).all();
+  const cnMap: Record<string, number> = {};
+  for (const r of cn.results as Array<Record<string, unknown>>) cnMap[String(r.id)] = _rup(r.cn);
+  const rows = (inv.results as Array<Record<string, unknown>>).map((r) => ({
+    id: r.id, name: r.name, invoices: Number(r.invoices || 0),
+    subtotal: _rup(r.subtotal), gst: _rup(r.gst), total: _rup(r.total), credit_notes: cnMap[String(r.id)] || 0,
+  }));
+  return json({ clients: rows });
+}
+
+// GET /api/analytics/sales/details/invoices?from=&to=&client_id=&clients=&q= — invoice
+// rows for one client+period (the client→invoice drill), or, with q and no client_id,
+// an invoice-number search across the scope.
+async function handleSalesDetailsInvoices(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== SALES_ANALYTICS_ROLE) return json({ error: "Forbidden" }, 403);
+  await ensureArSchema(env);
+  const u = new URL(request.url).searchParams;
+  const from = u.get("from") || "0000", to = u.get("to") || "9999";
+  const where: string[] = [SALES_REAL_INVOICE_I, "i.date>=?", "i.date<=?"]; const binds: unknown[] = [from, to];
+  const cid = (u.get("client_id") || "").trim();
+  if (cid) { where.push("i.client_id=?"); binds.push(cid); }
+  else { const ic = salesClientsClause(u.get("clients"), "i.client_id"); if (ic.clause) { where.push(ic.clause.replace(/^ AND /, "")); binds.push(...ic.binds); } }
+  const q = (u.get("q") || "").trim();
+  if (q) { where.push("LOWER(i.number) LIKE ?"); binds.push("%" + q.toLowerCase() + "%"); }
+  const res = await env.DB.prepare(
+    `SELECT i.number, i.date, i.client_id, COALESCE(c.name,i.client_id) AS client_name,
+            COALESCE(i.subtotal,0) AS subtotal, COALESCE(i.gst,0) AS gst, COALESCE(i.total,0) AS total,
+            COALESCE(i.books_status,i.status) AS status
+     FROM ar_invoices i LEFT JOIN ar_clients c ON c.client_id=i.client_id
+     WHERE ${where.join(" AND ")} ORDER BY i.date DESC, i.number DESC LIMIT 200`
+  ).bind(...binds).all();
+  const rows = (res.results as Array<Record<string, unknown>>).map((r) => ({
+    number: r.number, date: r.date, client_id: r.client_id, client_name: r.client_name,
+    subtotal: _rup(r.subtotal), gst: _rup(r.gst), total: _rup(r.total), status: r.status,
+  }));
+  return json({ invoices: rows });
 }
 
 // GET /api/analytics/sales/matrix?months=N — client × month revenue grid (super-admin).
