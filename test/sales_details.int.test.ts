@@ -15,10 +15,10 @@ async function login(e: string, pw: string): Promise<string> { return (await (aw
 const db = () => env.DB as D1Database;
 let superTok: string, opsTok: string;
 
-async function inv(id: string, cid: string, num: string, date: string, sub: number, gst: number, total: number, books: string, status = "open") {
+async function inv(id: string, cid: string, num: string, date: string, sub: number, gst: number, total: number, books: string, status = "open", einv = 0) {
   await db().prepare(
-    "INSERT OR REPLACE INTO ar_invoices (id,zoho_invoice_id,number,client_id,date,subtotal,gst,total,status,books_status,currency_code) VALUES (?,?,?,?,?,?,?,?,?,?, 'INR')"
-  ).bind(id, "z" + id, num, cid, date, sub, gst, total, status, books).run();
+    "INSERT OR REPLACE INTO ar_invoices (id,zoho_invoice_id,number,client_id,date,subtotal,gst,total,status,books_status,e_invoiced,currency_code) VALUES (?,?,?,?,?,?,?,?,?,?,?, 'INR')"
+  ).bind(id, "z" + id, num, cid, date, sub, gst, total, status, books, einv).run();
 }
 
 beforeAll(async () => {
@@ -42,7 +42,8 @@ beforeAll(async () => {
   await inv("I1", "C1", "INV-N1", "2026-11-05", 1000000, 180000, 1180000, "sent");
   await inv("I2", "C1", "INV-O2", "2026-10-10", 500000, 90000, 590000, "paid");
   await inv("I3", "C2", "INV-N3", "2026-11-20", 200000, 36000, 236000, "sent");
-  await inv("I4", "C1", "INV-N4", "2026-11-25", 300000, 54000, 354000, "draft");
+  await inv("I4", "C1", "INV-N4", "2026-11-25", 300000, 54000, 354000, "draft");          // draft, NOT e-invoiced → excluded
+  await inv("I7", "C1", "INV-N7", "2026-11-06", 100000, 18000, 118000, "draft", "open", 1); // draft BUT e-invoiced → counts
   await inv("I5", "C2", "INV-N5", "2026-11-28", 400000, 72000, 472000, "sent", "void");
   await inv("I6", "C1", "INV-P6", "2025-11-05", 800000, 144000, 944000, "paid");  // prev FY (YoY)
   await d.prepare("INSERT OR REPLACE INTO ar_credit_notes (id,zoho_creditnote_id,number,client_id,invoice_id,amount,date) VALUES ('CN1','zCN1','CN-1','C1','I1',100000,'2026-11-15')").run();
@@ -59,7 +60,8 @@ describe("Sales details — monthly feed (rupees, excludes void/draft)", () => {
   it("aggregates by month in rupees, excluding void and draft", async () => {
     const r = await (await get("/api/analytics/sales/details", superTok)).json() as any;
     expect(r.basis).toBe("invoice_date");
-    expect(r.months["2026-11"]).toMatchObject({ invoices: 2, subtotal: 12000, gst: 2160, total: 14160, credit_notes: 1000 });
+    // I1 + I3 + I7 (draft but e-invoiced). I4 (draft, not e-invoiced) and I5 (void) excluded.
+    expect(r.months["2026-11"]).toMatchObject({ invoices: 3, subtotal: 13000, gst: 2340, total: 15340, credit_notes: 1000 });
     expect(r.months["2026-10"]).toMatchObject({ invoices: 1, subtotal: 5000 });
     expect(r.months["2025-11"]).toMatchObject({ subtotal: 8000 });
     expect(r.fys).toEqual(expect.arrayContaining([2025, 2026]));
@@ -76,14 +78,14 @@ describe("Sales details — breakdown & invoices", () => {
   it("period→client breakdown nets credit notes", async () => {
     const r = await (await get("/api/analytics/sales/details/breakdown?from=2026-11-01&to=2026-11-30", superTok)).json() as any;
     const c1 = r.clients.find((x: any) => x.id === "C1");
-    expect(c1).toMatchObject({ invoices: 1, subtotal: 10000, gst: 1800, total: 11800, credit_notes: 1000 });
+    expect(c1).toMatchObject({ invoices: 2, subtotal: 11000, gst: 1980, total: 12980, credit_notes: 1000 });
     const c2 = r.clients.find((x: any) => x.id === "C2");
     expect(c2).toMatchObject({ invoices: 1, subtotal: 2000 });
   });
-  it("client→invoice drill lists real invoices, excludes draft", async () => {
+  it("client→invoice drill lists real + e-invoiced-draft invoices, excludes non-e-invoiced draft", async () => {
     const r = await (await get("/api/analytics/sales/details/invoices?from=2026-11-01&to=2026-11-30&client_id=C1", superTok)).json() as any;
-    expect(r.invoices.map((x: any) => x.number)).toEqual(["INV-N1"]);
-    expect(r.invoices[0]).toMatchObject({ subtotal: 10000, gst: 1800, total: 11800 });
+    expect(r.invoices.map((x: any) => x.number).sort()).toEqual(["INV-N1", "INV-N7"]); // I4 (draft, not e-invoiced) excluded
+    expect(r.invoices.find((x: any) => x.number === "INV-N1")).toMatchObject({ subtotal: 10000, gst: 1800, total: 11800 });
   });
   it("invoice-number search matches across the scope", async () => {
     const r = await (await get("/api/analytics/sales/details/invoices?from=0000&to=9999&q=N3", superTok)).json() as any;

@@ -3875,6 +3875,9 @@ async function ensureArSchema(env: Env): Promise<void> {
     // omits `balance`.
     `ALTER TABLE ar_invoices ADD COLUMN books_status TEXT`,
     `ALTER TABLE ap_bills ADD COLUMN books_status TEXT`,
+    // E-invoice flag: 1 once Zoho has generated the invoice's e-invoice (IRN). Sales
+    // counts a Draft only when this is 1 (PRD §6.8); non-drafts count regardless.
+    `ALTER TABLE ar_invoices ADD COLUMN e_invoiced INTEGER DEFAULT 0`,
     // Effective due date + its source (PRD §15 precedence: manual → Zoho → client
     // credit period → workspace default). Derived in recompute; drives all aging/DPD.
     `ALTER TABLE ar_invoices ADD COLUMN effective_due_date TEXT`,
@@ -4581,6 +4584,21 @@ function mapBooksVendorContact(z: Record<string, unknown>): { vendor: Record<str
   return { vendor };
 }
 
+// Whether a Zoho Books invoice has a *generated* e-invoice. Zoho exposes this in
+// several shapes depending on API version / org, so read all the likely ones:
+// einvoice_details.status (the usual place), a scalar einvoice_status, or a boolean.
+// "Done" = the IRN was generated/pushed (not not_generated / failed / cancelled).
+function booksEinvoiceDone(z: Record<string, unknown>): number {
+  const done = new Set(["generated", "pushed", "applied", "e_invoiced", "einvoiced", "success", "marked_as_sent_and_generated"]);
+  const d = z.einvoice_details as Record<string, unknown> | undefined;
+  const cands = [
+    d && typeof d === "object" ? String(d.status ?? "").toLowerCase() : "",
+    String((z.einvoice_status ?? z.e_invoice_status ?? "") as string).toLowerCase(),
+  ];
+  if (cands.some((s) => done.has(s))) return 1;
+  if (z.is_einvoiced === true || z.einvoice_generated === true) return 1;
+  return 0;
+}
 function mapBooksInvoice(z: Record<string, unknown>): { row: Record<string, unknown>; reference: string } | MapErr {
   const iid = String(z.invoice_id ?? "").trim();
   if (!iid) return { error: "no invoice_id" };
@@ -4614,6 +4632,7 @@ function mapBooksInvoice(z: Record<string, unknown>): { row: Record<string, unkn
   row.status = st === "paid" ? "paid" : st === "partially_paid" ? "partial"
     : (st === "void" || st === "voided") ? "void" : "open";
   row.books_status = st || row.status; // raw Books status, preserved (not collapsed)
+  row.e_invoiced = booksEinvoiceDone(z); // 1 once the Zoho e-invoice (IRN) is generated
   return { row, reference: String(z.reference_number ?? "").trim() };
 }
 
@@ -16734,8 +16753,10 @@ const SALES_ANALYTICS_ROLE = "super_admin";
 // is an unposted invoice (often several draft versions of the same supply) — counting it
 // inflates sales. books_status holds the raw Books status; older rows synced before the
 // draft-preservation fix read as 'open', so a Rebuild from Books re-tags them.
-const SALES_REAL_INVOICE = "status!='void' AND COALESCE(books_status,'') != 'draft'";
-const SALES_REAL_INVOICE_I = "i.status!='void' AND COALESCE(i.books_status,'') != 'draft'";
+// A "real" sale: not Void, and not a Draft unless its e-invoice has been generated
+// (PRD §6.8 — a Draft counts only once it is e-invoiced).
+const SALES_REAL_INVOICE = "status!='void' AND (COALESCE(books_status,'') != 'draft' OR COALESCE(e_invoiced,0)=1)";
+const SALES_REAL_INVOICE_I = "i.status!='void' AND (COALESCE(i.books_status,'') != 'draft' OR COALESCE(i.e_invoiced,0)=1)";
 // Prepend 0 and slice last 7 chars ("YYYY-MM") of an IST month offset from today.
 function _ymOffset(base: string, monthsBack: number): string {
   const [y, m] = base.slice(0, 7).split("-").map(Number);
