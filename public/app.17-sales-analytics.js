@@ -863,6 +863,19 @@ function _sdCss(){ if(document.getElementById('sd-css'))return ''; return `<styl
 .sd-chips{display:flex;gap:6px;flex-wrap:wrap}
 .sd-chip{font:inherit;font-size:12px;font-weight:600;padding:5px 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface,#fff);color:var(--muted);cursor:pointer}
 .sd-chip[aria-pressed=true]{background:var(--accent);color:#fff;border-color:var(--accent)}
+.sd-ms{position:relative}
+.sd-msbtn{font:inherit;font-size:13px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface,#fff);color:var(--text);cursor:pointer;display:flex;gap:10px;align-items:center;justify-content:space-between;min-width:180px;max-width:240px}
+.sd-msbtn>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sd-pop{position:absolute;z-index:30;top:calc(100% + 5px);left:0;width:300px;max-width:84vw;background:var(--surface,#fff);border:1px solid var(--border);border-radius:11px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:8px}
+.sd-popsearch{width:100%;font:inherit;font-size:13px;padding:7px 9px;border:1px solid var(--border);border-radius:7px;background:var(--surface,#fff);color:var(--text);margin-bottom:6px}
+.sd-popacts{display:flex;gap:8px;margin-bottom:6px}
+.sd-popacts button{font:inherit;font-size:12px;font-weight:600;padding:4px 9px;border-radius:7px;border:1px solid var(--border);background:var(--bg-subtle,#f5f5f5);color:var(--accent);cursor:pointer}
+.sd-pop-list{max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:1px}
+.sd-opt{font:inherit;font-size:13px;text-align:left;display:flex;gap:9px;align-items:center;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:var(--text);cursor:pointer;width:100%}
+.sd-opt:hover{background:var(--bg-subtle,#f5f5f5)}
+.sd-box{flex:0 0 16px;width:16px;height:16px;border:1.5px solid var(--border);border-radius:4px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;color:#fff;line-height:1}
+.sd-opt[aria-pressed=true] .sd-box{background:var(--accent);border-color:var(--accent)}
+.sd-popmore{font-size:12px;color:var(--muted);padding:7px 8px}
 .sd-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:14px 0}
 .sd-kpi{background:var(--surface,#fff);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
 .sd-kpi .l{font-size:11px;font-weight:600;color:var(--muted)} .sd-kpi .v{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
@@ -897,9 +910,16 @@ function _sdPaint(main){
   if(!_SD.from)_SD.from=(_SD.fy||+_sdCur().slice(0,4))+'-04-01';
   if(!_SD.to)_SD.to=_sdCur()+'-28';
   const tab=(id,l)=>`<button class="sd-tab" role="tab" aria-selected="${_SD.view===id}" ${dataAct('sdSetView',id)}>${h(l)}</button>`;
-  const allSel=_SD.clients&&_SD.clients.size===_SD.allClients.length;
-  const clientChips=`<button class="sd-chip" aria-pressed="${allSel}" ${dataAct('sdAllClients')}>All</button>`+
-    _SD.allClients.map(c=>`<button class="sd-chip" aria-pressed="${_SD.clients&&_SD.clients.has(c.id)}" ${dataAct('sdToggleClient',c.id)}>${h(c.name)}</button>`).join('');
+  const nSel=_SD.clients?_SD.clients.size:0, nAll=_SD.allClients.length;
+  const clientLbl=(nSel===0)?'No clients':(nSel>=nAll?'All clients ('+nAll+')':nSel+' of '+nAll+' clients');
+  const clientFilter=`<div class="sd-ms">
+    <button class="sd-msbtn" ${dataAct('sdClientToggle')} aria-expanded="${!!_SD.clientPopOpen}"><span>${h(clientLbl)}</span><span style="color:var(--muted)">▾</span></button>
+    ${_SD.clientPopOpen?`<div class="sd-pop" id="sd-pop">
+      <input type="search" class="sd-popsearch" placeholder="Filter clients…" value="${h(_SD.clientQ||'')}" ${dataInputVal('sdClientSearch')}>
+      <div class="sd-popacts"><button ${dataAct('sdAllClients')}>Select all</button><button ${dataAct('sdClearClients')}>Clear</button></div>
+      <div class="sd-pop-list" id="sd-cl-list">${_sdClientListHtml()}</div>
+    </div>`:''}
+  </div>`;
   main.innerHTML=`${_sdCss()}<div class="sd-wrap">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <h2 style="margin:0">Sales <span style="font-size:12px;font-weight:500;color:var(--muted)">· from Zoho Books</span></h2>
@@ -913,7 +933,7 @@ function _sdPaint(main){
       <div class="sd-f"><label>View</label><div class="sd-tabs" role="tablist">${tab('month','Monthly')}${tab('quarter','Quarterly')}${tab('year','Yearly (FY)')}${tab('custom','Custom')}</div></div>
       ${(!cust&&!yr)?`<div class="sd-f"><label>Financial year (Apr–Mar)</label><select ${dataChangeVal('sdSetFy')}>${fys.map(s=>`<option value="${s}" ${s===_SD.fy?'selected':''}>${_sdFyLabel(s)}${s===Math.max.apply(null,d.fys||[s])?' (to date)':''}</option>`).join('')}</select></div>`:''}
       ${cust?`<div class="sd-f"><label>From</label><input type="date" value="${h(_SD.from)}" ${dataChangeVal('sdFrom')}></div><div class="sd-f"><label>To</label><input type="date" value="${h(_SD.to)}" ${dataChangeVal('sdTo')}></div>`:''}
-      <div class="sd-f" style="flex:1;min-width:200px"><label>Clients</label><div class="sd-chips">${clientChips}</div></div>
+      <div class="sd-f"><label>Clients</label>${clientFilter}</div>
       <div class="sd-f"><label>Search invoice</label><input type="search" placeholder="INV number…" value="${h(_SD.q)}" ${dataInputVal('sdSearch')} style="min-width:160px"></div>
     </div>
     <div class="sd-kpis" id="sd-kpis"></div>
@@ -990,14 +1010,28 @@ function _sdSearch(){
     hits.map(x=>'<tr><td><span class="sd-link">'+_sdHl(String(x.number||''))+'</span></td><td style="text-align:left">'+h(x.client_name||'')+'</td><td class="sd-tnum">'+h(x.date)+'</td><td class="sd-tnum">'+_sdINR(x.subtotal)+'</td><td class="sd-tnum">'+_sdINR(x.gst)+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(x.total)+'</td></tr>').join('')+'</tbody></table></div>'):'<div class="sd-note">No invoices match “'+h(_SD.q)+'”.</div>';
   host.innerHTML='<div class="card" style="margin:0 0 14px"><div class="card-header"><span>Search results'+(hits.length?' ('+hits.length+')':'')+'</span><span style="font-size:12px;color:var(--muted)">current client filter</span></div>'+body+'</div>';
 }
+function _sdClientListHtml(){
+  const q=(_SD.clientQ||'').toLowerCase();
+  let list=_SD.allClients; if(q) list=list.filter(c=>String(c.name||'').toLowerCase().includes(q));
+  const cap=list.slice(0,300);
+  const sel=_SD.clients||new Set();
+  const rows=cap.map(c=>`<button class="sd-opt" aria-pressed="${sel.has(c.id)}" ${dataAct('sdToggleClient',c.id)}><span class="sd-box">${sel.has(c.id)?'✓':''}</span>${h(c.name)}</button>`).join('');
+  const more=list.length>cap.length?`<div class="sd-popmore">${list.length-cap.length} more — type to filter</div>`:'';
+  const none=list.length===0?'<div class="sd-popmore">No client matches.</div>':'';
+  return rows+more+none;
+}
+function _sdBindOutside(){ if(_SD._outside)return; _SD._outside=true;
+  document.addEventListener('click',function(e){ if(_SD.clientPopOpen && !(e.target.closest&&e.target.closest('.sd-ms'))){ _SD.clientPopOpen=false; const p=document.getElementById('sd-pop'); if(p)p.remove(); const b=document.querySelector('.sd-msbtn'); if(b)b.setAttribute('aria-expanded','false'); } },true); }
 // ── handlers ──
+function sdClientToggle(){ _SD.clientPopOpen=!_SD.clientPopOpen; _sdRerender(); _sdBindOutside(); }
+function sdClientSearch(v){ _SD.clientQ=v; const el=document.getElementById('sd-cl-list'); if(el)el.innerHTML=_sdClientListHtml(); }
+async function sdClearClients(){ _SD.clients=new Set(); _SD.open.clear(); _SD.openCl.clear(); await _sdFetch(); _sdRerender(); }
 function sdSetView(v){ _SD.view=v; _SD.open.clear(); _SD.openCl.clear(); _sdRerender(); }
 function sdSetFy(v){ _SD.fy=+v; _SD.open.clear(); _SD.openCl.clear(); _sdRerender(); }
 function sdBasis(b){ _SD.basis=b; _sdRerender(); }
 function sdFrom(v){ _SD.from=v; _SD.open.clear(); _sdRerender(); }
 function sdTo(v){ _SD.to=v; _SD.open.clear(); _sdRerender(); }
-async function sdAllClients(){ const all=_SD.clients&&_SD.clients.size===_SD.allClients.length;
-  _SD.clients=new Set(all?[]:_SD.allClients.map(c=>c.id)); _SD.open.clear();_SD.openCl.clear(); await _sdFetch(); _sdRerender(); }
+async function sdAllClients(){ _SD.clients=new Set(_SD.allClients.map(c=>c.id)); _SD.open.clear();_SD.openCl.clear(); await _sdFetch(); _sdRerender(); }
 async function sdToggleClient(id){ if(!_SD.clients)_SD.clients=new Set(); if(_SD.clients.has(id))_SD.clients.delete(id); else _SD.clients.add(id);
   _SD.open.clear();_SD.openCl.clear(); await _sdFetch(); _sdRerender(); }
 let _sdQT=null;
