@@ -852,7 +852,7 @@ function _sdChartSvg(){
   return '<svg viewBox="0 0 '+W+' '+H+'" style="display:block;width:100%;min-width:520px;height:250px" preserveAspectRatio="xMidYMid meet">'+g.join('')+'</svg>';
 }
 
-function _sdCss(){ if(document.getElementById('sd-css'))return ''; return `<style id="sd-css">
+function _sdEnsureCss(){ if(document.getElementById('sd-css'))return; var _st=document.createElement('style'); _st.id='sd-css'; _st.textContent=`
 .sd-wrap{--prev:#c08a2e}
 .sd-ctrls{display:flex;gap:10px 14px;flex-wrap:wrap;align-items:flex-end;margin:10px 0}
 .sd-f{display:flex;flex-direction:column;gap:4px}
@@ -901,7 +901,23 @@ function _sdCss(){ if(document.getElementById('sd-css'))return ''; return `<styl
 .sd-hit{background:#f3e7cf;border-radius:3px;padding:0 2px}
 .sd-tnum{font-variant-numeric:tabular-nums}
 .sd-note{font-size:12px;color:var(--muted);background:var(--bg-subtle,#f5f5f5);border:1px dashed var(--border);border-radius:9px;padding:7px 11px;margin:8px 0}
-</style>`; }
+/* one consistent card + control system across all four views */
+.sd-card{background:var(--surface,#fff);border:1px solid var(--border);border-radius:12px;margin:0 0 14px;overflow:hidden}
+.sd-card-h{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border-bottom:1px solid var(--border)}
+.sd-card-h h3{margin:0;font-size:14px;font-weight:700;letter-spacing:-.01em}
+.sd-card-b{padding:12px 14px}
+.sd-ctrls .sd-f{min-height:52px;justify-content:flex-end}
+.sd-f.period{min-width:210px}
+.sd-sel,.sd-in,.sd-dates input{font:inherit;font-size:13px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface,#fff);color:var(--text);height:38px}
+.sd-sel,.sd-in{min-width:200px}
+.sd-in{min-width:170px}
+.sd-dates{display:flex;gap:8px}
+.sd-dates input{min-width:0;flex:1}
+.sd-static{font:inherit;font-size:13px;padding:0 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-subtle,#f5f5f5);color:var(--muted);min-width:200px;height:38px;display:flex;align-items:center}
+.sd-msbtn{height:38px}
+.sd-legend{font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
+.sd-swatch{display:inline-block;width:10px;height:10px;border-radius:2px}
+`; document.head.appendChild(_st); }
 
 function _sdPaint(main){
   const d=_SD.data||{months:{},clients:[],fys:[]};
@@ -920,7 +936,8 @@ function _sdPaint(main){
       <div class="sd-pop-list" id="sd-cl-list">${_sdClientListHtml()}</div>
     </div>`:''}
   </div>`;
-  main.innerHTML=`${_sdCss()}<div class="sd-wrap">
+  _sdEnsureCss();
+  main.innerHTML=`<div class="sd-wrap">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <h2 style="margin:0">Sales <span style="font-size:12px;font-weight:500;color:var(--muted)">· from Zoho Books</span></h2>
       <div style="display:flex;gap:8px;align-items:center">
@@ -931,18 +948,21 @@ function _sdPaint(main){
     <p style="font-size:12px;color:var(--muted);margin:2px 0 0">Super-admin only · counts by <b>invoice date</b> · ₹ INR · Void excluded, Draft only when e-invoiced.${d.non_inr?(' <b style="color:var(--danger,#b43a2c)">'+d.non_inr+' non-INR invoice(s) present</b>'):''}</p>
     <div class="sd-ctrls">
       <div class="sd-f"><label>View</label><div class="sd-tabs" role="tablist">${tab('month','Monthly')}${tab('quarter','Quarterly')}${tab('year','Yearly (FY)')}${tab('custom','Custom')}</div></div>
-      ${(!cust&&!yr)?`<div class="sd-f"><label>Financial year (Apr–Mar)</label><select ${dataChangeVal('sdSetFy')}>${fys.map(s=>`<option value="${s}" ${s===_SD.fy?'selected':''}>${_sdFyLabel(s)}${s===Math.max.apply(null,d.fys||[s])?' (to date)':''}</option>`).join('')}</select></div>`:''}
-      ${cust?`<div class="sd-f"><label>From</label><input type="date" value="${h(_SD.from)}" ${dataChangeVal('sdFrom')}></div><div class="sd-f"><label>To</label><input type="date" value="${h(_SD.to)}" ${dataChangeVal('sdTo')}></div>`:''}
+      <div class="sd-f period"><label>${cust?'Date range':(yr?'Scope':'Financial year (Apr–Mar)')}</label>
+        ${yr?`<div class="sd-static">All financial years</div>`
+          :cust?`<div class="sd-dates"><input type="date" value="${h(_SD.from)}" ${dataChangeVal('sdFrom')}><input type="date" value="${h(_SD.to)}" ${dataChangeVal('sdTo')}></div>`
+          :`<select class="sd-sel" ${dataChangeVal('sdSetFy')}>${fys.map(s=>`<option value="${s}" ${s===_SD.fy?'selected':''}>${_sdFyLabel(s)}${s===Math.max.apply(null,d.fys||[s])?' (to date)':''}</option>`).join('')}</select>`}
+      </div>
       <div class="sd-f"><label>Clients</label>${clientFilter}</div>
-      <div class="sd-f"><label>Search invoice</label><input type="search" placeholder="INV number…" value="${h(_SD.q)}" ${dataInputVal('sdSearch')} style="min-width:160px"></div>
+      <div class="sd-f"><label>Search invoice</label><input type="search" class="sd-in" placeholder="INV number…" value="${h(_SD.q)}" ${dataInputVal('sdSearch')}></div>
     </div>
     <div class="sd-kpis" id="sd-kpis"></div>
-    <div class="card" style="margin:0 0 14px"><div class="card-header"><span id="sd-ct">Net sales</span>
-      <span style="display:flex;gap:14px;align-items:center;flex-wrap:wrap"><span style="font-size:12px;color:var(--muted)"><b style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--accent);vertical-align:-1px"></b> This FY &nbsp;<b style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--prev);vertical-align:-1px"></b> Prev FY</span>
+    <div class="sd-card"><div class="sd-card-h"><h3 id="sd-ct">Net sales</h3>
+      <span style="display:flex;gap:14px;align-items:center;flex-wrap:wrap"><span class="sd-legend"><span class="sd-swatch" style="background:var(--accent)"></span> This FY <span class="sd-swatch" style="background:var(--prev)"></span> Prev FY</span>
       <span class="sd-seg"><button aria-pressed="${_SD.basis==='before'}" ${dataAct('sdBasis','before')}>Before tax</button><button aria-pressed="${_SD.basis==='with'}" ${dataAct('sdBasis','with')}>With tax</button></span></span></div>
-      <div style="padding:12px 14px;overflow-x:auto" id="sd-chart"></div></div>
+      <div class="sd-card-b" style="overflow-x:auto" id="sd-chart"></div></div>
     <div id="sd-search"></div>
-    <div class="card"><div class="card-header"><span id="sd-tt">Breakdown</span><span style="font-size:12px;color:var(--muted)">Click a period → clients → invoices</span></div>
+    <div class="sd-card"><div class="sd-card-h"><h3 id="sd-tt">Breakdown</h3><span style="font-size:12px;color:var(--muted)">Click a period → clients → invoices</span></div>
       <div style="overflow-x:auto" id="sd-table"></div></div>
     <p style="font-size:12px;color:var(--muted);margin-top:12px">Future months show empty, not zero. Figures are from Zoho Books; this page never computes sales from orders or DCs.</p>
   </div>`;
@@ -1008,7 +1028,7 @@ function _sdSearch(){
   if(hits===undefined){ host.innerHTML='<div class="sd-note">Searching…</div>'; return; }
   const body=hits.length?('<div style="overflow-x:auto"><table class="sd-tbl"><thead><tr><th>Invoice</th><th>Client</th><th>Date</th><th>Before tax</th><th>GST</th><th>Total</th></tr></thead><tbody>'+
     hits.map(x=>'<tr><td><span class="sd-link">'+_sdHl(String(x.number||''))+'</span></td><td style="text-align:left">'+h(x.client_name||'')+'</td><td class="sd-tnum">'+h(x.date)+'</td><td class="sd-tnum">'+_sdINR(x.subtotal)+'</td><td class="sd-tnum">'+_sdINR(x.gst)+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(x.total)+'</td></tr>').join('')+'</tbody></table></div>'):'<div class="sd-note">No invoices match “'+h(_SD.q)+'”.</div>';
-  host.innerHTML='<div class="card" style="margin:0 0 14px"><div class="card-header"><span>Search results'+(hits.length?' ('+hits.length+')':'')+'</span><span style="font-size:12px;color:var(--muted)">current client filter</span></div>'+body+'</div>';
+  host.innerHTML='<div class="sd-card"><div class="sd-card-h"><h3>Search results'+(hits.length?' ('+hits.length+')':'')+'</h3><span style="font-size:12px;color:var(--muted)">current client filter</span></div>'+body+'</div>';
 }
 function _sdClientListHtml(){
   const q=(_SD.clientQ||'').toLowerCase();
