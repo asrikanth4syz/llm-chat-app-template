@@ -1697,8 +1697,12 @@ function zdcSetInv(k) { _ZDC.inv = k; _zdcPaint(); }
 const _ZDC_CATEGORIES = ['Pantry', 'Stationary', 'Water', 'Fruit', 'Detox'];
 function _zdcCatSelect(r) {
   const cur = r.category || '';
-  const opts = ['<option value="">—</option>'].concat(_ZDC_CATEGORIES.map(c => `<option${cur === c ? ' selected' : ''}>${c}</option>`)).join('');
-  return `<select class="zdc-cat" onchange="zdcSetCat('${h(String(r.zoho_dc_id))}',this.value)" style="padding:4px 6px;border:1px solid var(--border,#d7dede);border-radius:6px;font-size:12px;background:var(--surface,#fff);color:inherit">${opts}</select>`;
+  // Category is synced from Zoho. If Zoho's value isn't one of the manual options,
+  // show it as the selected value too, so the synced category always displays.
+  const list = _ZDC_CATEGORIES.slice();
+  if (cur && !list.includes(cur)) list.unshift(cur);
+  const opts = ['<option value="">—</option>'].concat(list.map(c => `<option${cur === c ? ' selected' : ''}>${h(c)}</option>`)).join('');
+  return `<select class="zdc-cat" title="Synced from Zoho; change to override manually" onchange="zdcSetCat('${h(String(r.zoho_dc_id))}',this.value)" style="padding:4px 6px;border:1px solid var(--border,#d7dede);border-radius:6px;font-size:12px;background:var(--surface,#fff);color:inherit">${opts}</select>`;
 }
 async function zdcSetCat(id, val) {
   const r = await api('/integrations/zoho-inventory/delivery-challans/category', { method: 'POST', body: JSON.stringify({ zoho_dc_id: id, category: val }) });

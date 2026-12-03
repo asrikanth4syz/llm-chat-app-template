@@ -2281,6 +2281,25 @@ function zohoDcInvoiceNumbers(detail: Record<string, unknown> | null, header: Re
   return out;
 }
 
+// Product category from a Zoho delivery challan (header or detail). Zoho has no native
+// DC category, so orgs set it as a custom field; read the usual shapes — custom_fields[]
+// (any label/api_name containing "categor"), cf_* keys, or a plain category field.
+// Returns '' when absent, so the sync never blanks an existing value.
+function zohoDcCategory(src: Record<string, unknown> | null | undefined): string {
+  if (!src) return "";
+  const cf = (src as { custom_fields?: unknown }).custom_fields;
+  if (Array.isArray(cf)) {
+    for (const f of cf as Record<string, unknown>[]) {
+      const key = String(f.label ?? f.api_name ?? f.placeholder ?? "").toLowerCase();
+      if (/categor/.test(key)) { const v = String(f.value ?? f.value_formatted ?? "").trim(); if (v) return v; }
+    }
+  }
+  for (const k of ["cf_category", "cf_product_category", "cf_dc_category", "category", "category_name"]) {
+    const v = String((src as Record<string, unknown>)[k] ?? "").trim(); if (v) return v;
+  }
+  return "";
+}
+
 async function zohoDCFetchPage(
   env: Env, token: string, page: number, fetchImpl: FetchImpl,
 ): Promise<{ items: Record<string, unknown>[]; hasMore: boolean; total: number }> {
@@ -2471,7 +2490,7 @@ async function zohoDCBackfillDetails(env: Env, fetchImpl: FetchImpl, cap: number
        ORDER BY dc_date DESC, dc_number DESC LIMIT ?`
   ).bind(...(minYm ? [minYm, cap] : [cap])).all();
   const up = env.DB.prepare(
-    "UPDATE zoho_delivery_challans SET line_count=?, qty_count=?, invoice_numbers=?, ship_address=?, ship_address_id=?, detail_ok=1, synced_at=? WHERE zoho_dc_id=?"
+    "UPDATE zoho_delivery_challans SET line_count=?, qty_count=?, invoice_numbers=?, ship_address=?, ship_address_id=?, category=COALESCE(NULLIF(?,''), category), detail_ok=1, synced_at=? WHERE zoho_dc_id=?"
   );
   const writes: D1PreparedStatement[] = [];
   const flush = async () => {
@@ -2503,7 +2522,8 @@ async function zohoDCBackfillDetails(env: Env, fetchImpl: FetchImpl, cap: number
     const invoiceNos = zohoDcInvoiceNumbers(detail, {});
     const shipA = zohoAddrText(detail?.shipping_address as Record<string, unknown>);
     const shipId = zohoAddrId(detail?.shipping_address as Record<string, unknown>);
-    writes.push(up.bind(lineCount, qtyCount, JSON.stringify(invoiceNos), shipA, shipId, stamp, id));
+    const cat = zohoDcCategory(detail);
+    writes.push(up.bind(lineCount, qtyCount, JSON.stringify(invoiceNos), shipA, shipId, cat, stamp, id));
     writes.push(...zohoDcItemStmts(env, id, lines)); // persist the line items for order import
     r.detailed_now++; processed++;
     if (writes.length >= ZOHO_DC.WRITE_CHUNK) await flush();
@@ -2536,8 +2556,8 @@ async function zohoDCDetailByIds(env: Env, fetchImpl: FetchImpl, ids: string[], 
     const qty = lines.reduce((s: number, li) => s + (Number((li as { quantity?: unknown }).quantity ?? 0) || 0), 0);
     try {
       await env.DB.prepare(
-        "UPDATE zoho_delivery_challans SET line_count=?, qty_count=?, invoice_numbers=?, ship_address=?, ship_address_id=?, detail_ok=1, synced_at=? WHERE zoho_dc_id=?"
-      ).bind(lines.length, qty, JSON.stringify(zohoDcInvoiceNumbers(detail, {})), zohoAddrText(detail?.shipping_address as Record<string, unknown>), zohoAddrId(detail?.shipping_address as Record<string, unknown>), stamp, id).run();
+        "UPDATE zoho_delivery_challans SET line_count=?, qty_count=?, invoice_numbers=?, ship_address=?, ship_address_id=?, category=COALESCE(NULLIF(?,''), category), detail_ok=1, synced_at=? WHERE zoho_dc_id=?"
+      ).bind(lines.length, qty, JSON.stringify(zohoDcInvoiceNumbers(detail, {})), zohoAddrText(detail?.shipping_address as Record<string, unknown>), zohoAddrId(detail?.shipping_address as Record<string, unknown>), zohoDcCategory(detail), stamp, id).run();
       await env.DB.batch(zohoDcItemStmts(env, id, lines)).catch(() => {}); // persist line items for order import
       r.detailed_now++;
     } catch (e) { r.failed++; if (r.errors.length < 50) r.errors.push((e as Error).message); }
@@ -2642,18 +2662,20 @@ async function zohoDCSyncOne(env: Env, fetchImpl: FetchImpl, id: string): Promis
   const lines: unknown[] = Array.isArray(detail.line_items) ? detail.line_items as unknown[] : [];
   const qty = lines.reduce((s: number, li) => s + (Number((li as { quantity?: unknown }).quantity ?? 0) || 0), 0);
   const invoiceNos = zohoDcInvoiceNumbers(detail, {});
+  const cat = zohoDcCategory(detail);
   await env.DB.prepare(
     `INSERT INTO zoho_delivery_challans
-       (zoho_dc_id,dc_number,dc_date,ym,customer_id,customer_name,invoiced_status,total,currency_code,zoho_modified,synced_at,line_count,qty_count,invoice_numbers,detail_ok)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+       (zoho_dc_id,dc_number,dc_date,ym,customer_id,customer_name,invoiced_status,total,currency_code,zoho_modified,synced_at,line_count,qty_count,invoice_numbers,category,detail_ok)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
      ON CONFLICT(zoho_dc_id) DO UPDATE SET
        dc_number=excluded.dc_number, dc_date=excluded.dc_date, ym=excluded.ym,
        customer_id=excluded.customer_id, customer_name=excluded.customer_name,
        invoiced_status=excluded.invoiced_status, total=excluded.total,
        currency_code=excluded.currency_code, zoho_modified=excluded.zoho_modified,
        synced_at=excluded.synced_at, line_count=excluded.line_count,
-       qty_count=excluded.qty_count, invoice_numbers=excluded.invoice_numbers, detail_ok=1`
-  ).bind(id, dcNumber, date, zohoDcYm(date), custId, custName, invStatus, total, currency, modified, new Date().toISOString(), lines.length, qty, JSON.stringify(invoiceNos)).run();
+       qty_count=excluded.qty_count, invoice_numbers=excluded.invoice_numbers,
+       category=COALESCE(NULLIF(excluded.category,''), zoho_delivery_challans.category), detail_ok=1`
+  ).bind(id, dcNumber, date, zohoDcYm(date), custId, custName, invStatus, total, currency, modified, new Date().toISOString(), lines.length, qty, JSON.stringify(invoiceNos), cat).run();
   return true;
 }
 
@@ -5405,7 +5427,7 @@ export { istToday, daysBetweenIST, overdueDays, toPaise, fromPaise, formatMoney,
          agingBucket, selectTier, computeDSO, ensureArSchema, DEFAULT_TIER_RULES,
          SEND_CRON, BOOKS_SYNC_CRON, CONTACT_SYNC_CRON, runBooksScheduledDelta, resolveEffectiveDue, addDaysIST, computeArKpis, _arLedger, indianFYRange };
 export { runZohoContactSync };
-export { reconcileZohoDCDeleted, zohoDCProbe };
+export { reconcileZohoDCDeleted, zohoDCProbe, zohoDcCategory };
 
 // ============================================================================
 // Milestone 006 — Quotations: entitlement gate (Slice 2).
