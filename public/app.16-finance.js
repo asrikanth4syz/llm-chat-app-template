@@ -1646,7 +1646,7 @@ function _zdcRenderTable() {
       <td data-label="DC number" class="zdc-dcno">${h(String(r.dc_number || ''))}${r.missing_in_zoho ? ` <span class="badge" title="Flagged by reconcile — not found in Zoho (deleted there). A super admin can remove it from Duplicates." style="background:#FDE8E8;border:1px solid #F3B4B4;color:#B42318;font-size:.6rem">deleted in Zoho</span>` : ''}</td>
       <td data-label="DC date" class="zdc-muted">${h(String(r.dc_date || ''))}</td>
       <td data-label="Billed to (legal)" style="font-weight:600">${h(String(r.customer_name || ''))}</td>
-      <td data-label="Display name">${r.client_display_name ? h(String(r.client_display_name)) : '<span class="zdc-muted">—</span>'}</td>
+      <td data-label="Display name">${_zdcNameCell(r)}</td>
       <td data-label="Category">${_zdcCatSelect(r)}</td>
       <td data-label="Lines" class="zdc-c">${loaded ? Number(r.line_count || 0) : na}</td>
       <td data-label="Qty" class="zdc-r">${loaded ? Number(r.qty_count || 0).toLocaleString('en-IN') : na}</td>
@@ -1710,6 +1710,61 @@ async function zdcSetCat(id, val) {
   if (!r) return;
   const row = (_ZDC.data.rows || []).find(x => x.zoho_dc_id === id); if (row) row.category = r.category || '';
   showToast(val ? `Category set to ${val}.` : 'Category cleared.', 'success');
+}
+// ── Display name cell: value + status chip + a fix affordance ──
+function _zdcNameCell(r) {
+  const dn = r.client_display_name ? h(String(r.client_display_name)) : '<span class="zdc-muted">—</span>';
+  const chipS = 'font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;margin-left:5px;vertical-align:1px';
+  const ov = r.display_name_override ? `<span style="${chipS};background:#eaf3ff;border:1px solid #bcd8ff;color:#1f5bb5" title="Per-DC override">override</span>` : '';
+  const unlinked = !r.client_linked_id ? `<span style="${chipS};background:#fdeedb;border:1px solid #f3ce95;color:#9a5b14" title="This Zoho customer isn't linked to a client — the display name is guessed from the legal name${Number(r.name_match_count) > 1 ? ', and ' + r.name_match_count + ' clients share this legal name' : ''}">unlinked</span>` : '';
+  return `<span>${dn}</span>${ov}${unlinked} <button title="Fix display name" onclick="zdcNameEdit('${h(String(r.zoho_dc_id))}')" style="border:0;background:transparent;cursor:pointer;color:var(--muted);font-size:12px;padding:0 2px">✎</button>`;
+}
+function zdcNameEdit(id) {
+  const r = (_ZDC.data.rows || []).find(x => x.zoho_dc_id === id); if (!r) return;
+  const isSuper = !!(APP.user && APP.user.role === 'super_admin');
+  const clients = (_ZDC.data && _ZDC.data.clients) || [];
+  const linkedId = r.client_linked_id || '';
+  const clientOpts = ['<option value="">— not linked —</option>'].concat(
+    clients.map(c => `<option value="${h(String(c.id))}"${linkedId === c.id ? ' selected' : ''}>${h(c.display_name ? c.display_name + ' · ' + c.name : c.name)}</option>`)
+  ).join('');
+  const linkSection = isSuper ? `
+    <div style="margin:0 0 14px">
+      <div style="font-weight:600;font-size:.9rem;margin-bottom:4px">Link this customer to a client <span class="badge" style="background:var(--bg-subtle,#eef);color:var(--accent)">recommended</span></div>
+      <p style="font-size:12px;color:var(--muted);margin:0 0 8px">Sets the client for <b>${h(String(r.customer_name || ''))}</b> once — fixes the display name on every DC, order and invoice for this customer.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <select id="zdc-link-sel" style="flex:1;min-width:220px;padding:7px 9px;border:1px solid var(--border);border-radius:7px;font-size:13px;background:var(--surface,#fff);color:inherit">${clientOpts}</select>
+        <button class="btn btn-primary btn-sm" onclick="zdcLinkSubmit('${h(String(r.customer_id || ''))}')">Link</button>
+      </div>
+    </div>` : '';
+  openModal('Fix display name',
+    `${linkSection}
+     <div>
+       <div style="font-weight:600;font-size:.9rem;margin-bottom:4px">Override for this DC only</div>
+       <p style="font-size:12px;color:var(--muted);margin:0 0 8px">A one-off label for <b>${h(String(r.dc_number || id))}</b>. Leave blank to clear and use the client's display name.</p>
+       <div style="display:flex;gap:8px;flex-wrap:wrap">
+         <input id="zdc-ov-in" value="${h(String(r.display_name_override || ''))}" placeholder="e.g. ServiceNow · Hyderabad" style="flex:1;min-width:220px;padding:7px 9px;border:1px solid var(--border);border-radius:7px;font-size:13px;background:var(--surface,#fff);color:inherit">
+         <button class="btn btn-secondary btn-sm" onclick="zdcOverrideSubmit('${h(String(r.zoho_dc_id))}')">Save override</button>
+       </div>
+     </div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+}
+async function zdcLinkSubmit(customerId) {
+  const sel = document.getElementById('zdc-link-sel'); const clientId = sel ? sel.value : '';
+  const r = await api('/integrations/zoho-inventory/delivery-challans/link-client', { method: 'POST', body: JSON.stringify({ customer_id: customerId, client_id: clientId }) });
+  if (!r) return;
+  closeModal();
+  showToast(clientId ? `Linked to ${r.client_name || 'client'} — refreshing.` : 'Customer unlinked — refreshing.', 'success');
+  _ZDC.data = await api('/integrations/zoho-inventory/delivery-challans');
+  _zdcPaint();
+}
+async function zdcOverrideSubmit(id) {
+  const inp = document.getElementById('zdc-ov-in'); const dn = inp ? inp.value.trim() : '';
+  const r = await api('/integrations/zoho-inventory/delivery-challans/display-name', { method: 'POST', body: JSON.stringify({ zoho_dc_id: id, display_name: dn }) });
+  if (!r) return;
+  const row = (_ZDC.data.rows || []).find(x => x.zoho_dc_id === id);
+  if (row) { row.display_name_override = r.display_name_override || ''; if (r.display_name_override) row.client_display_name = r.display_name_override; }
+  closeModal(); showToast(dn ? 'Display name overridden for this DC.' : 'Override cleared.', 'success');
+  _zdcRenderTable();
 }
 function zdcSort(col) {
   const s = _ZDC.sort;

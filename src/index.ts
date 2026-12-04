@@ -2212,6 +2212,8 @@ async function ensureZohoDCTable(env: Env): Promise<void> {
   // last reconcile probe so the bounded pass cycles through least-recently-checked rows.
   await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN missing_in_zoho INTEGER DEFAULT 0").run().catch(() => {});
   await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN missing_checked_at TEXT").run().catch(() => {});
+  // Per-DC display-name override (one-off exceptions; the durable fix is the client link).
+  await env.DB.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN display_name_override TEXT").run().catch(() => {});
   _zdcReady = true;
 }
 
@@ -2751,8 +2753,11 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   // The display name comes from the SmartPantry client record: match the Zoho contact
   // id first, then fall back to the legal name (clients.name) for clients that were
   // never linked by Zoho id. This keeps the column populated across the board.
-  const sql = `SELECT z.zoho_dc_id,z.dc_number,z.dc_date,z.ym,z.customer_id,z.customer_name,z.line_count,z.qty_count,z.invoiced_status,z.invoice_numbers,z.total,z.currency_code,z.detail_ok,z.category,z.missing_in_zoho,
+  const sql = `SELECT z.zoho_dc_id,z.dc_number,z.dc_date,z.ym,z.customer_id,z.customer_name,z.line_count,z.qty_count,z.invoiced_status,z.invoice_numbers,z.total,z.currency_code,z.detail_ok,z.category,z.missing_in_zoho,z.display_name_override,
+                 (SELECT c0.id FROM clients c0 WHERE c0.zoho_contact_id = z.customer_id LIMIT 1) AS client_linked_id,
+                 (SELECT COUNT(*) FROM clients c3 WHERE LOWER(c3.name) = LOWER(z.customer_name)) AS name_match_count,
                  COALESCE(
+                   NULLIF(z.display_name_override,''),
                    (SELECT c1.display_name FROM clients c1 WHERE c1.zoho_contact_id = z.customer_id AND COALESCE(c1.display_name,'') <> '' LIMIT 1),
                    (SELECT c2.display_name FROM clients c2 WHERE LOWER(c2.name) = LOWER(z.customer_name) AND COALESCE(c2.display_name,'') <> '' LIMIT 1)
                  ) AS client_display_name
@@ -2797,6 +2802,10 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   const monthRows = await env.DB.prepare(
     "SELECT DISTINCT ym FROM zoho_delivery_challans WHERE COALESCE(ym,'') <> '' ORDER BY ym DESC"
   ).all();
+  // SmartPantry clients, for the register's "link customer → client" dropdown.
+  const clientRows = await env.DB.prepare(
+    "SELECT id, name, COALESCE(display_name,'') AS display_name FROM clients WHERE COALESCE(active,1)=1 ORDER BY COALESCE(NULLIF(display_name,''), name)"
+  ).all();
   const lastResultRaw = await getConfig(env, "zoho_dc_last_result", "");
   // Completeness checks for the "is the sync done?" question: how many challans we
   // mirror, how many have their line/qty/invoice detail, how many are still pending,
@@ -2830,6 +2839,7 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   };
   return json({
     rows,
+    clients: clientRows.results || [],
     customers: custRows.results || [],
     months: (monthRows.results as { ym: string }[] || []).map((m) => m.ym),
     last_synced: (await getConfig(env, "zoho_dc_last_sync_at", "")) || null,
@@ -2857,6 +2867,51 @@ async function handleSetZohoDCCategory(request: Request, env: Env): Promise<Resp
   await env.DB.prepare("UPDATE zoho_delivery_challans SET category=? WHERE zoho_dc_id=?").bind(cat || null, id).run();
   await audit(env, user, "ZOHO_DC_CATEGORY", "zoho_delivery_challan", id, undefined, cat || "(cleared)");
   return json({ ok: true, category: cat || null });
+}
+
+// POST .../delivery-challans/link-client { customer_id, client_id } — the durable
+// fix for a wrong display name: link a Zoho customer to exactly one SmartPantry client
+// (clients.zoho_contact_id), so the display name resolves by id for every DC of that
+// customer (and for orders/invoices/search). 1:1 — the id is cleared from any other
+// client first. client_id empty = unlink. Super-admin only.
+async function handleLinkZohoDCClient(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may link a Zoho customer to a client." }, 403);
+  await ensureClientLocationSchema(env); // guarantees clients.zoho_contact_id exists
+  const b = await request.json().catch(() => ({})) as { customer_id?: string; client_id?: string };
+  const customerId = String(b.customer_id || "").trim();
+  const clientId = String(b.client_id || "").trim();
+  if (!customerId) return json({ error: "customer_id is required" }, 400);
+  if (!clientId) {
+    await env.DB.prepare("UPDATE clients SET zoho_contact_id=NULL WHERE zoho_contact_id=?").bind(customerId).run();
+    await audit(env, user, "ZOHO_DC_LINK_CLIENT", "zoho_customer", customerId, undefined, "(unlinked)");
+    return json({ ok: true, client_id: null });
+  }
+  const client = await env.DB.prepare("SELECT id, name FROM clients WHERE id=?").bind(clientId).first() as { id: string; name: string } | null;
+  if (!client) return json({ error: "Client not found" }, 404);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE clients SET zoho_contact_id=NULL WHERE zoho_contact_id=? AND id<>?").bind(customerId, clientId),
+    env.DB.prepare("UPDATE clients SET zoho_contact_id=? WHERE id=?").bind(customerId, clientId),
+  ]);
+  await audit(env, user, "ZOHO_DC_LINK_CLIENT", "zoho_customer", customerId, undefined, `${client.name} (${clientId})`);
+  return json({ ok: true, client_id: clientId, client_name: client.name });
+}
+
+// POST .../delivery-challans/display-name { zoho_dc_id, display_name } — per-DC override
+// escape hatch for a one-off wrong display name. Empty clears it. Finance roles.
+async function handleSetZohoDCDisplayName(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (!FIN_FULL_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureZohoDCTable(env);
+  const b = await request.json().catch(() => ({})) as { zoho_dc_id?: string; display_name?: string };
+  const id = String(b.zoho_dc_id || "");
+  const dn = String(b.display_name || "").trim();
+  if (!id) return json({ error: "zoho_dc_id is required" }, 400);
+  const exists = await env.DB.prepare("SELECT zoho_dc_id FROM zoho_delivery_challans WHERE zoho_dc_id=?").bind(id).first();
+  if (!exists) return json({ error: "Delivery challan not found" }, 404);
+  await env.DB.prepare("UPDATE zoho_delivery_challans SET display_name_override=? WHERE zoho_dc_id=?").bind(dn || null, id).run();
+  await audit(env, user, "ZOHO_DC_DISPLAY_NAME", "zoho_delivery_challan", id, undefined, dn || "(cleared)");
+  return json({ ok: true, display_name_override: dn || null });
 }
 
 // GET /api/integrations/zoho-inventory/delivery-challans/duplicates — audit view of
@@ -7751,6 +7806,8 @@ export default {
       if (path==="/api/integrations/zoho-inventory/delivery-challans"      && method==="GET")  return handleZohoDCList(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/sync" && method==="POST") return handleZohoDCSync(request,env,ctx);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/category" && method==="POST") return handleSetZohoDCCategory(request,env);
+      if (path==="/api/integrations/zoho-inventory/delivery-challans/link-client" && method==="POST") return handleLinkZohoDCClient(request,env);
+      if (path==="/api/integrations/zoho-inventory/delivery-challans/display-name" && method==="POST") return handleSetZohoDCDisplayName(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/duplicates" && method==="GET") return handleZohoDCDuplicates(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/verify" && method==="GET") return handleVerifyZohoDC(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/reconcile" && method==="POST") return handleZohoDCReconcile(request,env,ctx);
