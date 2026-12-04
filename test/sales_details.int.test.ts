@@ -67,6 +67,11 @@ describe("Sales details — monthly feed (rupees, excludes void/draft)", () => {
     expect(r.fys).toEqual(expect.arrayContaining([2025, 2026]));
     expect(r.clients.map((c: any) => c.id).sort()).toEqual(["C1", "C2"]);
   });
+  it("reports a diagnostic breakdown of hidden invoices", async () => {
+    const r = await (await get("/api/analytics/sales/details", superTok)).json() as any;
+    // 7 invoices: I1/I2/I3/I6 real + I7 draft-einvoiced counted (5); I4 draft-not-einvoiced + I5 void hidden (2).
+    expect(r.diag).toMatchObject({ total_invoices: 7, void: 1, draft: 2, draft_einvoiced: 1, counted: 5, excluded: 2, credit_notes: 1 });
+  });
   it("client filter narrows the aggregate", async () => {
     const r = await (await get("/api/analytics/sales/details?clients=C2", superTok)).json() as any;
     expect(r.months["2026-11"]).toMatchObject({ invoices: 1, subtotal: 2000 });

@@ -16989,7 +16989,28 @@ async function handleSalesDetails(request: Request, env: Env): Promise<Response>
   const nonInr = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM ar_invoices WHERE ${SALES_REAL_INVOICE} AND COALESCE(currency_code,'INR')<>'INR'`
   ).first() as { n?: number } | null;
-  return json({ months, clients, fys: [...fys].sort(), last_synced: sync?.s || null, non_inr: Number(nonInr?.n || 0), basis: "invoice_date" });
+  // Diagnostic: why invoices may be hidden. Counts of the whole mirror by state, so the
+  // screen can explain "only credit notes show" (e.g. every invoice is a non-e-invoiced Draft).
+  const dg = await env.DB.prepare(
+    `SELECT COUNT(*) AS total,
+            SUM(CASE WHEN status='void' THEN 1 ELSE 0 END) AS void,
+            SUM(CASE WHEN LOWER(COALESCE(books_status,''))='draft' THEN 1 ELSE 0 END) AS draft,
+            SUM(CASE WHEN LOWER(COALESCE(books_status,''))='draft' AND COALESCE(e_invoiced,0)=1 THEN 1 ELSE 0 END) AS draft_einvoiced,
+            SUM(CASE WHEN (${SALES_REAL_INVOICE}) THEN 1 ELSE 0 END) AS counted
+       FROM ar_invoices`
+  ).first() as Record<string, number> | null;
+  const byStatusRows = (await env.DB.prepare(
+    "SELECT LOWER(COALESCE(books_status, status, 'unknown')) AS st, COUNT(*) AS n FROM ar_invoices GROUP BY st ORDER BY n DESC"
+  ).all()).results as Array<{ st: string; n: number }>;
+  const cnCount = await env.DB.prepare("SELECT COUNT(*) AS n FROM ar_credit_notes").first() as { n?: number } | null;
+  const diag = {
+    total_invoices: Number(dg?.total || 0), void: Number(dg?.void || 0),
+    draft: Number(dg?.draft || 0), draft_einvoiced: Number(dg?.draft_einvoiced || 0),
+    counted: Number(dg?.counted || 0), excluded: Number(dg?.total || 0) - Number(dg?.counted || 0),
+    credit_notes: Number(cnCount?.n || 0),
+    by_books_status: Object.fromEntries(byStatusRows.map((r) => [r.st, Number(r.n)])),
+  };
+  return json({ months, clients, fys: [...fys].sort(), last_synced: sync?.s || null, non_inr: Number(nonInr?.n || 0), basis: "invoice_date", diag });
 }
 
 // GET /api/analytics/sales/details/breakdown?from=&to=&clients= — per-client totals for

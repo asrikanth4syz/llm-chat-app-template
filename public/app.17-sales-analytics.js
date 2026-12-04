@@ -919,6 +919,21 @@ function _sdEnsureCss(){ if(document.getElementById('sd-css'))return; var _st=do
 .sd-swatch{display:inline-block;width:10px;height:10px;border-radius:2px}
 `; document.head.appendChild(_st); }
 
+// Explains why invoice sales may be hidden (the recurring "only credit notes" case):
+// counts invoices by state so the cause is visible, with the fix.
+function _sdDiagBanner(dg){
+  if(!dg || !dg.excluded) return '';
+  const draftNoE = Math.max(0, (dg.draft||0) - (dg.draft_einvoiced||0));
+  const strong = dg.counted===0 && dg.total_invoices>0;
+  const bg = strong ? '#fdeeee' : 'var(--bg-subtle,#f5f5f5)';
+  const bd = strong ? '#f3b4b4' : 'var(--border)';
+  const head = strong ? 'No invoice sales are being counted — only credit notes.' : `${dg.excluded} of ${dg.total_invoices} invoices are hidden.`;
+  return `<div style="margin:10px 0 0;padding:10px 12px;border-radius:9px;border:1px solid ${bd};background:${bg};font-size:12.5px;line-height:1.5">
+    <b>${head}</b> Sales counts invoices that aren't Void and aren't Draft (a Draft counts only once its Zoho e-invoice is generated).
+    Hidden: ${draftNoE} draft not e-invoiced${dg.void?`, ${dg.void} void`:''}. Counted: ${dg.counted}. Credit notes: ${dg.credit_notes}.
+    <br>To include them, in Zoho mark the invoices as <b>Sent</b> / generate their <b>e-invoice</b> (then Refresh) — or ask to <b>count drafts as sales</b>.
+  </div>`;
+}
 function _sdPaint(main){
   const d=_SD.data||{months:{},clients:[],fys:[]};
   const fys=(d.fys||[]).slice().reverse();
@@ -946,6 +961,7 @@ function _sdPaint(main){
       </div>
     </div>
     <p style="font-size:12px;color:var(--muted);margin:2px 0 0">Super-admin only · counts by <b>invoice date</b> · ₹ INR · Void excluded, Draft only when e-invoiced.${d.non_inr?(' <b style="color:var(--danger,#b43a2c)">'+d.non_inr+' non-INR invoice(s) present</b>'):''}</p>
+    ${_sdDiagBanner(d.diag)}
     <div class="sd-ctrls">
       <div class="sd-f"><label>View</label><div class="sd-tabs" role="tablist">${tab('month','Monthly')}${tab('quarter','Quarterly')}${tab('year','Yearly (FY)')}${tab('custom','Custom')}</div></div>
       <div class="sd-f period"><label>${cust?'Date range':(yr?'Scope':'Financial year (Apr–Mar)')}</label>
