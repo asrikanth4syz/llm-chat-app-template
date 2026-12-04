@@ -24,7 +24,10 @@ beforeAll(async () => {
     }
   }
   await d.prepare("CREATE TABLE IF NOT EXISTS zoho_delivery_challans ( zoho_dc_id TEXT PRIMARY KEY, dc_number TEXT, dc_date TEXT, ym TEXT, customer_id TEXT, customer_name TEXT, line_count INTEGER DEFAULT 0, qty_count REAL DEFAULT 0, invoiced_status TEXT, invoice_numbers TEXT DEFAULT '[]', total REAL DEFAULT 0, currency_code TEXT, zoho_modified TEXT, synced_at TEXT, detail_ok INTEGER DEFAULT 0, ship_address TEXT, ship_address_id TEXT, category TEXT )").run().catch(() => {});
-  for (const s of ["ALTER TABLE clients ADD COLUMN zoho_contact_id TEXT", "ALTER TABLE clients ADD COLUMN display_name TEXT"]) await d.prepare(s).run().catch(() => {});
+  for (const s of ["ALTER TABLE clients ADD COLUMN zoho_contact_id TEXT", "ALTER TABLE clients ADD COLUMN display_name TEXT",
+    "ALTER TABLE zoho_delivery_challans ADD COLUMN missing_in_zoho INTEGER DEFAULT 0",
+    "ALTER TABLE zoho_delivery_challans ADD COLUMN missing_checked_at TEXT",
+    "ALTER TABLE zoho_delivery_challans ADD COLUMN display_name_override TEXT"]) await d.prepare(s).run().catch(() => {});
   await d.prepare("INSERT OR IGNORE INTO clients (id,name,display_name,zoho_contact_id,active) VALUES ('cSN','ServiceNow Software Development India Pvt','ServiceNow BLR','ZC-99',1)").run();
   await d.prepare("INSERT OR IGNORE INTO zoho_delivery_challans (zoho_dc_id,dc_number,dc_date,ym,customer_id,customer_name,detail_ok,total) VALUES ('ZDC1','DC-900','2026-11-10','2026-11','ZC-99','ServiceNow Software Development India Pvt',1,5000)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-fin','fin@sp.test','SEED:pw123','finance_admin','Meera','SP','M',1,NULL)").run();

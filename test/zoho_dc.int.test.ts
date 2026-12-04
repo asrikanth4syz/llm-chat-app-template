@@ -48,6 +48,8 @@ beforeAll(async () => {
       }
     }
   }
+  // Runtime-only column the register selects (a later migration doesn't reliably apply in the migration-only harness).
+  await d.prepare("ALTER TABLE zoho_delivery_challans ADD COLUMN display_name_override TEXT").run().catch(() => {});
   await d.prepare("INSERT OR IGNORE INTO clients (id,name,contact_email,active) VALUES ('cA','LinkedIn India','a@y.z',1)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sup','sup@sp.test','SEED:pw123','super_admin','Sup','SP','SU',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-fin','fin@sp.test','SEED:pw123','finance_admin','Fin','SP','FN',1,NULL)").run();
