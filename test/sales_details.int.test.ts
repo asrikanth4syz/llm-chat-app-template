@@ -56,21 +56,29 @@ describe("Sales details — access", () => {
   });
 });
 
-describe("Sales details — monthly feed (rupees, excludes void/draft)", () => {
-  it("aggregates by month in rupees, excluding void and draft", async () => {
+describe("Sales details — monthly feed (default counts drafts, excludes void)", () => {
+  it("aggregates by month counting drafts, excluding only void", async () => {
     const r = await (await get("/api/analytics/sales/details", superTok)).json() as any;
     expect(r.basis).toBe("invoice_date");
-    // I1 + I3 + I7 (draft but e-invoiced). I4 (draft, not e-invoiced) and I5 (void) excluded.
-    expect(r.months["2026-11"]).toMatchObject({ invoices: 3, subtotal: 13000, gst: 2340, total: 15340, credit_notes: 1000 });
+    expect(r.drafts).toBe("all");
+    // Default: I1 + I3 + I4 (draft) + I7 (draft) counted; I5 (void) excluded.
+    expect(r.months["2026-11"]).toMatchObject({ invoices: 4, subtotal: 16000, gst: 2880, total: 18880, credit_notes: 1000 });
     expect(r.months["2026-10"]).toMatchObject({ invoices: 1, subtotal: 5000 });
     expect(r.months["2025-11"]).toMatchObject({ subtotal: 8000 });
     expect(r.fys).toEqual(expect.arrayContaining([2025, 2026]));
     expect(r.clients.map((c: any) => c.id).sort()).toEqual(["C1", "C2"]);
   });
-  it("reports a diagnostic breakdown of hidden invoices", async () => {
+  it("drafts=final excludes non-e-invoiced drafts", async () => {
+    const r = await (await get("/api/analytics/sales/details?drafts=final", superTok)).json() as any;
+    expect(r.drafts).toBe("final");
+    // I1 + I3 + I7 (draft e-invoiced); I4 (draft not e-invoiced) + I5 (void) excluded.
+    expect(r.months["2026-11"]).toMatchObject({ invoices: 3, subtotal: 13000, gst: 2340, total: 15340 });
+  });
+  it("diagnostic: default counts drafts (only void excluded)", async () => {
     const r = await (await get("/api/analytics/sales/details", superTok)).json() as any;
-    // 7 invoices: I1/I2/I3/I6 real + I7 draft-einvoiced counted (5); I4 draft-not-einvoiced + I5 void hidden (2).
-    expect(r.diag).toMatchObject({ total_invoices: 7, void: 1, draft: 2, draft_einvoiced: 1, counted: 5, excluded: 2, credit_notes: 1 });
+    expect(r.diag).toMatchObject({ total_invoices: 7, void: 1, draft: 2, draft_einvoiced: 1, counted: 6, excluded: 1, credit_notes: 1 });
+    const fin = await (await get("/api/analytics/sales/details?drafts=final", superTok)).json() as any;
+    expect(fin.diag).toMatchObject({ counted: 5, excluded: 2 });
   });
   it("client filter narrows the aggregate", async () => {
     const r = await (await get("/api/analytics/sales/details?clients=C2", superTok)).json() as any;
@@ -80,17 +88,18 @@ describe("Sales details — monthly feed (rupees, excludes void/draft)", () => {
 });
 
 describe("Sales details — breakdown & invoices", () => {
-  it("period→client breakdown nets credit notes", async () => {
+  it("period→client breakdown counts drafts by default and nets credit notes", async () => {
     const r = await (await get("/api/analytics/sales/details/breakdown?from=2026-11-01&to=2026-11-30", superTok)).json() as any;
     const c1 = r.clients.find((x: any) => x.id === "C1");
-    expect(c1).toMatchObject({ invoices: 2, subtotal: 11000, gst: 1980, total: 12980, credit_notes: 1000 });
+    expect(c1).toMatchObject({ invoices: 3, subtotal: 14000, gst: 2520, total: 16520, credit_notes: 1000 }); // I1+I4+I7
     const c2 = r.clients.find((x: any) => x.id === "C2");
     expect(c2).toMatchObject({ invoices: 1, subtotal: 2000 });
   });
-  it("client→invoice drill lists real + e-invoiced-draft invoices, excludes non-e-invoiced draft", async () => {
-    const r = await (await get("/api/analytics/sales/details/invoices?from=2026-11-01&to=2026-11-30&client_id=C1", superTok)).json() as any;
-    expect(r.invoices.map((x: any) => x.number).sort()).toEqual(["INV-N1", "INV-N7"]); // I4 (draft, not e-invoiced) excluded
-    expect(r.invoices.find((x: any) => x.number === "INV-N1")).toMatchObject({ subtotal: 10000, gst: 1800, total: 11800 });
+  it("client→invoice drill counts drafts by default; drafts=final excludes non-e-invoiced", async () => {
+    const all = await (await get("/api/analytics/sales/details/invoices?from=2026-11-01&to=2026-11-30&client_id=C1", superTok)).json() as any;
+    expect(all.invoices.map((x: any) => x.number).sort()).toEqual(["INV-N1", "INV-N4", "INV-N7"]);
+    const fin = await (await get("/api/analytics/sales/details/invoices?from=2026-11-01&to=2026-11-30&client_id=C1&drafts=final", superTok)).json() as any;
+    expect(fin.invoices.map((x: any) => x.number).sort()).toEqual(["INV-N1", "INV-N7"]); // I4 excluded
   });
   it("invoice-number search matches across the scope", async () => {
     const r = await (await get("/api/analytics/sales/details/invoices?from=0000&to=9999&q=N3", superTok)).json() as any;

@@ -16950,6 +16950,14 @@ function salesClientsClause(csv: string | null, col: string): { clause: string; 
   return { clause: ` AND ${col} IN (${ids.map(() => "?").join(",")})`, binds: ids };
 }
 const _rup = (p: unknown) => Math.round(Number(p || 0) / 100);
+// Which invoices count as a sale, by the screen's "Invoices" filter. Void is always
+// excluded. mode "final" excludes Drafts unless e-invoiced (strict); default "all"
+// counts Drafts too. `a` is an optional table alias (e.g. "i").
+function salesInvoiceFilter(mode: string | null, a = ""): string {
+  const p = a ? a + "." : "";
+  if (mode === "final") return `${p}status!='void' AND (COALESCE(${p}books_status,'')!='draft' OR COALESCE(${p}e_invoiced,0)=1)`;
+  return `${p}status!='void'`; // "all" (default): count drafts as sales
+}
 
 // GET /api/analytics/sales/details?clients=csv — the dashboard feed: monthly invoice
 // aggregates + credit notes across the whole mirror, the client list, the FY range and
@@ -16959,11 +16967,13 @@ async function handleSalesDetails(request: Request, env: Env): Promise<Response>
   if (user!.role !== SALES_ANALYTICS_ROLE) return json({ error: "Forbidden" }, 403);
   await ensureArSchema(env);
   const u = new URL(request.url).searchParams;
+  const mode = u.get("drafts") === "final" ? "final" : "all"; // default: count drafts
+  const SALE = salesInvoiceFilter(mode);
   const ic = salesClientsClause(u.get("clients"), "client_id");
   const invRes = await env.DB.prepare(
     `SELECT substr(date,1,7) AS ym, COUNT(*) AS invoices,
             COALESCE(SUM(subtotal),0) AS subtotal, COALESCE(SUM(gst),0) AS gst, COALESCE(SUM(total),0) AS total
-     FROM ar_invoices WHERE ${SALES_REAL_INVOICE} AND COALESCE(date,'')<>''${ic.clause}
+     FROM ar_invoices WHERE ${SALE} AND COALESCE(date,'')<>''${ic.clause}
      GROUP BY ym`
   ).bind(...ic.binds).all();
   const cnRes = await env.DB.prepare(
@@ -16987,7 +16997,7 @@ async function handleSalesDetails(request: Request, env: Env): Promise<Response>
   for (const ym of Object.keys(months)) { const y = +ym.slice(0, 4), m = +ym.slice(5, 7); fys.add(m >= 4 ? y : y - 1); }
   const sync = await env.DB.prepare("SELECT MAX(zoho_synced_at) AS s FROM ar_invoices").first() as { s?: string } | null;
   const nonInr = await env.DB.prepare(
-    `SELECT COUNT(*) AS n FROM ar_invoices WHERE ${SALES_REAL_INVOICE} AND COALESCE(currency_code,'INR')<>'INR'`
+    `SELECT COUNT(*) AS n FROM ar_invoices WHERE ${SALE} AND COALESCE(currency_code,'INR')<>'INR'`
   ).first() as { n?: number } | null;
   // Diagnostic: why invoices may be hidden. Counts of the whole mirror by state, so the
   // screen can explain "only credit notes show" (e.g. every invoice is a non-e-invoiced Draft).
@@ -16996,7 +17006,7 @@ async function handleSalesDetails(request: Request, env: Env): Promise<Response>
             SUM(CASE WHEN status='void' THEN 1 ELSE 0 END) AS void,
             SUM(CASE WHEN LOWER(COALESCE(books_status,''))='draft' THEN 1 ELSE 0 END) AS draft,
             SUM(CASE WHEN LOWER(COALESCE(books_status,''))='draft' AND COALESCE(e_invoiced,0)=1 THEN 1 ELSE 0 END) AS draft_einvoiced,
-            SUM(CASE WHEN (${SALES_REAL_INVOICE}) THEN 1 ELSE 0 END) AS counted
+            SUM(CASE WHEN (${SALE}) THEN 1 ELSE 0 END) AS counted
        FROM ar_invoices`
   ).first() as Record<string, number> | null;
   const byStatusRows = (await env.DB.prepare(
@@ -17010,7 +17020,7 @@ async function handleSalesDetails(request: Request, env: Env): Promise<Response>
     credit_notes: Number(cnCount?.n || 0),
     by_books_status: Object.fromEntries(byStatusRows.map((r) => [r.st, Number(r.n)])),
   };
-  return json({ months, clients, fys: [...fys].sort(), last_synced: sync?.s || null, non_inr: Number(nonInr?.n || 0), basis: "invoice_date", diag });
+  return json({ months, clients, fys: [...fys].sort(), last_synced: sync?.s || null, non_inr: Number(nonInr?.n || 0), basis: "invoice_date", drafts: mode, diag });
 }
 
 // GET /api/analytics/sales/details/breakdown?from=&to=&clients= — per-client totals for
@@ -17027,7 +17037,7 @@ async function handleSalesDetailsBreakdown(request: Request, env: Env): Promise<
     `SELECT i.client_id AS id, COALESCE(c.name,i.client_id) AS name, COUNT(*) AS invoices,
             COALESCE(SUM(i.subtotal),0) AS subtotal, COALESCE(SUM(i.gst),0) AS gst, COALESCE(SUM(i.total),0) AS total
      FROM ar_invoices i LEFT JOIN ar_clients c ON c.client_id=i.client_id
-     WHERE ${SALES_REAL_INVOICE_I} AND i.date>=? AND i.date<=?${ic.clause}
+     WHERE ${salesInvoiceFilter(u.get("drafts"), "i")} AND i.date>=? AND i.date<=?${ic.clause}
      GROUP BY i.client_id ORDER BY SUM(i.total) DESC`
   ).bind(from, to, ...ic.binds).all();
   const cn = await env.DB.prepare(
@@ -17052,7 +17062,7 @@ async function handleSalesDetailsInvoices(request: Request, env: Env): Promise<R
   await ensureArSchema(env);
   const u = new URL(request.url).searchParams;
   const from = u.get("from") || "0000", to = u.get("to") || "9999";
-  const where: string[] = [SALES_REAL_INVOICE_I, "i.date>=?", "i.date<=?"]; const binds: unknown[] = [from, to];
+  const where: string[] = [salesInvoiceFilter(u.get("drafts"), "i"), "i.date>=?", "i.date<=?"]; const binds: unknown[] = [from, to];
   const cid = (u.get("client_id") || "").trim();
   if (cid) { where.push("i.client_id=?"); binds.push(cid); }
   else { const ic = salesClientsClause(u.get("clients"), "i.client_id"); if (ic.clause) { where.push(ic.clause.replace(/^ AND /, "")); binds.push(...ic.binds); } }

@@ -757,8 +757,9 @@ async function _saRetention(body) {
 // years / custom range, with client filter and invoice-number search. Money is
 // RUPEES from the API. Counts by invoice date (stated on screen).
 // ════════════════════════════════════════════════════════════════════════
-const _SD = { view:'month', fy:null, clients:null, allClients:[], basis:'before', q:'',
+const _SD = { view:'month', fy:null, clients:null, allClients:[], basis:'before', q:'', drafts:'all',
   from:'', to:'', open:new Set(), openCl:new Set(), data:null, cache:{}, loading:false };
+function _sdDraftsQS(){ return 'drafts=' + (_SD.drafts || 'all'); }
 const _SD_MON = ['Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec','Jan','Feb','Mar'];
 function _sdCur(){ const d=new Date(Date.now()+5.5*3600*1000); return d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0'); }
 function _sdCal(s,i){ const mm=4+i; return mm<=12?{y:s,m:mm}:{y:s+1,m:mm-12}; }
@@ -782,7 +783,7 @@ async function _sdFetch(){
   _SD.loading=true; _SD.cache={};
   const csv=_sdClientsCsv();
   if(csv==='__none__'){ _SD.data={months:{},clients:_SD.allClients,fys:_SD.data?_SD.data.fys:[],last_synced:_SD.data&&_SD.data.last_synced,non_inr:0}; _SD.loading=false; return; }
-  const r=await api('/analytics/sales/details'+(csv?('?clients='+encodeURIComponent(csv)):''));
+  const r=await api('/analytics/sales/details?'+_sdDraftsQS()+(csv?('&clients='+encodeURIComponent(csv)):''));
   _SD.loading=false;
   if(!r) return;
   _SD.data=r;
@@ -960,7 +961,7 @@ function _sdPaint(main){
         <button class="btn btn-secondary btn-sm" ${dataAct('sdRefresh')}>↻ Refresh</button>
       </div>
     </div>
-    <p style="font-size:12px;color:var(--muted);margin:2px 0 0">Super-admin only · counts by <b>invoice date</b> · ₹ INR · Void excluded, Draft only when e-invoiced.${d.non_inr?(' <b style="color:var(--danger,#b43a2c)">'+d.non_inr+' non-INR invoice(s) present</b>'):''}</p>
+    <p style="font-size:12px;color:var(--muted);margin:2px 0 0">Super-admin only · counts by <b>invoice date</b> · ₹ INR · Void excluded · ${_SD.drafts==='final'?'drafts only when e-invoiced':'drafts included'}.${d.non_inr?(' <b style="color:var(--danger,#b43a2c)">'+d.non_inr+' non-INR invoice(s) present</b>'):''}</p>
     ${_sdDiagBanner(d.diag)}
     <div class="sd-ctrls">
       <div class="sd-f"><label>View</label><div class="sd-tabs" role="tablist">${tab('month','Monthly')}${tab('quarter','Quarterly')}${tab('year','Yearly (FY)')}${tab('custom','Custom')}</div></div>
@@ -970,6 +971,8 @@ function _sdPaint(main){
           :`<select class="sd-sel" ${dataChangeVal('sdSetFy')}>${fys.map(s=>`<option value="${s}" ${s===_SD.fy?'selected':''}>${_sdFyLabel(s)}${s===Math.max.apply(null,d.fys||[s])?' (to date)':''}</option>`).join('')}</select>`}
       </div>
       <div class="sd-f"><label>Clients</label>${clientFilter}</div>
+      <div class="sd-f"><label>Invoices</label>
+        <span class="sd-seg"><button aria-pressed="${_SD.drafts==='all'}" ${dataAct('sdSetDrafts','all')} title="Count every invoice that isn't Void, drafts included">All (incl. draft)</button><button aria-pressed="${_SD.drafts==='final'}" ${dataAct('sdSetDrafts','final')} title="Exclude drafts unless their e-invoice is generated">Non-draft</button></span></div>
       <div class="sd-f"><label>Search invoice</label><input type="search" class="sd-in" placeholder="INV number…" value="${h(_SD.q)}" ${dataInputVal('sdSearch')}></div>
     </div>
     <div class="sd-kpis" id="sd-kpis"></div>
@@ -1065,6 +1068,7 @@ async function sdClearClients(){ _SD.clients=new Set(); _SD.open.clear(); _SD.op
 function sdSetView(v){ _SD.view=v; _SD.open.clear(); _SD.openCl.clear(); _sdRerender(); }
 function sdSetFy(v){ _SD.fy=+v; _SD.open.clear(); _SD.openCl.clear(); _sdRerender(); }
 function sdBasis(b){ _SD.basis=b; _sdRerender(); }
+async function sdSetDrafts(m){ if(_SD.drafts===m)return; _SD.drafts=m; _SD.open.clear(); _SD.openCl.clear(); _SD.cache={}; _SD.data=null; await _sdFetch(); _sdRerender(); }
 function sdFrom(v){ _SD.from=v; _SD.open.clear(); _sdRerender(); }
 function sdTo(v){ _SD.to=v; _SD.open.clear(); _sdRerender(); }
 async function sdAllClients(){ _SD.clients=new Set(_SD.allClients.map(c=>c.id)); _SD.open.clear();_SD.openCl.clear(); await _sdFetch(); _sdRerender(); }
@@ -1073,10 +1077,10 @@ async function sdToggleClient(id){ if(!_SD.clients)_SD.clients=new Set(); if(_SD
 let _sdQT=null;
 function sdSearch(v){ _SD.q=(v||'').trim(); if(_sdQT)clearTimeout(_sdQT);
   _sdQT=setTimeout(async()=>{ if(_SD.q){ const key='s|'+_SD.q; if(_SD.cache[key]===undefined){ _SD.cache[key]=undefined; _sdSearch();
-    const csv=_sdClientsCsv(); const r=await api('/analytics/sales/details/invoices?from=0000&to=9999&q='+encodeURIComponent(_SD.q)+(csv&&csv!=='__none__'?'&clients='+encodeURIComponent(csv):'')); _SD.cache[key]=(r&&r.invoices)||[]; } }
+    const csv=_sdClientsCsv(); const r=await api('/analytics/sales/details/invoices?from=0000&to=9999&'+_sdDraftsQS()+'&q='+encodeURIComponent(_SD.q)+(csv&&csv!=='__none__'?'&clients='+encodeURIComponent(csv):'')); _SD.cache[key]=(r&&r.invoices)||[]; } }
     _sdSearch(); _sdTable(); },300); }
 async function sdRefresh(){ showToast('Refreshing from Zoho Books…'); _SD.data=null; await _sdFetch(); _sdRerender(); }
 async function sdToggleRow(key,from,to){ if(_SD.open.has(key)){_SD.open.delete(key);_sdTable();return;} _SD.open.add(key); _sdTable();
-  const ck='b|'+from+'|'+to; if(_SD.cache[ck]===undefined){ const csv=_sdClientsCsv(); const r=await api('/analytics/sales/details/breakdown?from='+from+'&to='+to+(csv&&csv!=='__none__'?'&clients='+encodeURIComponent(csv):'')); _SD.cache[ck]=(r&&r.clients)||[]; _sdTable(); } }
+  const ck='b|'+from+'|'+to; if(_SD.cache[ck]===undefined){ const csv=_sdClientsCsv(); const r=await api('/analytics/sales/details/breakdown?from='+from+'&to='+to+'&'+_sdDraftsQS()+(csv&&csv!=='__none__'?'&clients='+encodeURIComponent(csv):'')); _SD.cache[ck]=(r&&r.clients)||[]; _sdTable(); } }
 async function sdToggleCl(ck,from,to,cid){ if(_SD.openCl.has(ck)){_SD.openCl.delete(ck);_sdTable();return;} _SD.openCl.add(ck); _sdTable();
-  const ik='i|'+from+'|'+to+'|'+cid; if(_SD.cache[ik]===undefined){ const r=await api('/analytics/sales/details/invoices?from='+from+'&to='+to+'&client_id='+encodeURIComponent(cid)); _SD.cache[ik]=(r&&r.invoices)||[]; _sdTable(); } }
+  const ik='i|'+from+'|'+to+'|'+cid; if(_SD.cache[ik]===undefined){ const r=await api('/analytics/sales/details/invoices?from='+from+'&to='+to+'&'+_sdDraftsQS()+'&client_id='+encodeURIComponent(cid)); _SD.cache[ik]=(r&&r.invoices)||[]; _sdTable(); } }
