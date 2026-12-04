@@ -93,3 +93,16 @@ describe("Super-admin delete", () => {
     expect((await del("/api/integrations/zoho-inventory/delivery-challans/row?id=nope", superTok)).status).toBe(404);
   });
 });
+
+describe("Re-pull details (redetail)", () => {
+  const PATH = "/api/integrations/zoho-inventory/delivery-challans/redetail";
+  it("is super-admin only and resets detail_ok so the next sync re-pulls detail", async () => {
+    await db().prepare("UPDATE zoho_delivery_challans SET detail_ok=1 WHERE zoho_dc_id IN ('dA1','dA2','dS1')").run();
+    expect((await post(PATH, {}, finTok)).status).toBe(403); // finance_admin cannot
+    const r = await post(PATH, {}, superTok);
+    expect(r.status).toBe(200);
+    const body = await r.json() as any; expect(body.ok).toBe(true); expect(body.reset).toBeGreaterThanOrEqual(3);
+    const rows = await db().prepare("SELECT detail_ok FROM zoho_delivery_challans WHERE zoho_dc_id IN ('dA1','dA2','dS1')").all();
+    expect((rows.results as any[]).every((x) => x.detail_ok === 0)).toBe(true);
+  });
+});

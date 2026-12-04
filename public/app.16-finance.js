@@ -1437,6 +1437,7 @@ function _zdcPaint(main) {
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcRefresh')}>Refresh</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcDuplicates')} title="Find DC numbers that map to more than one Zoho challan (duplicates / recreations / stale ghosts of deleted challans)">Duplicates</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('zdcReconcile')} title="Background check: flag challans that were deleted in Zoho (never auto-deletes — a super admin reviews and removes them)">Reconcile</button>
+        ${(APP.user && APP.user.role === 'super_admin') ? `<button class="btn btn-secondary btn-sm" ${dataAct('zdcRedetail')} title="Re-pull every DC's detail from Zoho (recaptures category, ship-to and line detail), then sync">Re-pull details</button>` : ''}
         ${_zdcShownMissing().length ? `<button class="btn btn-secondary btn-sm" ${dataAct('zdcLoadShown')} title="Fetch line/qty/invoice detail now for the challans shown below that aren’t loaded yet">Load detail (${_zdcShownMissing().length})</button>` : ''}
         <button class="btn btn-primary btn-sm" ${dataAct('zdcSync')}>↻ Sync now</button>
       </div>
@@ -1731,6 +1732,16 @@ async function zdcSync() {
   if (!r) return; // api() already showed the error toast
   if (r.status === 'not_configured') { showToast('Zoho is not configured — set the Zoho secrets in Finance Setup first.', 'error'); return; }
   showToast('Sync started — refreshing headers and fetching a batch of details in the background.', 'success');
+  _zdcAutoRefresh();
+}
+// Super-admin: reset detail_ok so every DC re-pulls its detail (recaptures category,
+// ship-to, line detail) on the following sync. Then kick a full sync.
+async function zdcRedetail() {
+  const r = await api('/integrations/zoho-inventory/delivery-challans/redetail', { method: 'POST', body: JSON.stringify({}) });
+  if (!r) return;
+  showToast(`Flagged ${r.reset != null ? r.reset : 'all'} DCs to re-pull detail — starting a full sync. This runs in the background and may take several passes.`, 'success');
+  const s = await api('/integrations/zoho-inventory/delivery-challans/sync', { method: 'POST', body: JSON.stringify({ full: true }) });
+  if (s && s.status === 'not_configured') { showToast('Zoho is not configured.', 'error'); return; }
   _zdcAutoRefresh();
 }
 // Live updates: show the Zoho webhook URL + setup steps so each challan is

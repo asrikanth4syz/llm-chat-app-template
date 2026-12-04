@@ -2445,13 +2445,14 @@ async function zohoDCSyncHeaders(env: Env, fetchImpl: FetchImpl, now: number, r:
   // batch() per WRITE_CHUNK rows is a single subrequest.
   const up = env.DB.prepare(
     `INSERT INTO zoho_delivery_challans
-       (zoho_dc_id,dc_number,dc_date,ym,customer_id,customer_name,invoiced_status,total,currency_code,zoho_modified,synced_at,line_count,qty_count,invoice_numbers,detail_ok)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,0,0,'[]',0)
+       (zoho_dc_id,dc_number,dc_date,ym,customer_id,customer_name,invoiced_status,total,currency_code,zoho_modified,synced_at,line_count,qty_count,invoice_numbers,category,detail_ok)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,0,0,'[]',?,0)
      ON CONFLICT(zoho_dc_id) DO UPDATE SET
        dc_number=excluded.dc_number, dc_date=excluded.dc_date, ym=excluded.ym,
        customer_id=excluded.customer_id, customer_name=excluded.customer_name,
        invoiced_status=excluded.invoiced_status, total=excluded.total,
        currency_code=excluded.currency_code, synced_at=excluded.synced_at,
+       category=COALESCE(NULLIF(excluded.category,''), zoho_delivery_challans.category),
        detail_ok=CASE WHEN COALESCE(zoho_delivery_challans.zoho_modified,'') <> excluded.zoho_modified THEN 0 ELSE zoho_delivery_challans.detail_ok END,
        zoho_modified=excluded.zoho_modified`
   );
@@ -2467,7 +2468,7 @@ async function zohoDCSyncHeaders(env: Env, fetchImpl: FetchImpl, now: number, r:
     const total = Number(hdr.total ?? 0) || 0;
     const currency = String(hdr.currency_code ?? "").trim();
     const modified = String(hdr.last_modified_time ?? hdr.last_modified ?? "").trim();
-    stmts.push(up.bind(id, dcNumber, date, zohoDcYm(date), custId, custName, invStatus, total, currency, modified, stamp));
+    stmts.push(up.bind(id, dcNumber, date, zohoDcYm(date), custId, custName, invStatus, total, currency, modified, stamp, zohoDcCategory(hdr)));
   }
   for (let i = 0; i < stmts.length; i += ZOHO_DC.WRITE_CHUNK) {
     try { await env.DB.batch(stmts.slice(i, i + ZOHO_DC.WRITE_CHUNK)); }
@@ -2929,6 +2930,24 @@ async function handleVerifyZohoDC(request: Request, env: Env): Promise<Response>
       invoiced_status: dc?.invoiced_status ?? null, invoice_numbers: zohoDcInvoiceNumbers(dc, {}) });
   }
   return json({ exists_in_zoho: null, note: "Could not reach Zoho to confirm; try again shortly." });
+}
+
+// POST /api/integrations/zoho-inventory/delivery-challans/redetail — reset detail_ok=0
+// so the next sync re-pulls each DC's detail (recaptures category / ship-to / line
+// detail that an already-synced DC would otherwise keep). Super-admin only; optional
+// { customer, month } scope to bound a large register. After this, run the sync.
+async function handleRedetailZohoDC(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may re-pull DC details." }, 403);
+  await ensureZohoDCTable(env);
+  const b = await request.json().catch(() => ({})) as { customer?: string; month?: string };
+  const where: string[] = ["detail_ok=1"]; const binds: unknown[] = [];
+  if (b.customer) { where.push("customer_id=?"); binds.push(String(b.customer)); }
+  if (b.month) { where.push("ym=?"); binds.push(String(b.month)); }
+  const res = await env.DB.prepare(`UPDATE zoho_delivery_challans SET detail_ok=0 WHERE ${where.join(" AND ")}`).bind(...binds).run();
+  const reset = (res.meta && typeof res.meta.changes === "number") ? res.meta.changes : null;
+  await audit(env, user, "ZOHO_DC_REDETAIL", "integration", "zoho_delivery_challans", undefined, `reset ${reset ?? "?"} DCs for re-sync${b.customer ? " · cust " + b.customer : ""}${b.month ? " · " + b.month : ""}`);
+  return json({ ok: true, reset });
 }
 
 // POST /api/integrations/zoho-inventory/delivery-challans/reconcile — bounded, flag-only
@@ -7735,6 +7754,7 @@ export default {
       if (path==="/api/integrations/zoho-inventory/delivery-challans/duplicates" && method==="GET") return handleZohoDCDuplicates(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/verify" && method==="GET") return handleVerifyZohoDC(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/reconcile" && method==="POST") return handleZohoDCReconcile(request,env,ctx);
+      if (path==="/api/integrations/zoho-inventory/delivery-challans/redetail" && method==="POST") return handleRedetailZohoDC(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/row" && method==="DELETE") return handleDeleteZohoDC(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/detail-now" && method==="POST") return handleZohoDCDetailNow(request,env);
       if (path==="/api/integrations/zoho-inventory/delivery-challans/webhook"        && method==="POST") return handleZohoDCWebhook(request,env,ctx);
