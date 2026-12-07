@@ -18,7 +18,7 @@ import { buildStatement, sendStatement, runReminderPass, REMINDER_RULE_SEED } fr
 import { hashStr } from "../src/index";
 import { recomputeArBalances, resolveEffectiveDue, computeArKpis, _arLedger, indianFYRange } from "../src/index";
 // P3.2 — Payables (AP).
-import { mapBooksBill, mapBooksVendorPayment, runBooksBackfillStep } from "../src/index";
+import { mapBooksBill, mapBooksVendorPayment, runBooksBackfillStep, runInvoiceTaxBackfillStep } from "../src/index";
 // P3.3 — Reconciliation.
 import { runReconciliation } from "../src/index";
 
@@ -4736,6 +4736,57 @@ describe("finance/books — resumable backfill stepper", () => {
     const inv = await db.prepare("SELECT balance, age_bucket FROM ar_invoices WHERE id='bf-i1'").first() as { balance: number; age_bucket: string } | null;
     expect(inv?.balance).toBe(118000);
     expect(typeof inv?.age_bucket).toBe("string");
+  });
+});
+
+describe("finance/books — per-invoice tax-split backfill", () => {
+  it("fills subtotal/gst from invoice detail for invoices missing the split, skipping void and already-split rows", async () => {
+    await ensureArSchema(env);
+    const db = env.DB as D1Database;
+    // Three list-synced invoices: two missing the split (total only), one void (skip).
+    // Plus one that already has a split (skip — not re-fetched).
+    // Far-future dates so these sort first (query is date DESC, bounded batch), regardless
+    // of other invoices this shared test DB already holds.
+    const ins = async (id: string, num: string, sub: number, gst: number, total: number, status: string) =>
+      db.prepare("INSERT OR REPLACE INTO ar_invoices (id,zoho_invoice_id,number,client_id,date,subtotal,gst,total,status,books_status,e_invoiced,currency_code) VALUES (?,?,?,?,?,?,?,?,?,?,?, 'INR')")
+        .bind(id, id, num, "txc", "2099-01-01", sub, gst, total, status, status, 0).run();
+    await ins("TX1", "426-9001", 0, 0, 118000, "sent");   // missing split
+    await ins("TX2", "426-9002", 0, 0, 59000, "sent");    // missing split
+    await ins("TX3", "426-9003", 0, 0, 50000, "void");    // void → skipped
+    await ins("TX4", "426-9004", 40000, 7200, 47200, "sent"); // already split → skipped
+
+    const detail: Record<string, { sub_total: number; tax_total: number; total: number; einvoice_details?: unknown }> = {
+      TX1: { sub_total: 1000, tax_total: 180, total: 1180 },
+      TX2: { sub_total: 500, tax_total: 90, total: 590 },
+    };
+    const seen: string[] = [];
+    const impl = (async (url: string | URL) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.includes("/oauth/v2/token")) return new Response(JSON.stringify({ access_token: "tk", expires_in: 3600 }), { status: 200 });
+      const m = u.match(/\/books\/v3\/invoices\/([^/?]+)/);
+      if (m) { const id = decodeURIComponent(m[1]); seen.push(id); const d = detail[id];
+        return new Response(JSON.stringify({ invoice: d ? { invoice_id: id, ...d } : { invoice_id: id } }), { status: 200 }); }
+      return new Response("{}", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const r = await runInvoiceTaxBackfillStep(booksEnv(), impl);
+    expect(r.status).toBe("ok");
+    expect(r.updated).toBeGreaterThanOrEqual(2);
+    // The two missing-split, non-void invoices were fetched; void + already-split were not.
+    expect(seen).toEqual(expect.arrayContaining(["TX1", "TX2"]));
+    expect(seen).not.toContain("TX3");
+    expect(seen).not.toContain("TX4");
+    const a = await db.prepare("SELECT subtotal,gst,total FROM ar_invoices WHERE id='TX1'").first() as any;
+    expect(a).toMatchObject({ subtotal: 100000, gst: 18000, total: 118000 });
+    const b = await db.prepare("SELECT subtotal,gst FROM ar_invoices WHERE id='TX2'").first() as any;
+    expect(b).toMatchObject({ subtotal: 50000, gst: 9000 });
+    // Void + already-split rows untouched.
+    expect((await db.prepare("SELECT subtotal FROM ar_invoices WHERE id='TX3'").first() as any).subtotal).toBe(0);
+    expect((await db.prepare("SELECT subtotal FROM ar_invoices WHERE id='TX4'").first() as any).subtotal).toBe(40000);
+  });
+  it("returns not_configured without Zoho credentials", async () => {
+    const r = await runInvoiceTaxBackfillStep(env, (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch);
+    expect(r.status).toBe("not_configured");
   });
 });
 

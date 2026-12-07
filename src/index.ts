@@ -4988,6 +4988,65 @@ async function runBooksSync(env: Env, opts: { full?: boolean } = {}, fetchImpl: 
   return r;
 }
 
+// ── Per-invoice tax-split backfill ─────────────────────────────────────
+// The Books invoice LIST endpoint returns `total` but not `sub_total`/`tax_total`,
+// so mirrored ar_invoices.subtotal/gst are 0 for list-synced invoices even though
+// `total` is right. The single-invoice GET *does* carry the split. This resumable
+// step fetches detail for a bounded batch of invoices whose split is still missing
+// and fills subtotal/gst (and refreshes e_invoiced, which detail also carries).
+const INV_TAX_BACKFILL_BATCH = 40;
+type TaxBackfillResult = { status: string; updated: number; remaining: number; scanned: number; errors: string[] };
+// GET /books/v3/invoices/{id} → the full invoice object (or null on 404).
+async function booksFetchInvoiceDetail(env: Env, token: string, invoiceId: string, fetchImpl: FetchImpl): Promise<Record<string, unknown> | null> {
+  const qs = new URLSearchParams({ organization_id: env.ZOHO_BOOKS_ORG_ID || "" });
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchImpl(`https://www.zohoapis.${zohoDc(env)}/books/v3/invoices/${encodeURIComponent(invoiceId)}?${qs.toString()}`, { headers: { "Authorization": `Zoho-oauthtoken ${token}` } });
+    if (res.status === 429 || res.status >= 500) {
+      if (attempt >= ZOHO_SYNC.MAX_RETRIES) throw new Error(`invoice ${invoiceId}: HTTP ${res.status} after ${attempt} retries`);
+      const ra = parseInt(res.headers.get("Retry-After") || "", 10);
+      await _zSleep(Number.isFinite(ra) ? ra * 1000 : Math.min(ZOHO_SYNC.RETRY_CAP_MS, ZOHO_SYNC.RETRY_BASE_MS * 2 ** attempt));
+      continue;
+    }
+    if (res.status === 401) throw new ZohoAuthError(`401 on invoice ${invoiceId}`);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`invoice ${invoiceId}: HTTP ${res.status}`);
+    const data = await res.json().catch(() => ({})) as Record<string, unknown>;
+    return (data.invoice as Record<string, unknown>) || null;
+  }
+}
+async function runInvoiceTaxBackfillStep(env: Env, fetchImpl: FetchImpl = fetch): Promise<TaxBackfillResult> {
+  const out: TaxBackfillResult = { status: "ok", updated: 0, remaining: 0, scanned: 0, errors: [] };
+  if (!env.ZOHO_BOOKS_ORG_ID || !(await zohoConfigured(env))) { out.status = "not_configured"; return out; }
+  await ensureArSchema(env);
+  // Sales invoices with a total but no captured split yet (newest first), excluding Void.
+  const MISSING = "COALESCE(subtotal,0)=0 AND COALESCE(total,0)<>0 AND COALESCE(status,'')!='void' AND COALESCE(zoho_invoice_id,'')<>''";
+  const cand = (await env.DB.prepare(
+    `SELECT zoho_invoice_id AS id FROM ar_invoices WHERE ${MISSING} ORDER BY date DESC LIMIT ?`
+  ).bind(INV_TAX_BACKFILL_BATCH).all()).results as Array<{ id: string }>;
+  out.scanned = cand.length;
+  if (cand.length) {
+    let token: string;
+    try { token = await zohoGetToken(env, fetchImpl); } catch (e) { out.status = "error"; out.errors.push(`auth: ${String(e)}`); return out; }
+    const stmts: D1PreparedStatement[] = [];
+    for (const c of cand) {
+      try {
+        const z = await booksFetchInvoiceDetail(env, token, c.id, fetchImpl);
+        if (!z) continue;
+        const sub = toPaise(z.sub_total as string | number), gst = toPaise(z.tax_total as string | number);
+        const sets: string[] = []; const binds: unknown[] = [];
+        if (sub || gst) { sets.push("subtotal=?", "gst=?"); binds.push(sub, gst); out.updated++; }
+        sets.push("e_invoiced=?"); binds.push(booksEinvoiceDone(z) ? 1 : 0);
+        binds.push(c.id);
+        stmts.push(env.DB.prepare(`UPDATE ar_invoices SET ${sets.join(",")} WHERE zoho_invoice_id=?`).bind(...binds));
+      } catch (e) { out.errors.push(`${c.id}: ${String(e)}`); if (e instanceof ZohoAuthError) { out.status = "error"; break; } }
+    }
+    if (stmts.length) await _d1Batch(env, stmts);
+  }
+  const rem = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ar_invoices WHERE ${MISSING}`).first() as { n?: number } | null;
+  out.remaining = Number(rem?.n || 0);
+  return out;
+}
+
 // ── Resumable initial backfill ─────────────────────────────────────────
 // A first-time backfill of thousands of records can exceed a single Worker's
 // CPU/wall-time budget even with batched writes. This processes a BOUNDED number
@@ -5495,6 +5554,7 @@ export { seedReminderRules, buildStatement, sendStatement, runReminderPass, REMI
 export { booksFetch, upsertMirror, mapBooksContact, mapBooksInvoice, mapBooksPayment,
          mapBooksCreditNote, runBooksSync, recomputeArBalances, hashStr };
 export { mapBooksBill, mapBooksVendorPayment, recomputeApBalances, runReconciliation, runBooksBackfillStep, mapBooksVendorContact, isVendorContact };
+export { runInvoiceTaxBackfillStep, booksFetchInvoiceDetail };
 export { currentFY, dcClassForCategory, allocateDCSeriesNumber, migrateSeedDCSeries };
 // Phase 3 Finance foundations (Slice 1, Group 1) — pure, unit-tested in isolation.
 export { istToday, daysBetweenIST, overdueDays, toPaise, fromPaise, formatMoney,
@@ -7861,6 +7921,7 @@ export default {
       if (path==="/api/finance/zoho/use-secret"     && method==="POST") return handleZohoUseSecret(request,env);
       if (path==="/api/finance/zoho/test"           && method==="GET")  return handleZohoTest(request,env);
       if (path==="/api/finance/books/resync"        && method==="POST") return handleBooksResync(request,env);
+      if (path==="/api/finance/books/backfill-tax"  && method==="POST") return handleBooksTaxBackfill(request,env);
       if (path==="/api/finance/books/counts"        && method==="GET")  return handleBooksCounts(request,env);
       if (path==="/api/finance/books/prune"         && method==="POST") return handleBooksPrune(request,env);
       if (path==="/api/finance/books/find"          && method==="GET")  return handleBooksFind(request,env);
@@ -18075,6 +18136,16 @@ async function handleBooksSync(request: Request, env: Env): Promise<Response> {
   await setConfig(env, "books_last_sync_error", stored, user!.sub);
   await setConfig(env, "books_last_sync_error_at", failed ? new Date().toISOString() : "", user!.sub);
   return json({ ...result, hint: failed ? _booksSyncHint(stored) : "" });
+}
+
+// POST /api/finance/books/backfill-tax — fetch one bounded batch of invoice details
+// to fill the subtotal/GST split the LIST sync can't provide. The SPA calls it in a
+// loop until `remaining` is 0. Finance/super only.
+async function handleBooksTaxBackfill(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (!FIN_FULL_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  const result = await runInvoiceTaxBackfillStep(env);
+  return json(result);
 }
 
 // Nightly Books delta, driven by the BOOKS_SYNC_CRON tick. Keeps the finance mirror

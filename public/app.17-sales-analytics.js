@@ -987,6 +987,7 @@ function _sdPaint(main){
       <h2 style="margin:0">Sales <span style="font-size:12px;font-weight:500;color:var(--muted)">· from Zoho Books</span></h2>
       <div style="display:flex;gap:8px;align-items:center">
         <span style="font-size:12px;color:var(--muted)" id="sd-sync">${d.last_synced?('Synced '+h(String(d.last_synced).replace('T',' ').slice(0,16))):'Not synced yet'}</span>
+        <button class="btn btn-secondary btn-sm" ${dataAct('sdBackfillTax')} title="Fetch each invoice's exact taxable value and GST from Zoho — fills the Before-tax / GST split the list sync can't provide. Safe to run anytime; resumes where it left off.">⟳ Fill tax split</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('sdRefresh')}>↻ Refresh</button>
       </div>
     </div>
@@ -1153,6 +1154,21 @@ function sdSearch(v){ _SD.q=(v||'').trim(); if(_sdQT)clearTimeout(_sdQT);
     const csv=_sdClientsCsv(); const r=await api('/analytics/sales/details/invoices?from=0000&to=9999&'+_sdDraftsQS()+'&q='+encodeURIComponent(_SD.q)+(csv&&csv!=='__none__'?'&clients='+encodeURIComponent(csv):'')); _SD.cache[key]=(r&&r.invoices)||[]; } }
     _sdSearch(); _sdTable(); },300); }
 async function sdRefresh(){ showToast('Refreshing from Zoho Books…'); _SD.data=null; await _sdFetch(); _sdRerender(); }
+// Loop the server-side stepper (40 invoices/call) until the tax split is filled.
+async function sdBackfillTax(){
+  showToast('Fetching tax split from Zoho…'); let total=0;
+  for(let i=0;i<300;i++){
+    const r=await api('/finance/books/backfill-tax',{method:'POST',body:'{}'});
+    if(!r) return; // api() already surfaced the error
+    if(r.status==='not_configured'){ showToast('Zoho Books is not connected'); return; }
+    total+=r.updated||0;
+    if(r.status==='error'){ showToast('Stopped after '+total+' — '+((r.errors&&r.errors[0])||'error')); break; }
+    if((r.scanned||0)===0 || (r.remaining||0)<=0) break;
+    showToast('Tax split… '+total+' filled, '+r.remaining+' to go');
+  }
+  showToast('Tax split filled for '+total+' invoice(s)');
+  _SD.data=null; await _sdFetch(); _sdRerender();
+}
 async function sdToggleRow(key,from,to){ if(_SD.open.has(key)){_SD.open.delete(key);_sdTable();return;} _SD.open.add(key); _sdTable();
   const ck='b|'+from+'|'+to; if(_SD.cache[ck]===undefined){ const csv=_sdClientsCsv(); const r=await api('/analytics/sales/details/breakdown?from='+from+'&to='+to+'&'+_sdDraftsQS()+(csv&&csv!=='__none__'?'&clients='+encodeURIComponent(csv):'')); _SD.cache[ck]=(r&&r.clients)||[]; _sdTable(); } }
 async function sdToggleCl(ck,from,to,cid){ if(_SD.openCl.has(ck)){_SD.openCl.delete(ck);_sdTable();return;} _SD.openCl.add(ck); _sdTable();
