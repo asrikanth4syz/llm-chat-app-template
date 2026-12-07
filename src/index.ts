@@ -7829,6 +7829,7 @@ export default {
       if (path==="/api/analytics/sales/details" && method==="GET") return handleSalesDetails(request,env);
       if (path==="/api/analytics/sales/details/breakdown" && method==="GET") return handleSalesDetailsBreakdown(request,env);
       if (path==="/api/analytics/sales/details/invoices" && method==="GET") return handleSalesDetailsInvoices(request,env);
+      if (path==="/api/analytics/sales/gifting-config" && (method==="GET"||method==="POST")) return handleSalesGiftingConfig(request,env);
       if (path==="/api/analytics/sales/matrix" && method==="GET") return handleSalesMatrix(request,env);
       if (path==="/api/analytics/sales/waterfall" && method==="GET") return handleSalesWaterfall(request,env);
       if (path==="/api/analytics/sales/health" && method==="GET") return handleSalesHealth(request,env);
@@ -16944,10 +16945,19 @@ async function handleSalesOverview(request: Request, env: Env): Promise<Response
 // mirror (ar_invoices / ar_credit_notes), never orders or DCs. Money is returned in
 // RUPEES (paise/100). "Real" sales exclude Void and Draft (a Draft is counted only once
 // the e-invoice field exists; until then all Drafts are excluded, per the PRD fallback).
-function salesClientsClause(csv: string | null, col: string): { clause: string; binds: string[] } {
-  const ids = (csv || "").split(",").map((s) => s.trim()).filter(Boolean);
-  if (!ids.length) return { clause: "", binds: [] };
-  return { clause: ` AND ${col} IN (${ids.map(() => "?").join(",")})`, binds: ids };
+// Build a "col IN (...)" filter from the ?clients= CSV. The ids come from our own
+// ar_clients / Zoho mirror and are validated to a strict id charset, then inlined
+// rather than bound: D1 caps bound parameters per query (~100), so the Sales client
+// multi-select (hundreds of clients, where deselecting a few sends an ~all-but-N list)
+// would otherwise overflow the cap and 500. The charset forbids quotes/semicolons/
+// whitespace, so inlining is injection-safe; any token that fails it is dropped.
+// '' = no filter (all); a filter requested with no valid id matches none (1=0).
+function salesClientsClause(csv: string | null, col: string): string {
+  const raw = (csv || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!raw.length) return "";
+  const ids = raw.filter((s) => /^[A-Za-z0-9._:-]+$/.test(s));
+  if (!ids.length) return " AND 1=0";
+  return ` AND ${col} IN (${ids.map((id) => `'${id}'`).join(",")})`;
 }
 const _rup = (p: unknown) => Math.round(Number(p || 0) / 100);
 // Which invoices count as a sale, by the screen's "Invoices" filter. Void is always
@@ -16959,6 +16969,49 @@ function salesInvoiceFilter(mode: string | null, a = ""): string {
   return `${p}status!='void'`; // "all" (default): count drafts as sales
 }
 
+// Gifting-sales classification. An invoice is "gifting" when, for the Indian FY its
+// date falls in (Apr–Mar), its number starts with that FY's configured prefix. The
+// prefix changes year-on-year (e.g. FY2026 → "426G-"), so the map is FY start year →
+// prefix, stored in app_settings and editable by super-admin.
+const GIFTING_SETTING_KEY = "sales_gifting_prefixes";
+const DEFAULT_GIFTING_PREFIXES: Record<string, string> = { "2026": "426G-" };
+const GIFT_PREFIX_RE = /^[A-Za-z0-9/-]{1,24}$/; // no LIKE wildcards (% _) or quotes → safe to inline
+function sanitizeGiftingPrefixes(o: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (o && typeof o === "object") {
+    for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+      if (/^\d{4}$/.test(k) && typeof v === "string" && GIFT_PREFIX_RE.test(v.trim())) out[k] = v.trim();
+    }
+  }
+  return out;
+}
+async function getGiftingPrefixes(env: Env): Promise<Record<string, string>> {
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)").run();
+    const row = await env.DB.prepare("SELECT value FROM app_settings WHERE key=?").bind(GIFTING_SETTING_KEY).first() as { value?: string } | null;
+    if (row?.value) { const parsed = sanitizeGiftingPrefixes(JSON.parse(row.value)); if (Object.keys(parsed).length) return parsed; }
+  } catch { /* fall back to default below */ }
+  return { ...DEFAULT_GIFTING_PREFIXES };
+}
+// OR of "(date in FY range AND number LIKE 'prefix%')" over the configured prefixes.
+// Prefixes are validated to GIFT_PREFIX_RE, so inlining them is injection-safe. "" = none.
+function giftingOrClause(prefixes: Record<string, string>, a = ""): string {
+  const p = a ? a + "." : "";
+  const parts = Object.entries(prefixes).map(([fy, pre]) => {
+    const y = Number(fy);
+    return `(${p}date>='${y}-04-01' AND ${p}date<='${y + 1}-03-31' AND ${p}number LIKE '${pre}%')`;
+  });
+  return parts.length ? "(" + parts.join(" OR ") + ")" : "";
+}
+// Segment filter for the All Sales / Gifting Sales tabs. "gifting" keeps only gifting
+// invoices; "regular" excludes them; anything else (default "all") adds no filter.
+function salesSegmentClause(segment: string | null, prefixes: Record<string, string>, a = ""): string {
+  const or = giftingOrClause(prefixes, a);
+  if (segment === "gifting") return or ? ` AND ${or}` : " AND 1=0";
+  if (segment === "regular") return or ? ` AND NOT ${or}` : "";
+  return "";
+}
+
 // GET /api/analytics/sales/details?clients=csv — the dashboard feed: monthly invoice
 // aggregates + credit notes across the whole mirror, the client list, the FY range and
 // last-synced. The client rolls these up into month / quarter / FY / custom and YoY.
@@ -16968,18 +17021,30 @@ async function handleSalesDetails(request: Request, env: Env): Promise<Response>
   await ensureArSchema(env);
   const u = new URL(request.url).searchParams;
   const mode = u.get("drafts") === "final" ? "final" : "all"; // default: count drafts
+  const seg = u.get("segment"); // all | gifting | regular
+  const prefixes = await getGiftingPrefixes(env);
   const SALE = salesInvoiceFilter(mode);
   const ic = salesClientsClause(u.get("clients"), "client_id");
+  const segInv = salesSegmentClause(seg, prefixes); // on ar_invoices (unaliased)
   const invRes = await env.DB.prepare(
     `SELECT substr(date,1,7) AS ym, COUNT(*) AS invoices,
             COALESCE(SUM(subtotal),0) AS subtotal, COALESCE(SUM(gst),0) AS gst, COALESCE(SUM(total),0) AS total
-     FROM ar_invoices WHERE ${SALE} AND COALESCE(date,'')<>''${ic.clause}
+     FROM ar_invoices WHERE ${SALE} AND COALESCE(date,'')<>''${ic}${segInv}
      GROUP BY ym`
-  ).bind(...ic.binds).all();
-  const cnRes = await env.DB.prepare(
-    `SELECT substr(date,1,7) AS ym, COALESCE(SUM(amount),0) AS cn
-     FROM ar_credit_notes WHERE COALESCE(date,'')<>''${ic.clause} GROUP BY ym`
-  ).bind(...ic.binds).all();
+  ).all();
+  // Credit notes: in a segmented view, classify a credit note by its linked invoice so
+  // gifting/regular net off the right sales. Notes with no linked invoice show only in "all".
+  const cnRes = (seg === "gifting" || seg === "regular")
+    ? await env.DB.prepare(
+        `SELECT substr(cn.date,1,7) AS ym, COALESCE(SUM(cn.amount),0) AS cn
+         FROM ar_credit_notes cn JOIN ar_invoices i ON i.id=cn.invoice_id
+         WHERE COALESCE(cn.date,'')<>''${salesClientsClause(u.get("clients"), "cn.client_id")}${salesSegmentClause(seg, prefixes, "i")}
+         GROUP BY ym`
+      ).all()
+    : await env.DB.prepare(
+        `SELECT substr(date,1,7) AS ym, COALESCE(SUM(amount),0) AS cn
+         FROM ar_credit_notes WHERE COALESCE(date,'')<>''${ic} GROUP BY ym`
+      ).all();
   const months: Record<string, { invoices: number; subtotal: number; gst: number; total: number; credit_notes: number }> = {};
   for (const r of invRes.results as Array<Record<string, unknown>>) {
     const ym = String(r.ym);
@@ -17020,7 +17085,8 @@ async function handleSalesDetails(request: Request, env: Env): Promise<Response>
     credit_notes: Number(cnCount?.n || 0),
     by_books_status: Object.fromEntries(byStatusRows.map((r) => [r.st, Number(r.n)])),
   };
-  return json({ months, clients, fys: [...fys].sort(), last_synced: sync?.s || null, non_inr: Number(nonInr?.n || 0), basis: "invoice_date", drafts: mode, diag });
+  const segment = seg === "gifting" ? "gifting" : (seg === "regular" ? "regular" : "all");
+  return json({ months, clients, fys: [...fys].sort(), last_synced: sync?.s || null, non_inr: Number(nonInr?.n || 0), basis: "invoice_date", drafts: mode, segment, gifting_prefixes: prefixes, diag });
 }
 
 // GET /api/analytics/sales/details/breakdown?from=&to=&clients= — per-client totals for
@@ -17031,19 +17097,28 @@ async function handleSalesDetailsBreakdown(request: Request, env: Env): Promise<
   await ensureArSchema(env);
   const u = new URL(request.url).searchParams;
   const from = u.get("from") || "0000", to = u.get("to") || "9999";
+  const seg = u.get("segment");
+  const prefixes = await getGiftingPrefixes(env);
   const ic = salesClientsClause(u.get("clients"), "i.client_id");
   const icc = salesClientsClause(u.get("clients"), "client_id");
   const inv = await env.DB.prepare(
     `SELECT i.client_id AS id, COALESCE(c.name,i.client_id) AS name, COUNT(*) AS invoices,
             COALESCE(SUM(i.subtotal),0) AS subtotal, COALESCE(SUM(i.gst),0) AS gst, COALESCE(SUM(i.total),0) AS total
      FROM ar_invoices i LEFT JOIN ar_clients c ON c.client_id=i.client_id
-     WHERE ${salesInvoiceFilter(u.get("drafts"), "i")} AND i.date>=? AND i.date<=?${ic.clause}
+     WHERE ${salesInvoiceFilter(u.get("drafts"), "i")} AND i.date>=? AND i.date<=?${ic}${salesSegmentClause(seg, prefixes, "i")}
      GROUP BY i.client_id ORDER BY SUM(i.total) DESC`
-  ).bind(from, to, ...ic.binds).all();
-  const cn = await env.DB.prepare(
-    `SELECT client_id AS id, COALESCE(SUM(amount),0) AS cn FROM ar_credit_notes
-     WHERE date>=? AND date<=?${icc.clause} GROUP BY client_id`
-  ).bind(from, to, ...icc.binds).all();
+  ).bind(from, to).all();
+  const cn = (seg === "gifting" || seg === "regular")
+    ? await env.DB.prepare(
+        `SELECT cn.client_id AS id, COALESCE(SUM(cn.amount),0) AS cn FROM ar_credit_notes cn
+         JOIN ar_invoices i ON i.id=cn.invoice_id
+         WHERE cn.date>=? AND cn.date<=?${salesClientsClause(u.get("clients"), "cn.client_id")}${salesSegmentClause(seg, prefixes, "i")}
+         GROUP BY cn.client_id`
+      ).bind(from, to).all()
+    : await env.DB.prepare(
+        `SELECT client_id AS id, COALESCE(SUM(amount),0) AS cn FROM ar_credit_notes
+         WHERE date>=? AND date<=?${icc} GROUP BY client_id`
+      ).bind(from, to).all();
   const cnMap: Record<string, number> = {};
   for (const r of cn.results as Array<Record<string, unknown>>) cnMap[String(r.id)] = _rup(r.cn);
   const rows = (inv.results as Array<Record<string, unknown>>).map((r) => ({
@@ -17065,9 +17140,11 @@ async function handleSalesDetailsInvoices(request: Request, env: Env): Promise<R
   const where: string[] = [salesInvoiceFilter(u.get("drafts"), "i"), "i.date>=?", "i.date<=?"]; const binds: unknown[] = [from, to];
   const cid = (u.get("client_id") || "").trim();
   if (cid) { where.push("i.client_id=?"); binds.push(cid); }
-  else { const ic = salesClientsClause(u.get("clients"), "i.client_id"); if (ic.clause) { where.push(ic.clause.replace(/^ AND /, "")); binds.push(...ic.binds); } }
+  else { const ic = salesClientsClause(u.get("clients"), "i.client_id"); if (ic) where.push(ic.replace(/^ AND /, "")); }
   const q = (u.get("q") || "").trim();
   if (q) { where.push("LOWER(i.number) LIKE ?"); binds.push("%" + q.toLowerCase() + "%"); }
+  const seg = salesSegmentClause(u.get("segment"), await getGiftingPrefixes(env), "i");
+  if (seg) where.push(seg.replace(/^ AND /, ""));
   const res = await env.DB.prepare(
     `SELECT i.number, i.date, i.client_id, COALESCE(c.name,i.client_id) AS client_name,
             COALESCE(i.subtotal,0) AS subtotal, COALESCE(i.gst,0) AS gst, COALESCE(i.total,0) AS total,
@@ -17080,6 +17157,22 @@ async function handleSalesDetailsInvoices(request: Request, env: Env): Promise<R
     subtotal: _rup(r.subtotal), gst: _rup(r.gst), total: _rup(r.total), status: r.status,
   }));
   return json({ invoices: rows });
+}
+
+// GET/POST /api/analytics/sales/gifting-config — the FY→invoice-number-prefix map that
+// classifies "Gifting Sales". Super-admin only. POST body: { prefixes: { "2026": "426G-" } }.
+async function handleSalesGiftingConfig(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== SALES_ANALYTICS_ROLE) return json({ error: "Forbidden" }, 403);
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)").run();
+  if (request.method === "POST") {
+    const body = await request.json().catch(() => ({})) as { prefixes?: unknown };
+    const clean = sanitizeGiftingPrefixes(body.prefixes);
+    await env.DB.prepare("INSERT INTO app_settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(GIFTING_SETTING_KEY, JSON.stringify(clean)).run();
+    return json({ ok: true, prefixes: clean });
+  }
+  return json({ prefixes: await getGiftingPrefixes(env), default: DEFAULT_GIFTING_PREFIXES });
 }
 
 // GET /api/analytics/sales/matrix?months=N — client × month revenue grid (super-admin).

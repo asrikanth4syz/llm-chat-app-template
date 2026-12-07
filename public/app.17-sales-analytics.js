@@ -757,9 +757,9 @@ async function _saRetention(body) {
 // years / custom range, with client filter and invoice-number search. Money is
 // RUPEES from the API. Counts by invoice date (stated on screen).
 // ════════════════════════════════════════════════════════════════════════
-const _SD = { view:'month', fy:null, clients:null, allClients:[], basis:'before', q:'', drafts:'all',
-  from:'', to:'', open:new Set(), openCl:new Set(), data:null, cache:{}, loading:false };
-function _sdDraftsQS(){ return 'drafts=' + (_SD.drafts || 'all'); }
+const _SD = { view:'month', fy:null, clients:null, allClients:[], basis:'before', q:'', drafts:'all', segment:'all',
+  from:'', to:'', open:new Set(), openCl:new Set(), data:null, cache:{}, loading:false, giftPrefixes:null };
+function _sdDraftsQS(){ return 'drafts=' + (_SD.drafts || 'all') + '&segment=' + (_SD.segment || 'all'); }
 const _SD_MON = ['Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec','Jan','Feb','Mar'];
 function _sdCur(){ const d=new Date(Date.now()+5.5*3600*1000); return d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0'); }
 function _sdCal(s,i){ const mm=4+i; return mm<=12?{y:s,m:mm}:{y:s+1,m:mm-12}; }
@@ -787,6 +787,7 @@ async function _sdFetch(){
   _SD.loading=false;
   if(!r) return;
   _SD.data=r;
+  if(r.gifting_prefixes) _SD.giftPrefixes=r.gifting_prefixes;
   if(!_SD.allClients.length) _SD.allClients=r.clients||[];
   if(!_SD.clients) _SD.clients=new Set((r.clients||[]).map(c=>c.id));
   if(_SD.fy===null){ const f=(r.fys||[]); _SD.fy=f.length?f[f.length-1]:(+_sdCur().slice(0,4)); }
@@ -860,7 +861,11 @@ function _sdChartSvg(){
 }
 
 function _sdEnsureCss(){ if(document.getElementById('sd-css'))return; var _st=document.createElement('style'); _st.id='sd-css'; _st.textContent=`
-.sd-wrap{--prev:#c08a2e}
+/* Map the names this screen uses onto the app's real theme tokens, so the teal
+   accent, muted text and subtle fills resolve in BOTH light and dark themes
+   (previously --accent/--muted/--bg-subtle were undefined → selected toggles,
+   links and muted text rendered with no colour). */
+.sd-wrap{--prev:#c08a2e;--accent:var(--primary,#0d9488);--muted:var(--text-muted,#64748b);--bg-subtle:color-mix(in srgb,var(--text,#0f172a) 7%,transparent)}
 .sd-ctrls{display:flex;gap:10px 14px;flex-wrap:wrap;align-items:flex-end;margin:10px 0}
 .sd-f{display:flex;flex-direction:column;gap:4px}
 .sd-f label{font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
@@ -887,9 +892,11 @@ function _sdEnsureCss(){ if(document.getElementById('sd-css'))return; var _st=do
 .sd-kpi{background:var(--surface,#fff);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
 .sd-kpi .l{font-size:11px;font-weight:600;color:var(--muted)} .sd-kpi .v{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
 .sd-kpi .s{font-size:12px;color:var(--muted)}
-.sd-seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
-.sd-seg button{font:inherit;font-size:12px;font-weight:600;padding:5px 10px;border:0;background:var(--surface,#fff);color:var(--muted);cursor:pointer}
-.sd-seg button[aria-pressed=true]{background:var(--accent);color:#fff}
+.sd-seg{display:inline-flex;border:1px solid var(--border);border-radius:9px;overflow:hidden;background:var(--bg-subtle)}
+.sd-seg button{font:inherit;font-size:12px;font-weight:600;padding:7px 14px;border:0;background:transparent;color:var(--muted);cursor:pointer;transition:background .12s,color .12s}
+.sd-seg button+button{border-left:1px solid var(--border)}
+.sd-seg button:hover:not([aria-pressed=true]){color:var(--text)}
+.sd-seg button[aria-pressed=true]{background:var(--accent);color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25)}
 .sd-tbl{width:100%;border-collapse:collapse;min-width:640px;font-size:13px}
 .sd-tbl th,.sd-tbl td{padding:8px 11px;text-align:right;white-space:nowrap}
 .sd-tbl th:first-child,.sd-tbl td:first-child{text-align:left}
@@ -924,6 +931,22 @@ function _sdEnsureCss(){ if(document.getElementById('sd-css'))return; var _st=do
 .sd-msbtn{height:38px}
 .sd-legend{font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
 .sd-swatch{display:inline-block;width:10px;height:10px;border-radius:2px}
+/* Primary All-Sales / Gifting-Sales segment tabs + rules */
+.sd-segbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:12px 0 2px;border-bottom:2px solid var(--border)}
+.sd-ptabs{display:inline-flex;gap:4px}
+.sd-ptab{font:inherit;font-size:14px;font-weight:700;padding:9px 16px;border:0;border-bottom:3px solid transparent;margin-bottom:-2px;background:transparent;color:var(--muted);cursor:pointer}
+.sd-ptab:hover{color:var(--text)}
+.sd-ptab[aria-selected=true]{color:var(--accent);border-bottom-color:var(--accent)}
+.sd-cfg{font:inherit;font-size:12px;font-weight:600;padding:5px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--muted);cursor:pointer}
+.sd-cfg:hover{color:var(--text);border-color:var(--border-mid,var(--border))}
+.sd-giftnote{font-size:12.5px;color:var(--text);background:var(--bg-subtle);border:1px solid var(--border);border-radius:9px;padding:7px 11px;margin:8px 0 0}
+.sd-linkbtn{font:inherit;font-size:12.5px;font-weight:600;border:0;background:transparent;color:var(--accent);text-decoration:underline;cursor:pointer;padding:0}
+.sd-gc{min-width:min(460px,86vw)}
+.sd-gcrow{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.sd-gcrow .sd-gcfy{width:150px}
+.sd-gcrow .sd-gcpre{flex:1;min-width:0}
+.sd-gcrow input{font:inherit;font-size:13px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text)}
+.sd-gcdel{font:inherit;font-size:14px;line-height:1;width:34px;height:34px;flex:0 0 34px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--danger);cursor:pointer}
 `; document.head.appendChild(_st); }
 
 // Explains why invoice sales may be hidden (the recurring "only credit notes" case):
@@ -968,6 +991,14 @@ function _sdPaint(main){
       </div>
     </div>
     <p style="font-size:12px;color:var(--muted);margin:2px 0 0">Super-admin only · counts by <b>invoice date</b> · ₹ INR · Void excluded · ${_SD.drafts==='final'?'drafts only when e-invoiced':'drafts included'}.${d.non_inr?(' <b style="color:var(--danger,#b43a2c)">'+d.non_inr+' non-INR invoice(s) present</b>'):''}</p>
+    <div class="sd-segbar">
+      <div class="sd-ptabs" role="tablist">
+        <button class="sd-ptab" role="tab" aria-selected="${_SD.segment==='all'}" ${dataAct('sdSetSegment','all')}>All Sales</button>
+        <button class="sd-ptab" role="tab" aria-selected="${_SD.segment==='gifting'}" ${dataAct('sdSetSegment','gifting')}>🎁 Gifting Sales</button>
+      </div>
+      <button class="sd-cfg" ${dataAct('sdGiftConfig')} title="Set which invoice-number prefixes count as gifting, per financial year">⚙ Gifting rules</button>
+    </div>
+    ${_SD.segment==='gifting'?`<p class="sd-giftnote">Gifting = invoices numbered ${_sdGiftRulesHtml()||'<b>(no rules set — add one)</b>'}. <button class="sd-linkbtn" ${dataAct('sdGiftConfig')}>Edit</button></p>`:''}
     ${_sdDiagBanner(d.diag)}
     <div class="sd-ctrls">
       <div class="sd-f"><label>View</label><div class="sd-tabs" role="tablist">${tab('month','Monthly')}${tab('quarter','Quarterly')}${tab('year','Yearly (FY)')}${tab('custom','Custom')}</div></div>
@@ -978,7 +1009,7 @@ function _sdPaint(main){
       </div>
       <div class="sd-f"><label>Clients</label>${clientFilter}</div>
       <div class="sd-f"><label>Invoices</label>
-        <span class="sd-seg"><button aria-pressed="${_SD.drafts==='all'}" ${dataAct('sdSetDrafts','all')} title="Count every invoice that isn't Void, drafts included">All (incl. draft)</button><button aria-pressed="${_SD.drafts==='final'}" ${dataAct('sdSetDrafts','final')} title="Exclude drafts unless their e-invoice is generated">Non-draft</button></span></div>
+        <span class="sd-seg"><button aria-pressed="${_SD.drafts==='all'}" ${dataAct('sdSetDrafts','all')} title="Count every invoice that isn't Void, drafts included">All (incl. drafts)</button><button aria-pressed="${_SD.drafts==='final'}" ${dataAct('sdSetDrafts','final')} title="Exclude drafts unless their e-invoice is generated">Exclude drafts</button></span></div>
       <div class="sd-f"><label>Search invoice</label><input type="search" class="sd-in" placeholder="INV number…" value="${h(_SD.q)}" ${dataInputVal('sdSearch')}></div>
     </div>
     <div class="sd-kpis" id="sd-kpis"></div>
@@ -1079,6 +1110,38 @@ function sdSetView(v){ _SD.view=v; _SD.open.clear(); _SD.openCl.clear(); _sdRere
 function sdSetFy(v){ _SD.fy=+v; _SD.open.clear(); _SD.openCl.clear(); _sdRerender(); }
 function sdBasis(b){ _SD.basis=b; _sdRerender(); }
 async function sdSetDrafts(m){ if(_SD.drafts===m)return; _SD.drafts=m; _SD.open.clear(); _SD.openCl.clear(); _SD.cache={}; _SD.data=null; await _sdFetch(); _sdRerender(); }
+async function sdSetSegment(s){ if(_SD.segment===s)return; _SD.segment=s; _SD.open.clear(); _SD.openCl.clear(); _SD.cache={}; _SD.data=null; await _sdFetch(); _sdRerender(); }
+// Human-readable "prefix in FY20xx-yy" list for the configured gifting rules.
+function _sdGiftRulesHtml(){ const p=_SD.giftPrefixes||{}; const es=Object.keys(p).sort();
+  if(!es.length) return ''; return es.map(fy=>'<b>'+h(p[fy])+'</b>…  in '+h(_sdFyLabel(+fy))).join(', '); }
+function sdGiftConfig(){
+  const p=_SD.giftPrefixes||{}; const rows=Object.keys(p).sort();
+  const rowHtml=(fy,pre)=>`<div class="sd-gcrow"><input type="number" class="sd-gcfy" placeholder="FY start yr (e.g. 2026)" value="${h(String(fy||''))}"><input type="text" class="sd-gcpre" placeholder="Invoice prefix (e.g. 426G-)" value="${h(String(pre||''))}"><button type="button" class="sd-gcdel" ${dataActEl('sdGiftRowDel')}>✕</button></div>`;
+  const body=`<div class="sd-gc">
+    <p style="font-size:13px;color:var(--muted);margin:0 0 10px">An invoice counts as <b>gifting</b> when its number starts with the prefix set for the financial year (Apr–Mar) its date falls in. Add a row per year so the prefix can change year on year.</p>
+    <div id="sd-gc-rows">${(rows.length?rows:['']).map(fy=>rowHtml(fy, rows.length?p[fy]:'')).join('')}</div>
+    <button type="button" class="btn btn-secondary btn-sm" ${dataAct('sdGiftRowAdd')} style="margin-top:8px">+ Add year</button>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px">
+      <button type="button" class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+      <button type="button" class="btn btn-primary" ${dataAct('sdGiftConfigSave')}>Save rules</button>
+    </div></div>`;
+  openModal('Gifting sales rules', body);
+}
+function sdGiftRowAdd(){ const host=document.getElementById('sd-gc-rows'); if(!host)return;
+  const div=document.createElement('div'); div.className='sd-gcrow';
+  div.innerHTML='<input type="number" class="sd-gcfy" placeholder="FY start yr (e.g. 2026)"><input type="text" class="sd-gcpre" placeholder="Invoice prefix (e.g. 426G-)"><button type="button" class="sd-gcdel" '+dataActEl('sdGiftRowDel')+'>✕</button>';
+  host.appendChild(div); }
+function sdGiftRowDel(el){ const r=el&&el.closest&&el.closest('.sd-gcrow'); if(r)r.remove(); }
+async function sdGiftConfigSave(){
+  const prefixes={};
+  document.querySelectorAll('#sd-gc-rows .sd-gcrow').forEach(row=>{
+    const fy=(row.querySelector('.sd-gcfy')||{}).value||''; const pre=((row.querySelector('.sd-gcpre')||{}).value||'').trim();
+    if(/^\d{4}$/.test(fy.trim()) && /^[A-Za-z0-9/-]{1,24}$/.test(pre)) prefixes[fy.trim()]=pre;
+  });
+  const r=await api('/analytics/sales/gifting-config',{method:'POST',body:JSON.stringify({prefixes})});
+  if(r&&r.ok){ _SD.giftPrefixes=r.prefixes||{}; closeModal(); showToast('Gifting rules saved'); _SD.cache={}; _SD.data=null; await _sdFetch(); _sdRerender(); }
+  else showToast('Could not save gifting rules');
+}
 function sdFrom(v){ _SD.from=v; _SD.open.clear(); _sdRerender(); }
 function sdTo(v){ _SD.to=v; _SD.open.clear(); _sdRerender(); }
 async function sdAllClients(){ _SD.clients=new Set(_SD.allClients.map(c=>c.id)); _SD.open.clear();_SD.openCl.clear(); await _sdFetch(); _sdRerender(); }

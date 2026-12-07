@@ -85,6 +85,22 @@ describe("Sales details — monthly feed (default counts drafts, excludes void)"
     expect(r.months["2026-11"]).toMatchObject({ invoices: 1, subtotal: 2000 });
     expect(r.months["2026-10"]).toBeUndefined();
   });
+  it("a large client selection does not overflow the DB parameter cap (ids inlined, not bound)", async () => {
+    // 150 clients each with one Sep-2026 invoice; filtering by all 150 at once must not 500.
+    const ids: string[] = [];
+    for (let i = 0; i < 150; i++) {
+      const cid = `BULK${i}`; ids.push(cid);
+      await db().prepare("INSERT OR REPLACE INTO ar_clients (client_id,name) VALUES (?,?)").bind(cid, `Bulk ${i}`).run();
+      await inv(`B${i}`, cid, `INV-B${i}`, "2026-09-09", 1000, 180, 1180, "sent");
+    }
+    const res = await get("/api/analytics/sales/details?clients=" + ids.join(","), superTok);
+    expect(res.status).toBe(200);
+    const r = await res.json() as any;
+    expect(r.months["2026-09"]).toMatchObject({ invoices: 150 });
+    // a filter with only invalid tokens matches nothing rather than falling back to "all"
+    const none = await (await get("/api/analytics/sales/details?clients=" + encodeURIComponent("bad';DROP"), superTok)).json() as any;
+    expect(none.months["2026-09"]).toBeUndefined();
+  });
 });
 
 describe("Sales details — breakdown & invoices", () => {
@@ -106,5 +122,49 @@ describe("Sales details — breakdown & invoices", () => {
     expect(r.invoices.length).toBe(1);
     expect(r.invoices[0].number).toBe("INV-N3");
     expect(r.invoices[0].client_name).toBe("Chaayos");
+  });
+});
+
+describe("Sales details — gifting segment (FY-aware, configurable prefix)", () => {
+  beforeAll(async () => {
+    await db().prepare("INSERT OR REPLACE INTO ar_clients (client_id,name) VALUES ('CG','Gift Co')").run();
+    // May 2026 → FY2026 (Apr-2026…Mar-2027); default rule: 426G- = gifting.
+    await inv("G1", "CG", "426G-001", "2026-05-10", 5000, 900, 5900, "sent");  // gifting
+    await inv("G2", "CG", "426-050", "2026-05-12", 3000, 540, 3540, "sent");   // regular
+    // Same prefix but May 2027 → FY2027, which has no rule → NOT gifting.
+    await inv("G3", "CG", "426G-777", "2027-05-10", 1000, 180, 1180, "sent");
+  });
+  it("defaults to all; gifting keeps only the FY-prefixed invoice; regular excludes it", async () => {
+    const all = await (await get("/api/analytics/sales/details?clients=CG", superTok)).json() as any;
+    expect(all.segment).toBe("all");
+    expect(all.months["2026-05"].invoices).toBe(2);
+    expect(all.gifting_prefixes).toMatchObject({ "2026": "426G-" });
+    const gift = await (await get("/api/analytics/sales/details?clients=CG&segment=gifting", superTok)).json() as any;
+    expect(gift.segment).toBe("gifting");
+    expect(gift.months["2026-05"].invoices).toBe(1);        // only 426G-001
+    expect(gift.months["2027-05"]).toBeUndefined();          // 426G-777 is FY2027, no rule
+    const reg = await (await get("/api/analytics/sales/details?clients=CG&segment=regular", superTok)).json() as any;
+    expect(reg.months["2026-05"].invoices).toBe(1);          // only 426-050
+    expect(reg.months["2027-05"].invoices).toBe(1);          // 426G-777 counts as regular
+  });
+  it("gifting drill + breakdown respect the segment", async () => {
+    const iv = await (await get("/api/analytics/sales/details/invoices?from=2026-04-01&to=2027-03-31&client_id=CG&segment=gifting", superTok)).json() as any;
+    expect(iv.invoices.map((x: any) => x.number).sort()).toEqual(["426G-001"]);
+    const bk = await (await get("/api/analytics/sales/details/breakdown?from=2026-04-01&to=2027-03-31&clients=CG&segment=gifting", superTok)).json() as any;
+    expect(bk.clients.find((c: any) => c.id === "CG")).toMatchObject({ invoices: 1, total: 59 });
+  });
+  it("exposes and validates the configurable FY→prefix map", async () => {
+    const cfg = await (await get("/api/analytics/sales/gifting-config", superTok)).json() as any;
+    expect(cfg.prefixes).toMatchObject({ "2026": "426G-" });
+    const save = await post("/api/analytics/sales/gifting-config",
+      { prefixes: { "2026": "426G-", "2027": "427G-", "bad": "x", "2028": "has space" } }, superTok);
+    expect(save.status).toBe(200);
+    expect((await save.json() as any).prefixes).toEqual({ "2026": "426G-", "2027": "427G-" });
+    // restore the default so later reads are stable
+    await post("/api/analytics/sales/gifting-config", { prefixes: { "2026": "426G-" } }, superTok);
+  });
+  it("gifting config is super-admin only", async () => {
+    expect((await get("/api/analytics/sales/gifting-config", opsTok)).status).toBe(403);
+    expect((await post("/api/analytics/sales/gifting-config", { prefixes: {} }, opsTok)).status).toBe(403);
   });
 });
