@@ -828,10 +828,16 @@ function _sdPeriods(){
       from:ym+'-01',to:ym+'-'+String(_sdLast(y,m)).padStart(2,'0')}); m++; if(m>12){m=1;y++;} g++; }
   return out;
 }
+// Money is driven off `total` (invoice amount WITH tax) — the only field the Zoho Books
+// list sync reliably populates. Before-tax = total − GST (equals sub_total when the tax
+// breakdown is present, else the gross). Credit notes are with-tax reductions.
 function _sdAgg(refs){ const o={invoices:0,subtotal:0,gst:0,total:0,cn:0}; const M=(_SD.data&&_SD.data.months)||{};
   refs.forEach(ym=>{ const d=M[ym]; if(d){o.invoices+=d.invoices;o.subtotal+=d.subtotal;o.gst+=d.gst;o.total+=d.total;o.cn+=d.credit_notes;} });
-  o.netBefore=o.subtotal-o.cn; o.netWith=(o.subtotal+o.gst)-o.cn*1.18; return o; }
+  o.gross=o.total; o.beforeTax=Math.max(0,o.total-o.gst);
+  o.netWith=o.total-o.cn; o.netBefore=o.beforeTax-o.cn; return o; }
 function _sdVal(a){ return _SD.basis==='before'?a.netBefore:a.netWith; }
+// "Net sales" per the active basis for a client/invoice row {total,gst,credit_notes}.
+function _sdRowNet(r){ const cn=r.credit_notes||0; return _SD.basis==='before'?(Math.max(0,(r.total||0)-(r.gst||0))-cn):((r.total||0)-cn); }
 
 function _sdNiceMax(v){ if(v<=0)return 10; const p=Math.pow(10,Math.floor(Math.log10(v))); const n=v/p; const m=n<=1?1:n<=2?2:n<=2.5?2.5:n<=5?5:10; return m*p; }
 function _sdChartSvg(){
@@ -990,18 +996,18 @@ function _sdPaint(main){
 function _sdKpis(){
   const host=document.getElementById('sd-kpis'); if(!host)return;
   const ps=_sdPeriods().filter(p=>!p.future);
-  let cur={subtotal:0,gst:0,cn:0,invoices:0},prev={subtotal:0,cn:0};
-  ps.forEach(p=>{ const a=_sdAgg(p.refs); cur.subtotal+=a.subtotal;cur.gst+=a.gst;cur.cn+=a.cn;cur.invoices+=a.invoices;
-    const b=_sdAgg(p.prev||[]); prev.subtotal+=b.subtotal;prev.cn+=b.cn; });
-  const netB=cur.subtotal-cur.cn, netW=(cur.subtotal+cur.gst)-cur.cn*1.18, pNetB=prev.subtotal-prev.cn;
+  let cur={total:0,gst:0,cn:0,invoices:0},prev={total:0,gst:0,cn:0};
+  ps.forEach(p=>{ const a=_sdAgg(p.refs); cur.total+=a.total;cur.gst+=a.gst;cur.cn+=a.cn;cur.invoices+=a.invoices;
+    const b=_sdAgg(p.prev||[]); prev.total+=b.total;prev.gst+=b.gst;prev.cn+=b.cn; });
+  const gross=cur.total, netB=(cur.total-cur.gst)-cur.cn, netW=cur.total-cur.cn, pNetB=(prev.total-prev.gst)-prev.cn;
   const scope=_SD.view==='year'?'all FYs':(_SD.view==='custom'?'selected range':_sdFyLabel(_SD.fy));
   const tiles=[
+    {l:'Amount (with tax)',v:_sdShort(gross),s:'gross invoiced '+scope},
     {l:'Net sales (before tax)',v:_sdShort(netB),s:_sdDelta(netB,pNetB)+' '+scope},
-    {l:'GST',v:_sdShort(cur.gst),s:'output tax'},
-    {l:'Net sales (with tax)',v:_sdShort(netW),s:'incl. GST'},
+    {l:'GST',v:_sdShort(cur.gst),s:cur.gst?'output tax':'not itemised'},
+    {l:'Net sales (with tax)',v:_sdShort(netW),s:'after credit notes'},
     {l:'Invoices',v:cur.invoices.toLocaleString('en-IN'),s:(_SD.clients?_SD.clients.size:0)+' of '+_SD.allClients.length+' clients'},
     {l:'Credit notes',v:_sdShort(cur.cn),s:cur.cn?'netted off':'none'},
-    {l:'vs last year',v:(_sdPct(netB,pNetB)===null?'—':((netB>=pNetB?'+':'')+_sdPct(netB,pNetB).toFixed(1)+'%')),s:'prior FY, same scope'},
   ];
   host.innerHTML=tiles.map(t=>`<div class="sd-kpi"><div class="l">${h(t.l)}</div><div class="v sd-tnum">${t.v}</div><div class="s">${t.s}</div></div>`).join('');
 }
@@ -1013,40 +1019,44 @@ function _sdHl(txt){ if(!_SD.q)return h(txt); const i=txt.toLowerCase().indexOf(
   return h(txt.slice(0,i))+'<span class="sd-hit">'+h(txt.slice(i,i+_SD.q.length))+'</span>'+h(txt.slice(i+_SD.q.length)); }
 function _sdTable(){
   const host=document.getElementById('sd-table'); if(!host)return;
-  const ps=_sdPeriods(); const rows=[]; let tot={invoices:0,subtotal:0,gst:0,cn:0,net:0};
+  const ps=_sdPeriods(); const rows=[]; let tot={invoices:0,gross:0,gst:0,cn:0,net:0};
+  const netLbl=_SD.basis==='before'?'Net (before tax)':'Net (with tax)';
   ps.forEach(p=>{ const a=_sdAgg(p.refs); const net=_sdVal(a); const prevNet=p.prev&&p.prev.length?_sdVal(_sdAgg(p.prev)):null;
-    if(!p.future){tot.invoices+=a.invoices;tot.subtotal+=a.subtotal;tot.gst+=a.gst;tot.cn+=a.cn;tot.net+=net;}
+    if(!p.future){tot.invoices+=a.invoices;tot.gross+=a.gross;tot.gst+=a.gst;tot.cn+=a.cn;tot.net+=net;}
     const op=_SD.open.has(p.key);
     rows.push('<tr class="p '+(op?'open':'')+'" style="'+(p.future?'color:var(--muted)':'')+'" '+dataAct('sdToggleRow',p.key,p.from,p.to)+'><td class="one"><span class="sd-car">▸</span> '+h(p.label)+(p.partial?' <span style="color:var(--muted)">(to date)</span>':'')+'</td>'+
-      '<td class="sd-tnum">'+(p.future?'—':a.invoices)+'</td><td class="sd-tnum">'+(p.future?'—':_sdINR(a.subtotal))+'</td><td class="sd-tnum">'+(p.future?'—':_sdINR(a.gst))+'</td>'+
-      '<td class="sd-tnum">'+(p.future?'—':(a.cn?_sdINR(a.cn):'—'))+'</td><td class="sd-tnum" style="font-weight:700">'+(p.future?'—':_sdINR(net))+'</td><td class="sd-tnum">'+(p.future?'—':_sdDelta(net,prevNet))+'</td></tr>');
+      '<td class="sd-tnum">'+(p.future?'—':a.invoices)+'</td>'+
+      '<td class="sd-tnum" style="font-weight:700">'+(p.future?'—':_sdINR(a.gross))+'</td>'+
+      '<td class="sd-tnum">'+(p.future?'—':_sdINR(net))+'</td>'+
+      '<td class="sd-tnum">'+(p.future?'—':(a.gst?_sdINR(a.gst):'—'))+'</td>'+
+      '<td class="sd-tnum">'+(p.future?'—':(a.cn?_sdINR(a.cn):'—'))+'</td>'+
+      '<td class="sd-tnum">'+(p.future?'—':_sdDelta(net,prevNet))+'</td></tr>');
     if(op&&!p.future){
       const bk=_SD.cache['b|'+p.from+'|'+p.to];
       if(!bk){ rows.push('<tr class="sub"><td colspan="7" style="padding-left:28px;color:var(--muted)">Loading clients…</td></tr>'); }
-      else bk.forEach(cr=>{ const ck=p.key+'|'+cr.id; const co=_SD.openCl.has(ck); const net=_SD.basis==='before'?(cr.subtotal-cr.credit_notes):((cr.subtotal+cr.gst)-cr.credit_notes*1.18);
+      else bk.forEach(cr=>{ const ck=p.key+'|'+cr.id; const co=_SD.openCl.has(ck); const net=_sdRowNet(cr);
         rows.push('<tr class="sub '+(co?'open':'')+'"><td class="cl" '+dataAct('sdToggleCl',ck,p.from,p.to,cr.id)+'><span class="sd-car">▸</span> '+h(cr.name)+'</td>'+
-          '<td class="sd-tnum">'+cr.invoices+'</td><td class="sd-tnum">'+_sdINR(cr.subtotal)+'</td><td class="sd-tnum">'+_sdINR(cr.gst)+'</td><td class="sd-tnum">'+(cr.credit_notes?_sdINR(cr.credit_notes):'—')+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(net)+'</td><td></td></tr>');
+          '<td class="sd-tnum">'+cr.invoices+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(cr.total)+'</td><td class="sd-tnum">'+_sdINR(net)+'</td><td class="sd-tnum">'+(cr.gst?_sdINR(cr.gst):'—')+'</td><td class="sd-tnum">'+(cr.credit_notes?_sdINR(cr.credit_notes):'—')+'</td><td></td></tr>');
         if(co){ const iv=_SD.cache['i|'+p.from+'|'+p.to+'|'+cr.id];
           if(!iv){ rows.push('<tr class="iv"><td colspan="7" style="padding-left:44px;color:var(--muted)">Loading invoices…</td></tr>'); }
           else if(!iv.length){ rows.push('<tr class="iv"><td colspan="7" style="padding-left:44px;color:var(--muted)">No invoices.</td></tr>'); }
           else iv.forEach(x=>{ const draft=String(x.status||'').toLowerCase()==='draft';
             rows.push('<tr class="iv"><td class="no"><span class="sd-link" title="Opens in Zoho">'+_sdHl(String(x.number||''))+'</span> '+(draft?'<span class="sd-pill dr">Draft</span>':'')+'</td>'+
-              '<td class="sd-tnum">'+h(x.date)+'</td><td class="sd-tnum">'+_sdINR(x.subtotal)+'</td><td class="sd-tnum">'+_sdINR(x.gst)+'</td><td>—</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(x.total)+'</td><td></td></tr>'); });
+              '<td class="sd-tnum">'+h(x.date)+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(x.total)+'</td><td class="sd-tnum">'+_sdINR(_sdRowNet(x))+'</td><td class="sd-tnum">'+(x.gst?_sdINR(x.gst):'—')+'</td><td>—</td><td></td></tr>'); });
         }
       });
     }
   });
-  const colNet=_SD.basis==='before'?'Net (before tax)':'Net (with tax)';
-  host.innerHTML='<table class="sd-tbl"><thead><tr><th>Period</th><th>Invoices</th><th>Before tax</th><th>GST</th><th>Credit notes</th><th>'+colNet+'</th><th>Δ vs prev yr</th></tr></thead><tbody>'+rows.join('')+
-    '</tbody><tfoot><tr><td>Total</td><td class="sd-tnum">'+tot.invoices+'</td><td class="sd-tnum">'+_sdINR(tot.subtotal)+'</td><td class="sd-tnum">'+_sdINR(tot.gst)+'</td><td class="sd-tnum">'+(tot.cn?_sdINR(tot.cn):'—')+'</td><td class="sd-tnum">'+_sdINR(tot.net)+'</td><td></td></tr></tfoot></table>';
+  host.innerHTML='<table class="sd-tbl"><thead><tr><th>Period</th><th>Invoices</th><th>Amount (with tax)</th><th>'+netLbl+'</th><th>GST</th><th>Credit notes</th><th>Δ vs prev yr</th></tr></thead><tbody>'+rows.join('')+
+    '</tbody><tfoot><tr><td>Total</td><td class="sd-tnum">'+tot.invoices+'</td><td class="sd-tnum">'+_sdINR(tot.gross)+'</td><td class="sd-tnum">'+_sdINR(tot.net)+'</td><td class="sd-tnum">'+(tot.gst?_sdINR(tot.gst):'—')+'</td><td class="sd-tnum">'+(tot.cn?_sdINR(tot.cn):'—')+'</td><td></td></tr></tfoot></table>';
 }
 function _sdSearch(){
   const host=document.getElementById('sd-search'); if(!host)return;
   if(!_SD.q){ host.innerHTML=''; return; }
   const key='s|'+_SD.q; const hits=_SD.cache[key];
   if(hits===undefined){ host.innerHTML='<div class="sd-note">Searching…</div>'; return; }
-  const body=hits.length?('<div style="overflow-x:auto"><table class="sd-tbl"><thead><tr><th>Invoice</th><th>Client</th><th>Date</th><th>Before tax</th><th>GST</th><th>Total</th></tr></thead><tbody>'+
-    hits.map(x=>'<tr><td><span class="sd-link">'+_sdHl(String(x.number||''))+'</span></td><td style="text-align:left">'+h(x.client_name||'')+'</td><td class="sd-tnum">'+h(x.date)+'</td><td class="sd-tnum">'+_sdINR(x.subtotal)+'</td><td class="sd-tnum">'+_sdINR(x.gst)+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(x.total)+'</td></tr>').join('')+'</tbody></table></div>'):'<div class="sd-note">No invoices match “'+h(_SD.q)+'”.</div>';
+  const body=hits.length?('<div style="overflow-x:auto"><table class="sd-tbl"><thead><tr><th>Invoice</th><th>Client</th><th>Date</th><th>Amount (with tax)</th><th>Net (before tax)</th><th>GST</th></tr></thead><tbody>'+
+    hits.map(x=>'<tr><td><span class="sd-link">'+_sdHl(String(x.number||''))+'</span></td><td style="text-align:left">'+h(x.client_name||'')+'</td><td class="sd-tnum">'+h(x.date)+'</td><td class="sd-tnum" style="font-weight:700">'+_sdINR(x.total)+'</td><td class="sd-tnum">'+_sdINR(Math.max(0,(x.total||0)-(x.gst||0)))+'</td><td class="sd-tnum">'+(x.gst?_sdINR(x.gst):'—')+'</td></tr>').join('')+'</tbody></table></div>'):'<div class="sd-note">No invoices match “'+h(_SD.q)+'”.</div>';
   host.innerHTML='<div class="sd-card"><div class="sd-card-h"><h3>Search results'+(hits.length?' ('+hits.length+')':'')+'</h3><span style="font-size:12px;color:var(--muted)">current client filter</span></div>'+body+'</div>';
 }
 function _sdClientListHtml(){
