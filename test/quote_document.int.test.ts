@@ -570,10 +570,14 @@ describe("gifting orders (milestone 007, Slice 1)", () => {
     const html = await page.text();
     expect(html).toContain("Awaiting your approval");  // the SAMPLE_SENT item's client label
     expect(html).toContain("/gift-approve/");           // links through to the sample approval
-    // leaks nothing sensitive: no cost figures, no vendor identity
-    expect(html).not.toContain("777");                  // branding cost (rupees)
-    expect(html).not.toContain("77700");                // branding cost (paise)
-    expect(html).not.toContain("Gifto Supplies");       // the vendor name set on the item
+    // leaks nothing sensitive: no cost figures, no vendor identity. The approval/track
+    // links carry opaque random-hex tokens that can contain the cost digits ("777") by
+    // chance, so strip the tokens first — the leak checks test the visible page, not a
+    // random id (link presence is already asserted above).
+    const visible = html.replace(/\/gift-(approve|track)\/[0-9a-f]+/g, "/gift-$1/");
+    expect(visible).not.toContain("777");               // branding cost (rupees)
+    expect(visible).not.toContain("77700");             // branding cost (paise)
+    expect(visible).not.toContain("Gifto Supplies");    // the vendor name set on the item
 
     // an unknown token → graceful invalid page (still 200 HTML), no order data
     const bad = await get(`/gift-track/not-a-real-token`);
