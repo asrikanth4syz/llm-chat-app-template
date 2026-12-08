@@ -1448,7 +1448,7 @@ function _zdcPaint(main) {
       <label class="zdc-fld"><span>DC for (customer)</span><select ${dataChangeVal('zdcPickCust')}>${custOpts}</select></label>
       <div class="zdc-fld"><span>Month</span><div id="zdc-ms" class="zdc-ms">${_zdcMonthControlInner()}</div></div>
       <label class="zdc-fld zdc-grow"><span>Search</span><input class="zdc-search" placeholder="DC number, customer or invoice…" value="${h(_ZDC.q)}" ${dataInputVal('zdcSearch')}></label>
-      <div class="zdc-fld"><span>Invoiced</span><div class="zdc-chips">${chip('all', 'All')}${chip('inv', 'Invoiced')}${chip('part', 'Partial')}${chip('not', 'Not')}${chip('open', 'Not + Partial')}</div></div>
+      <div class="zdc-fld"><span>Invoiced</span><div class="zdc-chips">${chip('all', 'All')}${chip('inv', 'Invoiced')}${chip('part', 'Partial')}${chip('not', 'Not')}${chip('open', 'Not + Partial')}${chip('openx', 'Not + Partial · excl. deleted')}</div></div>
     </div>
     <div id="zdc-summary" class="zdc-summary"></div>
     <div class="card" style="padding:0;overflow:hidden"><div id="zdc-table" style="overflow-x:auto"></div></div>`;
@@ -1611,8 +1611,9 @@ function _zdcVisible() {
     (_ZDC.cust === 'all' || r.customer_id === _ZDC.cust) &&
     (!_ZDC.months.length || _ZDC.months.includes(r.ym)) &&
     (_ZDC.inv === 'all'
-      || (_ZDC.inv === 'open'
-        ? (_zdcInvKey(r.invoiced_status) === 'not' || _zdcInvKey(r.invoiced_status) === 'part')
+      || ((_ZDC.inv === 'open' || _ZDC.inv === 'openx')
+        ? ((_zdcInvKey(r.invoiced_status) === 'not' || _zdcInvKey(r.invoiced_status) === 'part')
+           && (_ZDC.inv === 'openx' ? !r.missing_in_zoho : true))
         : _zdcInvKey(r.invoiced_status) === _ZDC.inv)) &&
     (!q || String(r.dc_number || '').toLowerCase().includes(q)
          || String(r.customer_name || '').toLowerCase().includes(q)
@@ -1858,7 +1859,7 @@ function _zdcHelp() {
       <li><strong>Invoiced?</strong> — whether Zoho has invoiced the challan (<em>Invoiced</em>, <em>Partially</em> or <em>Not</em>).</li>
       <li><strong>Invoice #</strong> — the linked invoice number(s). A challan can map to more than one invoice; extras show as <span class="zdc-more">+N</span> (hover to see them all). A <span class="zdc-ptag">partial</span> tag means only part of the challan is invoiced. A dash means it is not invoiced yet.</li>
     </ul>
-    <p style="margin:10px 0 0;color:var(--muted,#64748b)">Filter by customer (<strong>DC for</strong>), by <strong>one or more months</strong> (Ctrl/Cmd-click; none = all), or by the invoiced state — <strong>Not + Partial</strong> shows everything not yet fully invoiced. Search matches DC number, customer or invoice number; click any column header to sort. <strong>Export CSV</strong> downloads exactly what you are viewing.</p>
+    <p style="margin:10px 0 0;color:var(--muted,#64748b)">Filter by customer (<strong>DC for</strong>), by <strong>one or more months</strong> (Ctrl/Cmd-click; none = all), or by the invoiced state — <strong>Not + Partial</strong> shows everything not yet fully invoiced, and <strong>Not + Partial · excl. deleted</strong> is the same but hides challans flagged as deleted in Zoho. Search matches DC number, customer or invoice number; click any column header to sort. <strong>Export CSV</strong> downloads exactly what you are viewing.</p>
     <p style="margin:8px 0 0;color:var(--muted,#64748b)"><strong>Line/qty & invoice detail</strong> is pulled per challan from Zoho, which rate-limits the API — so the last few months are detailed automatically (headers + nightly sync), and older challans load <strong>on demand</strong>: filter to a customer/month and they fill in, or press <strong>“Load detail”</strong>. Rows not yet loaded show a “·” in Lines/Qty/Invoice. The status strip shows recent-window progress and how many older challans are still on demand.</p>
   </div>`;
 }
