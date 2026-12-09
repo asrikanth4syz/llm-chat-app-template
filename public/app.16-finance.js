@@ -1746,15 +1746,17 @@ function _zdcNameCell(r) {
 function zdcNameEdit(id) {
   const r = (_ZDC.data.rows || []).find(x => x.zoho_dc_id === id); if (!r) return;
   const isSuper = !!(APP.user && APP.user.role === 'super_admin');
-  // Searchable client picker — type to find the client (server returns up to 50 matches).
-  // Never loads the whole clients table, so the modal opens instantly at any scale.
+  const clients = (_ZDC.data && _ZDC.data.clients) || [];
+  const linkedId = r.client_linked_id || '';
+  const clientOpts = ['<option value="">— not linked —</option>'].concat(
+    clients.map(c => `<option value="${h(String(c.id))}"${linkedId === c.id ? ' selected' : ''}>${h(c.display_name ? c.display_name + ' · ' + c.name : c.name)}</option>`)
+  ).join('');
   const linkSection = isSuper ? `
     <div style="margin:0 0 14px">
       <div style="font-weight:600;font-size:.9rem;margin-bottom:4px">Link this customer to a client <span class="badge" style="background:var(--bg-subtle,#eef);color:var(--accent)">recommended</span></div>
       <p style="font-size:12px;color:var(--muted);margin:0 0 8px">Sets the client for <b>${h(String(r.customer_name || ''))}</b> once — fixes the display name on every DC, order and invoice for this customer.</p>
-      <input id="zdc-link-q" placeholder="Search client by name…" oninput="zdcClientSearch(this.value)" style="width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid var(--border);border-radius:7px;font-size:13px;background:var(--surface,#fff);color:inherit;margin-bottom:6px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <select id="zdc-link-sel" size="4" style="flex:1;min-width:220px;padding:4px;border:1px solid var(--border);border-radius:7px;font-size:13px;background:var(--surface,#fff);color:inherit"><option value="">— type above to search —</option></select>
+        <select id="zdc-link-sel" style="flex:1;min-width:220px;padding:7px 9px;border:1px solid var(--border);border-radius:7px;font-size:13px;background:var(--surface,#fff);color:inherit">${clientOpts}</select>
         <button class="btn btn-primary btn-sm" onclick="zdcLinkSubmit('${h(String(r.customer_id || ''))}')">Link</button>
       </div>
     </div>` : '';
@@ -1769,18 +1771,6 @@ function zdcNameEdit(id) {
        </div>
      </div>`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
-}
-let _zdcCST = null;
-function zdcClientSearch(q) {
-  if (_zdcCST) clearTimeout(_zdcCST);
-  _zdcCST = setTimeout(async () => {
-    const sel = document.getElementById('zdc-link-sel'); if (!sel) return;
-    const res = await api('/integrations/zoho-inventory/delivery-challans?client_search=' + encodeURIComponent((q || '').trim()));
-    const clients = (res && res.clients) || [];
-    sel.innerHTML = '<option value="">— not linked —</option>' + clients.map(c =>
-      `<option value="${h(String(c.id))}">${h(c.display_name ? c.display_name + ' · ' + c.name : c.name)}</option>`).join('')
-      + (clients.length >= 50 ? '<option disabled>…refine your search for more</option>' : '');
-  }, 250);
 }
 async function zdcLinkSubmit(customerId) {
   const sel = document.getElementById('zdc-link-sel'); const clientId = sel ? sel.value : '';

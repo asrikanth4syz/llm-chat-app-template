@@ -2785,17 +2785,6 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   if (!FIN_FULL_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
   await ensureZohoDCTable(env);
   const url = new URL(request.url);
-  // The "fix display name" modal picks a client to link. Rather than ship the whole
-  // clients table on every register load (a big payload — and never load it all), the
-  // modal type-ahead calls ?client_search=<q> for up to 50 matches.
-  const clientSearch = url.searchParams.get("client_search");
-  if (clientSearch !== null) {
-    const qq = `%${clientSearch.trim().toLowerCase()}%`;
-    const cl = (await env.DB.prepare(
-      "SELECT id, name, COALESCE(display_name,'') AS display_name FROM clients WHERE COALESCE(active,1)=1 AND (LOWER(name) LIKE ? OR LOWER(COALESCE(display_name,'')) LIKE ?) ORDER BY COALESCE(NULLIF(display_name,''), name) LIMIT 50"
-    ).bind(qq, qq).all()).results || [];
-    return json({ clients: cl });
-  }
   const customer = (url.searchParams.get("customer") || "").trim();
   const month = (url.searchParams.get("month") || "").trim();
   const q = (url.searchParams.get("q") || "").trim().toLowerCase();
@@ -2887,6 +2876,10 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   const monthRows = await env.DB.prepare(
     "SELECT DISTINCT ym FROM zoho_delivery_challans WHERE COALESCE(ym,'') <> '' ORDER BY ym DESC"
   ).all();
+  // SmartPantry clients, for the register's "link customer → client" dropdown.
+  const clientRows = await env.DB.prepare(
+    "SELECT id, name, COALESCE(display_name,'') AS display_name FROM clients WHERE COALESCE(active,1)=1 ORDER BY COALESCE(NULLIF(display_name,''), name)"
+  ).all();
   const lastResultRaw = await getConfig(env, "zoho_dc_last_result", "");
   // Completeness checks for the "is the sync done?" question: how many challans we
   // mirror, how many have their line/qty/invoice detail, how many are still pending,
@@ -2927,8 +2920,7 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   };
   return json({
     rows,
-    // `clients` (the whole directory) is fetched on demand via ?clients_only=1 by the
-    // name-edit modal — not shipped on every register load.
+    clients: clientRows.results || [],
     customers: custRows.results || [],
     months: (monthRows.results as { ym: string }[] || []).map((m) => m.ym),
     last_synced: (await getConfig(env, "zoho_dc_last_sync_at", "")) || null,
@@ -3106,7 +3098,7 @@ async function handleZohoDCReconcile(request: Request, env: Env, ctx: ExecutionC
   if (!(await zohoConfigured(env))) return json({ status: "not_configured", error: "Zoho is not configured", missing_secrets: await zohoMissingSecrets(env) });
   const body = await request.json().catch(() => ({})) as { cap?: number };
   await audit(env, user, "ZOHO_DC_RECONCILE", "integration", "zoho_delivery_challans", undefined, "flag challans deleted in Zoho");
-  ctx.waitUntil(reconcileZohoDCDeleted(env, { cap: body.cap }).catch(() => {}));
+  ctx.waitUntil(reconcileZohoDCDeleted(env, { cap: body.cap }));
   return json({ status: "started", async: true });
 }
 
@@ -3149,13 +3141,10 @@ async function handleZohoDCSync(request: Request, env: Env, ctx: ExecutionContex
   // rows, so we never block the request on it. "Fetch all details" (full) skips the
   // header re-page and spends the whole budget on detail; "Sync now" refreshes
   // headers then does one detail batch. The client polls via Refresh.
-  // Fire-and-forget: a background sync must never surface as an unhandled rejection
-  // (it would log noisily and, in some runtimes, crash the invocation while the error
-  // is serialized). runZohoDCSync catches its own errors, but guard the promise anyway.
   if (body.full) {
-    ctx.waitUntil(runZohoDCSync(env, { actor: user!.sub, full: true, headers: false }).catch(() => {}));
+    ctx.waitUntil(runZohoDCSync(env, { actor: user!.sub, full: true, headers: false }));
   } else {
-    ctx.waitUntil(runZohoDCSync(env, { actor: user!.sub, full: false, headers: true }).catch(() => {}));
+    ctx.waitUntil(runZohoDCSync(env, { actor: user!.sub, full: false, headers: true }));
   }
   return json({ status: "started", full: !!body.full, async: true });
 }
@@ -3265,7 +3254,7 @@ async function handleZohoInvSync(request: Request, env: Env, ctx: ExecutionConte
   await audit(env, user, "SYNC", "integration", "zoho_inventory", undefined, `pull ${body.full ? "full" : "delta"} ${mode ?? "config"}`);
   if (body.full) {
     // Full reconcile can exceed the request budget → run it async, poll status.
-    ctx.waitUntil(runZohoSync(env, { full: true, mode, actor: user!.sub }).catch(() => {}));
+    ctx.waitUntil(runZohoSync(env, { full: true, mode, actor: user!.sub }));
     return json({ status: "started", scope: "full", async: true });
   }
   const result = await runZohoSync(env, { full: false, mode, actor: user!.sub });
@@ -7608,7 +7597,7 @@ export default {
     if (url.pathname.startsWith("/gift-approve/")) return withSecurityHeaders(await handleGiftApprove(request, env, url));
     if (url.pathname.startsWith("/gift-track/")) return withSecurityHeaders(await handleGiftTrack(request, env, url));
     if (!url.pathname.startsWith("/api/")) return withSecurityHeaders(await env.ASSETS.fetch(request));
-    ctx.waitUntil(fixCategoryNames(env).catch(() => {})); // guaranteed to complete even after response
+    ctx.waitUntil(fixCategoryNames(env)); // guaranteed to complete even after response
 
     const path = url.pathname.replace(/\/$/,"");
     const method = request.method;

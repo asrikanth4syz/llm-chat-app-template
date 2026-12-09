@@ -156,17 +156,6 @@ describe("Zoho Delivery Challans register", () => {
     expect(body.status).toBe("not_configured");
   });
 
-  it("keeps the clients directory off the default load; serves a bounded search instead", async () => {
-    await db().prepare("INSERT OR IGNORE INTO clients (id,name,display_name,active) VALUES ('cLI','LinkedIn India','LinkedIn',1)").run();
-    const list = await (await get(LIST, finTok)).json() as any;
-    expect(list.clients).toBeUndefined();              // not shipped on every register load
-    const hit = await (await get(`${LIST}?client_search=linked`, finTok)).json() as any;
-    expect(hit.rows).toBeUndefined();                  // nothing heavy comes with it
-    expect(hit.clients.some((c: any) => c.id === "cLI")).toBe(true); // type-ahead finds the client
-    const none = await (await get(`${LIST}?client_search=zzznomatch`, finTok)).json() as any;
-    expect(none.clients.length).toBe(0);
-  });
-
   it("webhook rejects a missing/invalid token", async () => {
     const res = await SELF.fetch(`${BASE}${LIST}/webhook`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deliverychallan_id: "x" }) });
     expect(res.status).toBe(401);
