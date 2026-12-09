@@ -1412,8 +1412,25 @@ function _zdcSorted(list) {
 
 async function renderZohoDC(main) {
   main.innerHTML = `<div class="loading-state"><div class="spinner"></div><p>Loading delivery challans…</p></div>`;
-  const data = await api('/integrations/zoho-inventory/delivery-challans' + _zdcQuery());
+  // Fast first paint: default to the current month so the opening query returns a
+  // small, complete, *current* set instead of "newest 300 across all history". The
+  // user can widen to All months (or any range) from the Month control at any time.
+  // Applied once per session; their later filter choices stick.
+  if (!_ZDC._initialized) {
+    _ZDC._initialized = true;
+    _ZDC.months = [_zdcYmNow(new Date())];
+    _ZDC._autoMonth = true;
+  }
+  let data = await api('/integrations/zoho-inventory/delivery-challans' + _zdcQuery());
   if (!data) { main.innerHTML = `<div class="card" style="padding:20px">Unable to load delivery challans.</div>`; return; }
+  // If the current month has nothing yet (early in the month, or data still syncing),
+  // fall back once to the most recent month that does have challans, so the register
+  // never opens on an empty table.
+  if (_ZDC._autoMonth && !(data.rows && data.rows.length) && Array.isArray(data.months) && data.months.length) {
+    _ZDC.months = [data.months[0]];
+    const d2 = await api('/integrations/zoho-inventory/delivery-challans' + _zdcQuery());
+    if (d2) data = d2;
+  }
   _ZDC.data = data;
   _zdcPaint(main);
 }
@@ -1450,6 +1467,7 @@ function _zdcPaint(main) {
       <label class="zdc-fld zdc-grow"><span>Search</span><input class="zdc-search" placeholder="DC number, customer or invoice…" value="${h(_ZDC.q)}" ${dataInputVal('zdcSearch')}></label>
       <div class="zdc-fld"><span>Invoiced</span><div class="zdc-chips">${chip('all', 'All')}${chip('inv', 'Invoiced')}${chip('part', 'Partial')}${chip('not', 'Not')}${chip('open', 'Not + Partial')}${chip('openx', 'Not + Partial · excl. deleted')}</div></div>
     </div>
+    ${(_ZDC._autoMonth && _ZDC.months.length) ? `<div class="zdc-fastnote">Showing <b>${h(_zdcMonthLabel(_ZDC.months[0]))}</b> for a fast load. <button class="zdc-linkbtn" ${dataAct('zdcShowAllMonths')}>Show all months</button> — or pick a range from the Month filter.</div>` : ''}
     <div id="zdc-summary" class="zdc-summary"></div>
     <div class="card" style="padding:0;overflow:hidden"><div id="zdc-table" style="overflow-x:auto"></div></div>`;
   _zdcRenderTable();
@@ -1590,17 +1608,25 @@ function _zdcRecentYms(n) { const out = []; const d = new Date(); d.setDate(1); 
 function _zdcFyYms() { const d = new Date(); const y = d.getFullYear(); const startY = (d.getMonth() + 1) >= 4 ? y : y - 1; const out = []; for (let i = 0; i < 12; i++) { const mm = 4 + i; out.push((startY + Math.floor((mm - 1) / 12)) + '-' + String(((mm - 1) % 12) + 1).padStart(2, '0')); } return out; }
 function zdcMonthToggle() { _ZDC.monthOpen = !_ZDC.monthOpen; _zdcRefreshMonth(); }
 function zdcMonthCheck(ym) {
+  _ZDC._autoMonth = false;
   const i = _ZDC.months.indexOf(ym);
   if (i >= 0) _ZDC.months.splice(i, 1); else _ZDC.months.push(ym);
   _zdcRefreshMonth(); _zdcLoad();
 }
 function zdcMonthPreset(kind) {
+  _ZDC._autoMonth = false;
   const avail = new Set(_zdcAvailMonths());
   let sel = [];
   if (kind === 'this') sel = _zdcRecentYms(1);
   else if (kind === 'l3') sel = _zdcRecentYms(3);
   else if (kind === 'fy') sel = _zdcFyYms();
   _ZDC.months = sel.filter(y => avail.has(y));
+  _zdcRefreshMonth(); _zdcLoad();
+}
+// "Show all" from the fast-load hint: clear the month filter and load the whole register.
+function zdcShowAllMonths() {
+  _ZDC._autoMonth = false;
+  _ZDC.months = [];
   _zdcRefreshMonth(); _zdcLoad();
 }
 
@@ -1958,6 +1984,8 @@ function _zdcCss() {
   .zdc-metric>span{font-size:.62rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted,#94a3b8);font-weight:700;margin-bottom:1px}
   .zdc-metric b{font-variant-numeric:tabular-nums}
   .zdc-tick{color:var(--success,#0a7a5c)}.zdc-cross{color:var(--amber,#a86513)}
+  .zdc-fastnote{background:var(--blue-bg,#eef4ff);border:1px solid var(--blue-border,#cfe0ff);color:var(--navy,#1e3a5f);border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:.84rem}
+  .zdc-linkbtn{background:none;border:0;padding:0;margin:0;color:var(--blue,#2563eb);font:inherit;font-weight:700;cursor:pointer;text-decoration:underline}
   .zdc-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:14px}
   .zdc-sub{font-size:.8rem;font-weight:600;color:var(--muted,#64748b)}
   .zdc-synced{color:var(--muted,#64748b);font-size:.84rem;margin-top:4px;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
