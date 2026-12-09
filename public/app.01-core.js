@@ -365,14 +365,26 @@ const NAV = {
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (APP.token) headers['Authorization'] = `Bearer ${APP.token}`;
-  const res = await fetch('/api' + path, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
+  // Hard safety cap: a request must never hang the UI forever (which left pages stuck
+  // on a spinner). Abort after 60s and surface a clear error instead.
+  const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 60000) : null;
+  let res;
+  try {
+    res = await fetch('/api' + path, { ...opts, headers: { ...headers, ...(opts.headers || {}) }, ...(ctrl ? { signal: ctrl.signal } : {}) });
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    const to = e && e.name === 'AbortError';
+    showToast('Error: ' + (to ? 'the server took too long to respond (timed out)' : 'could not reach the server'), 'error');
+    return null;
+  } finally { if (timer) clearTimeout(timer); }
   if (res.status === 401) { doLogout(); return null; }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
     showToast('Error: ' + (err.error || res.statusText), 'error');
     return null;
   }
-  return res.json();
+  try { return await res.json(); } catch { showToast('Error: the server sent a malformed response', 'error'); return null; }
 }
 
 // ── Auth ───────────────────────────────────────────────────

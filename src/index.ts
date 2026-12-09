@@ -2196,6 +2196,13 @@ async function ensureZohoDCTable(env: Env): Promise<void> {
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_zdc_ym ON zoho_delivery_challans(ym)").run().catch(() => {});
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_zdc_customer ON zoho_delivery_challans(customer_id)").run().catch(() => {});
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_zdc_detail ON zoho_delivery_challans(detail_ok)").run().catch(() => {});
+  // Serve the register's newest-first ORDER BY … LIMIT without sorting the whole mirror.
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_zdc_date ON zoho_delivery_challans(dc_date)").run().catch(() => {});
+  // The register resolves client display names by Zoho contact id and by legal name; index
+  // both on `clients` so those lookups are served even when the clients table is large
+  // (otherwise each was a full scan — the hot-path cost at scale).
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS ix_clients_zoho_contact ON clients(zoho_contact_id)").run().catch(() => {});
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS ix_clients_lower_name ON clients(LOWER(name))").run().catch(() => {});
   // Line items of each Zoho DC, persisted during the detail backfill so the order
   // import can reconcile item-by-item (the header sync only keeps counts).
   await env.DB.prepare(
@@ -4029,6 +4036,8 @@ async function ensureArSchema(env: Env): Promise<void> {
     // page full-scans ar_invoices/ap_bills (thousands of rows) on each load.
     `CREATE INDEX IF NOT EXISTS ix_ar_invoices_client ON ar_invoices (client_id);`,
     `CREATE INDEX IF NOT EXISTS ix_ar_invoices_open ON ar_invoices (status, balance);`,
+    // The DC register cross-references invoice numbers by the DC they were raised against.
+    `CREATE INDEX IF NOT EXISTS ix_ar_invoices_dc ON ar_invoices (dc_id);`,
     `CREATE INDEX IF NOT EXISTS ix_ap_bills_vendor ON ap_bills (vendor_id);`,
     `CREATE INDEX IF NOT EXISTS ix_ap_bills_open ON ap_bills (status, balance);`,
     `CREATE INDEX IF NOT EXISTS ix_fin_allocations_doc ON fin_allocations (doc_type, doc_id);`,
