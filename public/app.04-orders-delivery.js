@@ -1759,14 +1759,14 @@ function orderMoreToggle(el) {
 function ofMoreDownload(id) { const p = document.getElementById('of-more-pop'); if (p) p.classList.remove('on'); viewOrderDrilldown(id); }
 
 // ---- Zoho DC import (super admin): candidates → reconcile preview → confirm ----
-const _zdcLoad = (m) => `<div class="loading-state"><div class="spinner"></div><p>${h(m)}</p></div>`;
+const _zdcImpSpin = (m) => `<div class="loading-state"><div class="spinner"></div><p>${h(m)}</p></div>`;
 const _zdcClose = () => `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`;
 const _zdcWarn = (m) => `<div style="background:var(--danger-bg);border:1px solid var(--danger);color:var(--danger);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:.84rem;font-weight:600">⚠ ${h(m)}</div>`;
 const _zdcNote = (m) => `<div style="background:var(--amber-bg);border:1px solid var(--gold-border);color:var(--amber-text);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:.84rem">${h(m)}</div>`;
 
 async function zohoDcImportStart(id) {
   const p = document.getElementById('of-more-pop'); if (p) p.classList.remove('on');
-  openModal('Import delivery from Zoho', _zdcLoad('Finding Zoho challans for this client…'), _zdcClose());
+  openModal('Import delivery from Zoho', _zdcImpSpin('Finding Zoho challans for this client…'), _zdcClose());
   const res = await api('/orders/' + id + '/zoho-dc-candidates').catch(() => null);
   if (!res || res.error) { openModal('Import delivery from Zoho', `<div class="u-muted">${h((res && res.error) || 'Could not load candidates.')}</div>`, _zdcClose()); return; }
   const rows = res.candidates || [];
@@ -1785,7 +1785,7 @@ async function zohoDcImportStart(id) {
 }
 
 async function zohoDcImportPreview(id, zohoId) {
-  openModal('Import delivery from Zoho', _zdcLoad('Reconciling the challan against this order…'), _zdcClose());
+  openModal('Import delivery from Zoho', _zdcImpSpin('Reconciling the challan against this order…'), _zdcClose());
   const p = await api('/orders/' + id + '/zoho-dc-import/preview', { method: 'POST', body: JSON.stringify({ zoho_dc_id: zohoId }) }).catch(() => null);
   if (!p || p.error) { openModal('Import delivery from Zoho', `<div class="u-muted">${h((p && p.error) || 'Could not build the preview.')}</div>`, `<button class="btn btn-secondary" ${dataAct('zohoDcImportStart', id)}>← Back</button>${_zdcClose()}`); return; }
   const rowHtml = (p.lines || []).map(l => {
@@ -1822,7 +1822,7 @@ async function zohoDcImportCommit(id, zohoId) {
 
 // Bulk worklist (super admin): every unlinked Zoho DC matched to an open order.
 async function zohoDcWorklist() {
-  openModal('Import from Zoho', _zdcLoad('Scanning synced Zoho challans…'), _zdcClose());
+  openModal('Import from Zoho', _zdcImpSpin('Scanning synced Zoho challans…'), _zdcClose());
   const res = await api('/zoho-dc-worklist').catch(() => null);
   if (!res || res.error) { openModal('Import from Zoho', `<div class="u-muted">${h((res && res.error) || 'Could not load the worklist.')}</div>`, _zdcClose()); return; }
   const rows = res.rows || [];
