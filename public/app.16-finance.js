@@ -1887,7 +1887,10 @@ function _zdcStatus(d) {
   } else if (lr.status === 'error') {
     sev = 'err'; pill = 'Last sync failed';
     headline = 'Last sync failed: ' + (lr.error || 'unknown error') + ' — press “Sync now” to retry.';
-  } else if ((hl.pending_recent || 0) > 0 || hl.headers_complete === false) {
+  } else if (hl.headers_complete === false) {
+    sev = 'prog'; pill = 'Catching up';
+    headline = `Mirroring the full history from Zoho — ${n(hl.mirrored)} of ${n(hl.reported_total)} challans so far${hl.headers_missing ? ` (${n(hl.headers_missing)} still to pull)` : ''}. Each sync fetches the next batch and the nightly sync keeps advancing it; press “Sync now” a few times to finish sooner.`;
+  } else if ((hl.pending_recent || 0) > 0) {
     sev = 'prog'; pill = 'Sync in progress';
     headline = `${n(hl.detailed)} of ${n(hl.mirrored)} challans detailed · ${n(hl.pending_recent)} recent still loading${hl.pending_old ? ` · ${n(hl.pending_old)} older load on demand` : ''}.`;
   } else if ((hl.pending_old || 0) > 0) {

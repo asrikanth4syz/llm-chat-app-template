@@ -2167,7 +2167,8 @@ async function scalarCount(env: Env, sql: string, binds: unknown[] = []): Promis
 // zoho_delivery_challans — never to inventory/orders. Non-throwing by design.
 const ZOHO_DC = {
   PER_PAGE: 200,
-  MAX_PAGES_PER_RUN: 50,
+  MAX_PAGES_PER_RUN: 50,   // resumable back-catalog crawl budget per run (10k challans); a cursor carries the rest to the next run
+  HEAD_PAGES: 5,           // newest-first pages pulled every run so recent challans stay current regardless of the backfill cursor
   DETAIL_BATCH: 100,       // per-run detail backfill cap (headers are cheap; details converge)
   DETAIL_FULL_MAX: 700,    // hard ceiling for a background recent-window detail run (Workers ~1000 subrequests/invocation)
   WRITE_CHUNK: 100,        // D1 statements per batch() call (each batch = one subrequest)
@@ -2304,9 +2305,13 @@ function zohoDcCategory(src: Record<string, unknown> | null | undefined): string
 
 async function zohoDCFetchPage(
   env: Env, token: string, page: number, fetchImpl: FetchImpl,
+  sort?: { col: string; order: "A" | "D" },
 ): Promise<{ items: Record<string, unknown>[]; hasMore: boolean; total: number }> {
   const orgId = env.ZOHO_INVENTORY_ORG_ID || env.ZOHO_BOOKS_ORG_ID || "";
   const qs = new URLSearchParams({ organization_id: orgId, per_page: String(ZOHO_DC.PER_PAGE), page: String(page) });
+  // A stable sort makes the resumable page cursor safe across runs: ascending
+  // created_time appends new challans at the tail, so earlier pages never shift.
+  if (sort) { qs.set("sort_column", sort.col); qs.set("sort_order", sort.order); }
   const headers: Record<string, string> = { "Authorization": `Zoho-oauthtoken ${token}` };
   for (let attempt = 0; ; attempt++) {
     const res = await fetchImpl(`https://www.zohoapis.${zohoDc(env)}/inventory/v1/deliverychallans?${qs.toString()}`, { headers });
@@ -2317,6 +2322,9 @@ async function zohoDCFetchPage(
       continue;
     }
     if (res.status === 401) throw new ZohoAuthError(`401 on DC page ${page}`);
+    // Sort is best-effort: if this Zoho org rejects the sort_column, retry once unsorted
+    // (the crawl still works on the default order; the cursor resume is just less stable).
+    if (res.status === 400 && sort) return zohoDCFetchPage(env, token, page, fetchImpl);
     if (!res.ok) throw new Error(`Zoho DC page ${page}: HTTP ${res.status}`);
     const data = await res.json().catch(() => ({})) as { deliverychallans?: Record<string, unknown>[]; page_context?: { has_more_page?: boolean; total?: number } };
     return {
@@ -2428,23 +2436,8 @@ interface ZohoDCSyncResult {
 // detail_ok to 0 only when Zoho reports the challan changed, so edits re-pull.
 async function zohoDCSyncHeaders(env: Env, fetchImpl: FetchImpl, now: number, r: ZohoDCSyncResult): Promise<string> {
   let token = await zohoGetToken(env, fetchImpl);
-  const headerRows: Record<string, unknown>[] = [];
-  let page = 1, hasMore = true, reAuthed = false, reportedTotal = 0;
-  while (hasMore) {
-    if (page > ZOHO_DC.MAX_PAGES_PER_RUN) { r.errors.push(`page cap ${ZOHO_DC.MAX_PAGES_PER_RUN} hit — some challans not fetched`); break; }
-    let pg;
-    try { pg = await zohoDCFetchPage(env, token, page, fetchImpl); }
-    catch (e) { if (e instanceof ZohoAuthError && !reAuthed) { token = await zohoGetToken(env, fetchImpl, true); reAuthed = true; continue; } throw e; }
-    headerRows.push(...pg.items);
-    if (pg.total > reportedTotal) reportedTotal = pg.total;
-    page++;
-    hasMore = pg.hasMore || pg.items.length >= ZOHO_DC.PER_PAGE;
-    if (pg.items.length === 0) hasMore = false;
-  }
+  let reAuthed = false, reportedTotal = 0;
   const stamp = new Date(now * 1000).toISOString();
-  // Batch the upserts: ~10k individual awaited writes blow the Worker subrequest
-  // limit (every D1 call counts) and kill the run before the detail phase. One
-  // batch() per WRITE_CHUNK rows is a single subrequest.
   const up = env.DB.prepare(
     `INSERT INTO zoho_delivery_challans
        (zoho_dc_id,dc_number,dc_date,ym,customer_id,customer_name,invoiced_status,total,currency_code,zoho_modified,synced_at,line_count,qty_count,invoice_numbers,category,detail_ok)
@@ -2458,24 +2451,63 @@ async function zohoDCSyncHeaders(env: Env, fetchImpl: FetchImpl, now: number, r:
        detail_ok=CASE WHEN COALESCE(zoho_delivery_challans.zoho_modified,'') <> excluded.zoho_modified THEN 0 ELSE zoho_delivery_challans.detail_ok END,
        zoho_modified=excluded.zoho_modified`
   );
-  const stmts: D1PreparedStatement[] = [];
-  for (const hdr of headerRows) {
-    const id = String(hdr.deliverychallan_id ?? hdr.id ?? "").trim();
-    if (!id) { r.failed++; if (r.errors.length < 50) r.errors.push("delivery challan with no id — skipped"); continue; }
-    const dcNumber = String(hdr.deliverychallan_number ?? hdr.dc_number ?? "").trim();
-    const date = String(hdr.date ?? hdr.delivery_date ?? "").trim();
-    const custId = String(hdr.customer_id ?? "").trim();
-    const custName = String(hdr.customer_name ?? "").trim();
-    const invStatus = String(hdr.invoiced_status ?? hdr.status ?? "").trim();
-    const total = Number(hdr.total ?? 0) || 0;
-    const currency = String(hdr.currency_code ?? "").trim();
-    const modified = String(hdr.last_modified_time ?? hdr.last_modified ?? "").trim();
-    stmts.push(up.bind(id, dcNumber, date, zohoDcYm(date), custId, custName, invStatus, total, currency, modified, stamp, zohoDcCategory(hdr)));
+  // One page's headers → batched upserts (every D1 call is a subrequest; batches keep
+  // a multi-thousand-row crawl inside the Worker budget). Writing per page (not once at
+  // the end) is what lets a capped run persist its progress and resume next run.
+  const writePage = async (items: Record<string, unknown>[]) => {
+    const stmts: D1PreparedStatement[] = [];
+    for (const hdr of items) {
+      const id = String(hdr.deliverychallan_id ?? hdr.id ?? "").trim();
+      if (!id) { r.failed++; if (r.errors.length < 50) r.errors.push("delivery challan with no id — skipped"); continue; }
+      const date = String(hdr.date ?? hdr.delivery_date ?? "").trim();
+      stmts.push(up.bind(
+        id, String(hdr.deliverychallan_number ?? hdr.dc_number ?? "").trim(), date, zohoDcYm(date),
+        String(hdr.customer_id ?? "").trim(), String(hdr.customer_name ?? "").trim(),
+        String(hdr.invoiced_status ?? hdr.status ?? "").trim(), Number(hdr.total ?? 0) || 0,
+        String(hdr.currency_code ?? "").trim(), String(hdr.last_modified_time ?? hdr.last_modified ?? "").trim(),
+        stamp, zohoDcCategory(hdr),
+      ));
+    }
+    for (let i = 0; i < stmts.length; i += ZOHO_DC.WRITE_CHUNK) {
+      try { await env.DB.batch(stmts.slice(i, i + ZOHO_DC.WRITE_CHUNK)); }
+      catch (e) { r.failed++; if (r.errors.length < 50) r.errors.push(`header write batch failed: ${(e as Error).message}`); }
+    }
+  };
+  const fetchPage = async (page: number, sort?: { col: string; order: "A" | "D" }) => {
+    for (;;) {
+      try { return await zohoDCFetchPage(env, token, page, fetchImpl, sort); }
+      catch (e) { if (e instanceof ZohoAuthError && !reAuthed) { token = await zohoGetToken(env, fetchImpl, true); reAuthed = true; continue; } throw e; }
+    }
+  };
+  const pageHasMore = (pg: { items: unknown[]; hasMore: boolean }) => (pg.hasMore || pg.items.length >= ZOHO_DC.PER_PAGE) && pg.items.length > 0;
+
+  // 1) HEAD — newest-first, so recently created/edited challans are always current this
+  //    run, independent of where the back-catalog cursor currently sits.
+  for (let p = 1; p <= ZOHO_DC.HEAD_PAGES; p++) {
+    const pg = await fetchPage(p, { col: "date", order: "D" });
+    if (pg.total > reportedTotal) reportedTotal = pg.total;
+    await writePage(pg.items);
+    if (!pageHasMore(pg)) break;
   }
-  for (let i = 0; i < stmts.length; i += ZOHO_DC.WRITE_CHUNK) {
-    try { await env.DB.batch(stmts.slice(i, i + ZOHO_DC.WRITE_CHUNK)); }
-    catch (e) { r.failed++; if (r.errors.length < 50) r.errors.push(`header write batch failed: ${(e as Error).message}`); }
+
+  // 2) BACKFILL — resumable ascending crawl via a persisted page cursor. Each run advances
+  //    up to MAX_PAGES_PER_RUN pages and carries the cursor forward, so the ENTIRE back
+  //    catalogue is mirrored over successive runs (never a silent permanent drop at 10k).
+  //    On reaching the end the cursor resets to 1 and a completion time is stamped.
+  let cursor = parseInt(await getConfig(env, "zoho_dc_sync_page", "1"), 10) || 1;
+  if (cursor < 1) cursor = 1;
+  let reachedEnd = false;
+  for (let i = 0; i < ZOHO_DC.MAX_PAGES_PER_RUN; i++) {
+    const pg = await fetchPage(cursor, { col: "created_time", order: "A" });
+    if (pg.total > reportedTotal) reportedTotal = pg.total;
+    await writePage(pg.items);
+    if (!pageHasMore(pg)) { reachedEnd = true; cursor = 1; break; }
+    cursor++; // next page — also the resume point if this run hits the per-run cap
   }
+  await setConfig(env, "zoho_dc_sync_page", String(cursor), "system").catch(() => {});
+  if (reachedEnd) await setConfig(env, "zoho_dc_headers_complete_at", stamp, "system").catch(() => {});
+  else r.errors.push(`back-catalog sync catching up — resuming at page ${cursor} next run`);
+
   r.reported_total = reportedTotal;
   return stamp;
 }
@@ -2822,8 +2854,10 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
        FROM zoho_delivery_challans`
   ).bind(cutoff, cutoff).first() as { mirrored?: number; detailed?: number; pending?: number; pending_recent?: number; pending_old?: number; suspicious?: number } | null;
   const reportedTotal = parseInt(await getConfig(env, "zoho_dc_reported_total", "0"), 10) || 0;
+  const mirroredN = Number(hc?.mirrored ?? 0);
+  const headersComplete = reportedTotal === 0 ? null : mirroredN >= reportedTotal;
   const health = {
-    mirrored: Number(hc?.mirrored ?? 0),
+    mirrored: mirroredN,
     detailed: Number(hc?.detailed ?? 0),
     pending: Number(hc?.pending ?? 0),
     pending_recent: Number(hc?.pending_recent ?? 0),
@@ -2832,7 +2866,12 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
     reported_total: reportedTotal,
     recent_months: ZOHO_DC.RECENT_MONTHS,
     recent_cutoff: cutoff,
-    headers_complete: reportedTotal === 0 ? null : Number(hc?.mirrored ?? 0) >= reportedTotal,
+    headers_complete: headersComplete,
+    // Back-catalog crawl state: how many Zoho reports we still have to mirror, and
+    // whether a resumable crawl is mid-flight (cursor past page 1).
+    headers_missing: reportedTotal > 0 ? Math.max(0, reportedTotal - mirroredN) : 0,
+    backfill_page: parseInt(await getConfig(env, "zoho_dc_sync_page", "1"), 10) || 1,
+    headers_complete_at: (await getConfig(env, "zoho_dc_headers_complete_at", "")) || null,
     // "Complete" means the eager recent window is fully detailed; older challans
     // are expected to load on demand, so they don't count against completeness.
     details_complete: Number(hc?.pending_recent ?? 0) === 0 && Number(hc?.mirrored ?? 0) > 0,
@@ -5561,7 +5600,7 @@ export { istToday, daysBetweenIST, overdueDays, toPaise, fromPaise, formatMoney,
          agingBucket, selectTier, computeDSO, ensureArSchema, DEFAULT_TIER_RULES,
          SEND_CRON, BOOKS_SYNC_CRON, CONTACT_SYNC_CRON, runBooksScheduledDelta, resolveEffectiveDue, addDaysIST, computeArKpis, _arLedger, indianFYRange };
 export { runZohoContactSync };
-export { reconcileZohoDCDeleted, zohoDCProbe, zohoDcCategory };
+export { reconcileZohoDCDeleted, zohoDCProbe, zohoDcCategory, zohoDCSyncHeaders };
 
 // ============================================================================
 // Milestone 006 — Quotations: entitlement gate (Slice 2).
