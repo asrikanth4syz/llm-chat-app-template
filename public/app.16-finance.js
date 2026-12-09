@@ -1412,7 +1412,7 @@ function _zdcSorted(list) {
 
 async function renderZohoDC(main) {
   main.innerHTML = `<div class="loading-state"><div class="spinner"></div><p>Loading delivery challans…</p></div>`;
-  const data = await api('/integrations/zoho-inventory/delivery-challans');
+  const data = await api('/integrations/zoho-inventory/delivery-challans' + _zdcQuery());
   if (!data) { main.innerHTML = `<div class="card" style="padding:20px">Unable to load delivery challans.</div>`; return; }
   _ZDC.data = data;
   _zdcPaint(main);
@@ -1592,7 +1592,7 @@ function zdcMonthToggle() { _ZDC.monthOpen = !_ZDC.monthOpen; _zdcRefreshMonth()
 function zdcMonthCheck(ym) {
   const i = _ZDC.months.indexOf(ym);
   if (i >= 0) _ZDC.months.splice(i, 1); else _ZDC.months.push(ym);
-  _zdcRenderTable(); _zdcRefreshMonth(); _zdcMaybeAutoLoad();
+  _zdcRefreshMonth(); _zdcLoad();
 }
 function zdcMonthPreset(kind) {
   const avail = new Set(_zdcAvailMonths());
@@ -1601,7 +1601,7 @@ function zdcMonthPreset(kind) {
   else if (kind === 'l3') sel = _zdcRecentYms(3);
   else if (kind === 'fy') sel = _zdcFyYms();
   _ZDC.months = sel.filter(y => avail.has(y));
-  _zdcRenderTable(); _zdcRefreshMonth(); _zdcMaybeAutoLoad();
+  _zdcRefreshMonth(); _zdcLoad();
 }
 
 function _zdcVisible() {
@@ -1666,16 +1666,38 @@ function _zdcRenderTable() {
     const qty = list.reduce((s, r) => s + Number(r.qty_count || 0), 0);
     const val = list.reduce((s, r) => s + Number(r.total || 0), 0);
     const invN = list.filter(r => _zdcInvKey(r.invoiced_status) === 'inv').length;
-    sumEl.innerHTML = `<b>${list.length}</b> challans · <b>${lns.toLocaleString('en-IN')}</b> lines · <b>${qty.toLocaleString('en-IN')}</b> qty · <b>${_zdcINR(val)}</b> · <b>${invN}</b> invoiced`;
+    const d = _ZDC.data || {};
+    const capNote = d.limited
+      ? ` · <span style="color:var(--warning,#b45309)">showing newest ${Number(d.row_limit || list.length).toLocaleString('en-IN')} of ${Number(d.total_matched || 0).toLocaleString('en-IN')} matches — filter by customer, month or search to reach the rest</span>`
+      : '';
+    sumEl.innerHTML = `<b>${list.length}</b> challans · <b>${lns.toLocaleString('en-IN')}</b> lines · <b>${qty.toLocaleString('en-IN')}</b> qty · <b>${_zdcINR(val)}</b> · <b>${invN}</b> invoiced${capNote}`;
   }
 }
 
 // ── delegated handlers (top-level globals) ──
-function zdcPickCust(v) { _ZDC.cust = v || 'all'; _zdcRenderTable(); _zdcMaybeAutoLoad(); }
-// When the user drills into a specific customer/month and the shown set is small,
-// fetch the missing detail for exactly those rows automatically.
+// Filtering is server-side: the register mirrors thousands of challans but ships at
+// most ZOHO_DC_LIST_LIMIT rows, so customer / month / search must go to the backend
+// (not just filter the page) or an older challan would be unreachable. Build the query
+// from the current filter state and reload, then render.
+function _zdcQuery() {
+  const p = new URLSearchParams();
+  if (_ZDC.cust && _ZDC.cust !== 'all') p.set('customer', _ZDC.cust);
+  if (_ZDC.months.length) p.set('month', _ZDC.months.join(','));
+  const q = (_ZDC.q || '').trim(); if (q) p.set('q', q);
+  const s = p.toString(); return s ? ('?' + s) : '';
+}
+async function _zdcLoad() {
+  const data = await api('/integrations/zoho-inventory/delivery-challans' + _zdcQuery());
+  if (!data) return;
+  _ZDC.data = data;
+  _zdcRenderTable();
+  _zdcMaybeAutoLoad();
+}
+function zdcPickCust(v) { _ZDC.cust = v || 'all'; _zdcLoad(); }
+// When the user has narrowed the view (customer, month, or a search) and the shown set
+// is small, fetch the missing detail for exactly those rows automatically.
 function _zdcMaybeAutoLoad() {
-  const narrowed = _ZDC.cust !== 'all' || _ZDC.months.length > 0;
+  const narrowed = _ZDC.cust !== 'all' || _ZDC.months.length > 0 || !!(_ZDC.q || '').trim();
   const missing = _zdcShownMissing();
   if (narrowed && missing.length && missing.length <= 40) zdcLoadShown(true);
 }
@@ -1694,7 +1716,8 @@ async function zdcLoadShown(auto) {
   await zdcRefresh(); // re-pull health + header counts so the status panel is accurate
   if (!auto) showToast('Detail loaded.', 'success');
 }
-function zdcSearch(v) { _ZDC.q = v || ''; _zdcRenderTable(); }
+let _zdcQT = null;
+function zdcSearch(v) { _ZDC.q = v || ''; if (_zdcQT) clearTimeout(_zdcQT); _zdcQT = setTimeout(_zdcLoad, 320); }
 function zdcSetInv(k) { _ZDC.inv = k; _zdcPaint(); }
 const _ZDC_CATEGORIES = ['Pantry', 'Stationary', 'Water', 'Fruit', 'Detox'];
 function _zdcCatSelect(r) {
@@ -1775,7 +1798,7 @@ function zdcSort(col) {
 }
 function zdcToggleHelp() { _ZDC.help = !_ZDC.help; _zdcPaint(); }
 async function zdcRefresh() {
-  const data = await api('/integrations/zoho-inventory/delivery-challans');
+  const data = await api('/integrations/zoho-inventory/delivery-challans' + _zdcQuery());
   if (data) { _ZDC.data = data; _zdcPaint(); }
 }
 // Auto-refresh the panel a few times after a sync starts, so headers appear and

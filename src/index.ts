@@ -2767,8 +2767,10 @@ async function handleZohoDCWebhookRotate(request: Request, env: Env): Promise<Re
 }
 
 // GET /api/integrations/zoho-inventory/delivery-challans — the finance register.
-// Filters: ?customer=<id> &month=YYYY-MM &q=<text>. Returns rows + the distinct
-// customer and month lists (for the dropdowns) + last-synced + configured flag.
+// Filters: ?customer=<id> &month=YYYY-MM[,YYYY-MM…] &q=<text>, all applied server-side
+// so any mirrored challan is reachable (not just the newest page). Returns rows + the
+// distinct customer and month lists (for the dropdowns) + last-synced + configured flag.
+const ZOHO_DC_LIST_LIMIT = 2000;
 async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
@@ -2780,7 +2782,11 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   const q = (url.searchParams.get("q") || "").trim().toLowerCase();
   const where: string[] = []; const binds: unknown[] = [];
   if (customer) { where.push("z.customer_id = ?"); binds.push(customer); }
-  if (month) { where.push("z.ym = ?"); binds.push(month); }
+  // month may be a single YYYY-MM or a comma list (the register's multi-month picker),
+  // filtered server-side so a month far down the history is still reachable.
+  const months = month.split(",").map((s) => s.trim()).filter((s) => /^\d{4}-\d{2}$/.test(s));
+  if (months.length === 1) { where.push("z.ym = ?"); binds.push(months[0]); }
+  else if (months.length > 1) { where.push(`z.ym IN (${months.map(() => "?").join(",")})`); binds.push(...months); }
   if (q) { where.push("(LOWER(z.dc_number) LIKE ? OR LOWER(z.customer_name) LIKE ? OR LOWER(z.invoice_numbers) LIKE ?)"); binds.push(`%${q}%`, `%${q}%`, `%${q}%`); }
   // The display name comes from the SmartPantry client record: match the Zoho contact
   // id first, then fall back to the legal name (clients.name) for clients that were
@@ -2795,7 +2801,11 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
                  ) AS client_display_name
                FROM zoho_delivery_challans z
                ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-               ORDER BY z.dc_date DESC, z.dc_number DESC LIMIT 1000`;
+               ORDER BY z.dc_date DESC, z.dc_number DESC LIMIT ${ZOHO_DC_LIST_LIMIT}`;
+  // How many rows match the filter in total, so the UI can say "showing N of M" and the
+  // user knows to narrow further rather than assume the rest are missing from Zoho.
+  const totalMatched = await scalarCount(env,
+    `SELECT COUNT(*) AS n FROM zoho_delivery_challans z ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`, binds);
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
   const rows: Record<string, unknown>[] = (results as Record<string, unknown>[]).map((rw) => ({
     ...rw,
@@ -2887,6 +2897,9 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
     missing_secrets: await zohoMissingSecrets(env),
     health,
     count: rows.length,
+    total_matched: totalMatched,
+    limited: totalMatched > rows.length,
+    row_limit: ZOHO_DC_LIST_LIMIT,
   });
 }
 

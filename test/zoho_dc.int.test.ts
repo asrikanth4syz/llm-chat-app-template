@@ -106,6 +106,20 @@ describe("Zoho Delivery Challans register", () => {
     expect(body.rows[0].dc_number).toBe("DC-00051");
   });
 
+  it("filters multiple months server-side and reports the matched total", async () => {
+    // Both Nov (3) and Oct (1) seeded rows; a comma list returns them all.
+    const body = await (await get(`${LIST}?month=2026-11,2026-10`, finTok)).json() as any;
+    expect(body.rows.length).toBe(4);
+    expect(new Set(body.rows.map((r: any) => r.ym))).toEqual(new Set(["2026-11", "2026-10"]));
+    // The contract the UI needs to know a result is complete vs. capped.
+    expect(body.total_matched).toBe(4);
+    expect(body.limited).toBe(false);
+    expect(typeof body.row_limit).toBe("number");
+    // An invalid month token is ignored (no injection, no crash) → falls back to all rows.
+    const all = await (await get(`${LIST}?month=not-a-month`, finTok)).json() as any;
+    expect(all.rows.length).toBeGreaterThanOrEqual(4);
+  });
+
   it("reports detail completeness in health (all pending until detail is fetched)", async () => {
     const body = await (await get(LIST, finTok)).json() as any;
     expect(body.health.mirrored).toBe(4);
