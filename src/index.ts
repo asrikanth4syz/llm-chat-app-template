@@ -2792,14 +2792,7 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   // The display name comes from the SmartPantry client record: match the Zoho contact
   // id first, then fall back to the legal name (clients.name) for clients that were
   // never linked by Zoho id. This keeps the column populated across the board.
-  const sql = `SELECT z.zoho_dc_id,z.dc_number,z.dc_date,z.ym,z.customer_id,z.customer_name,z.line_count,z.qty_count,z.invoiced_status,z.invoice_numbers,z.total,z.currency_code,z.detail_ok,z.category,z.missing_in_zoho,z.display_name_override,
-                 (SELECT c0.id FROM clients c0 WHERE c0.zoho_contact_id = z.customer_id LIMIT 1) AS client_linked_id,
-                 (SELECT COUNT(*) FROM clients c3 WHERE LOWER(c3.name) = LOWER(z.customer_name)) AS name_match_count,
-                 COALESCE(
-                   NULLIF(z.display_name_override,''),
-                   (SELECT c1.display_name FROM clients c1 WHERE c1.zoho_contact_id = z.customer_id AND COALESCE(c1.display_name,'') <> '' LIMIT 1),
-                   (SELECT c2.display_name FROM clients c2 WHERE LOWER(c2.name) = LOWER(z.customer_name) AND COALESCE(c2.display_name,'') <> '' LIMIT 1)
-                 ) AS client_display_name
+  const sql = `SELECT z.zoho_dc_id,z.dc_number,z.dc_date,z.ym,z.customer_id,z.customer_name,z.line_count,z.qty_count,z.invoiced_status,z.invoice_numbers,z.total,z.currency_code,z.detail_ok,z.category,z.missing_in_zoho,z.display_name_override
                FROM zoho_delivery_challans z
                ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
                ORDER BY z.dc_date DESC, z.dc_number DESC LIMIT ${where.length ? ZOHO_DC_LIST_MAX : ZOHO_DC_LIST_DEFAULT}`;
@@ -2808,10 +2801,41 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   const totalMatched = await scalarCount(env,
     `SELECT COUNT(*) AS n FROM zoho_delivery_challans z ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`, binds);
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
-  const rows: Record<string, unknown>[] = (results as Record<string, unknown>[]).map((rw) => ({
-    ...rw,
-    invoice_numbers: (() => { try { return JSON.parse(String(rw.invoice_numbers || "[]")); } catch { return []; } })(),
-  }));
+  // Resolve each challan's SmartPantry display name WITHOUT per-row correlated subqueries.
+  // The old query ran up to four `LOWER(clients.name)=…` scans PER ROW, i.e. O(rows ×
+  // clients) — on a large clients table that made the page take tens of seconds. Instead,
+  // fetch only the clients that match THIS page's customers (by Zoho contact id, then by
+  // legal name), bounded by the page size, and resolve in memory.
+  const resArr = results as Array<Record<string, unknown>>;
+  const custIds = [...new Set(resArr.map((r) => String(r.customer_id || "")).filter(Boolean))];
+  const custNames = [...new Set(resArr.map((r) => String(r.customer_name || "").toLowerCase()).filter(Boolean))];
+  const byContact = new Map<string, { id: string; display_name: string }>();
+  const byLowerName = new Map<string, { count: number; display_name: string }>();
+  for (let i = 0; i < custIds.length; i += D1_IN_CHUNK) {
+    const part = custIds.slice(i, i + D1_IN_CHUNK);
+    const r = await env.DB.prepare(`SELECT id, COALESCE(display_name,'') AS dn, zoho_contact_id AS zc FROM clients WHERE zoho_contact_id IN (${part.map(() => "?").join(",")})`).bind(...part).all();
+    for (const c of (r.results || []) as Array<Record<string, unknown>>) byContact.set(String(c.zc), { id: String(c.id), display_name: String(c.dn) });
+  }
+  for (let i = 0; i < custNames.length; i += D1_IN_CHUNK) {
+    const part = custNames.slice(i, i + D1_IN_CHUNK);
+    const r = await env.DB.prepare(`SELECT COALESCE(display_name,'') AS dn, LOWER(name) AS ln FROM clients WHERE LOWER(name) IN (${part.map(() => "?").join(",")})`).bind(...part).all();
+    for (const c of (r.results || []) as Array<Record<string, unknown>>) {
+      const ln = String(c.ln); const e = byLowerName.get(ln) || { count: 0, display_name: "" };
+      e.count++; if (!e.display_name && c.dn) e.display_name = String(c.dn); byLowerName.set(ln, e);
+    }
+  }
+  const rows: Record<string, unknown>[] = resArr.map((rw) => {
+    const byC = byContact.get(String(rw.customer_id || ""));
+    const byN = byLowerName.get(String(rw.customer_name || "").toLowerCase());
+    const override = String(rw.display_name_override || "");
+    return {
+      ...rw,
+      invoice_numbers: (() => { try { return JSON.parse(String(rw.invoice_numbers || "[]")); } catch { return []; } })(),
+      client_linked_id: byC ? byC.id : null,
+      name_match_count: byN ? byN.count : 0,
+      client_display_name: override || (byC && byC.display_name) || (byN && byN.display_name) || null,
+    };
+  });
   // Cross-reference Zoho Books: Inventory's DC detail often omits the linked invoice,
   // so fill each DC's invoice number(s) from ar_invoices (the finance system of record)
   // where an invoice is linked to this DC (ar_invoices.dc_id = dc_number, set during the
