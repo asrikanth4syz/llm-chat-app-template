@@ -2770,7 +2770,8 @@ async function handleZohoDCWebhookRotate(request: Request, env: Env): Promise<Re
 // Filters: ?customer=<id> &month=YYYY-MM[,YYYY-MM…] &q=<text>, all applied server-side
 // so any mirrored challan is reachable (not just the newest page). Returns rows + the
 // distinct customer and month lists (for the dropdowns) + last-synced + configured flag.
-const ZOHO_DC_LIST_LIMIT = 2000;
+const ZOHO_DC_LIST_DEFAULT = 300;  // unfiltered first paint — small + fast
+const ZOHO_DC_LIST_MAX = 2000;     // a filtered view (customer / month / search) returns more
 async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
@@ -2801,7 +2802,7 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
                  ) AS client_display_name
                FROM zoho_delivery_challans z
                ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-               ORDER BY z.dc_date DESC, z.dc_number DESC LIMIT ${ZOHO_DC_LIST_LIMIT}`;
+               ORDER BY z.dc_date DESC, z.dc_number DESC LIMIT ${where.length ? ZOHO_DC_LIST_MAX : ZOHO_DC_LIST_DEFAULT}`;
   // How many rows match the filter in total, so the UI can say "showing N of M" and the
   // user knows to narrow further rather than assume the rest are missing from Zoho.
   const totalMatched = await scalarCount(env,
@@ -2899,7 +2900,7 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
     count: rows.length,
     total_matched: totalMatched,
     limited: totalMatched > rows.length,
-    row_limit: ZOHO_DC_LIST_LIMIT,
+    row_limit: where.length ? ZOHO_DC_LIST_MAX : ZOHO_DC_LIST_DEFAULT,
   });
 }
 
