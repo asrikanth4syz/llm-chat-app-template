@@ -1,5 +1,5 @@
 import { Env, JWTPayload } from "./types";
-import { hashPassword, verifyPassword, needsRehash, secureOtp, hashOtp, verifyOtp } from "./auth_crypto";
+import { hashPassword, verifyPassword, needsRehash, secureOtp, hashOtp, verifyOtp, configurePbkdf2 } from "./auth_crypto";
 import { validatePassword } from "./auth_policy";
 import {
   periodWindow, nextPeriodStart, floorMinimum, validateBudgetAmount, changeDelta,
@@ -7613,6 +7613,7 @@ export default {
   },
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    configurePbkdf2(env.PBKDF2_ITERS); // prod default 600k; test/dev may lower it via env
     if (request.method === "OPTIONS") return withSecurityHeaders(cors());
     // Public, token-gated gifting sample approval page (no login) — before static assets.
     if (url.pathname.startsWith("/gift-approve/")) return withSecurityHeaders(await handleGiftApprove(request, env, url));

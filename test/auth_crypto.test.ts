@@ -1,13 +1,13 @@
 import { describe, it, expect } from "vitest";
 import {
   hashPassword, verifyPassword, needsRehash,
-  secureOtp, hashOtp, verifyOtp, ctEq, PBKDF2_ITERS,
+  secureOtp, hashOtp, verifyOtp, ctEq,
 } from "../src/auth_crypto";
 
 describe("password hashing", () => {
   it("round-trips a password in the v2 format", async () => {
     const h = await hashPassword("correct horse battery staple");
-    expect(h.startsWith(`v2:${PBKDF2_ITERS}:`)).toBe(true);
+    expect(h).toMatch(/^v2:\d+:[0-9a-f]+:[0-9a-f]+$/); // v2:<iters>:<salt>:<hash>
     expect(await verifyPassword("correct horse battery staple", h)).toBe(true);
     expect(await verifyPassword("wrong password entirely", h)).toBe(false);
   });

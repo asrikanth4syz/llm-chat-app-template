@@ -27,6 +27,7 @@ export interface Env {
   MSG91_AUTH_KEY: string;
   OTP_EXPIRY_MINUTES: string;
   OTP_ENABLED: string;
+  PBKDF2_ITERS?: string;   // password-hash cost; prod 600000, test/dev may lower it
 }
 
 export interface JWTPayload {

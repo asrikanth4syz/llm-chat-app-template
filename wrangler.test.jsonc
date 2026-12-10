@@ -49,6 +49,7 @@
 		"TWILIO_FROM_NUMBER": "",
 		"MSG91_AUTH_KEY": "",
 		"OTP_EXPIRY_MINUTES": "5",
-		"OTP_ENABLED": "false"
+		"OTP_ENABLED": "false",
+		"PBKDF2_ITERS": "1000"
 	}
 }

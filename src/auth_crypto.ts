@@ -7,9 +7,20 @@
 // they still verify, and callers can upgrade them to the current parameters on
 // the next successful sign-in (see needsRehash).
 
-export const PBKDF2_ITERS = 600000;   // current cost — OWASP floor for PBKDF2-HMAC-SHA256
-export const PBKDF2_LEGACY = 100000;  // cost used by pre-v2 hashes
-const OTP_ITERS = 100000;             // one-time codes: short-lived + attempt-capped, so a lighter cost is fine
+export const PBKDF2_DEFAULT_ITERS = 600000; // OWASP floor for PBKDF2-HMAC-SHA256 — the production cost
+export const PBKDF2_LEGACY = 100000;        // cost used by pre-v2 hashes
+const OTP_ITERS = 100000;                   // one-time codes: short-lived + attempt-capped, so a lighter cost is fine
+
+// Active cost for NEW password hashes. Defaults to the production value; a test/dev
+// environment can lower it (configurePbkdf2 from env.PBKDF2_ITERS) so the suite's
+// many logins don't each pay the full cost. Never affects verification of existing
+// hashes — those carry their own iteration count.
+let PW_ITERS = PBKDF2_DEFAULT_ITERS;
+export function configurePbkdf2(iters?: number | string | null): void {
+  const n = typeof iters === "string" ? parseInt(iters, 10) : iters;
+  if (n && n >= 1000) PW_ITERS = n;
+}
+export function activePbkdf2Iters(): number { return PW_ITERS; }
 
 function hex(b: Uint8Array): string {
   return Array.from(b).map((x) => x.toString(16).padStart(2, "0")).join("");
@@ -41,14 +52,14 @@ export function ctEq(a: string, b: string): boolean {
 
 export async function hashPassword(pw: string): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
-  return `v2:${PBKDF2_ITERS}:${hex(salt)}:${await pbkdf2Hex(pw, salt, PBKDF2_ITERS)}`;
+  return `v2:${PW_ITERS}:${hex(salt)}:${await pbkdf2Hex(pw, salt, PW_ITERS)}`;
 }
 
 export async function verifyPassword(pw: string, stored: string): Promise<boolean> {
   let iters = PBKDF2_LEGACY, saltHex = "", hashHex = "";
   if (stored.startsWith("v2:")) {
     const p = stored.split(":");
-    iters = parseInt(p[1], 10) || PBKDF2_ITERS;
+    iters = parseInt(p[1], 10) || PBKDF2_DEFAULT_ITERS;
     saltHex = p[2] || "";
     hashHex = p[3] || "";
   } else {
@@ -64,7 +75,7 @@ export async function verifyPassword(pw: string, stored: string): Promise<boolea
 /** True if a stored password hash isn't at the current parameters and should be
  *  re-hashed on next successful sign-in. */
 export function needsRehash(stored: string): boolean {
-  return !stored.startsWith(`v2:${PBKDF2_ITERS}:`);
+  return !stored.startsWith(`v2:${PW_ITERS}:`);
 }
 
 /** Cryptographically secure, unbiased 6-digit numeric code. */
