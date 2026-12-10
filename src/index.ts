@@ -1,4 +1,6 @@
 import { Env, JWTPayload } from "./types";
+import { hashPassword, verifyPassword, needsRehash, secureOtp, hashOtp, verifyOtp } from "./auth_crypto";
+import { validatePassword } from "./auth_policy";
 import {
   periodWindow, nextPeriodStart, floorMinimum, validateBudgetAmount, changeDelta,
   decideRevisionStatus, poBalance, summarizeLedger, evaluateOrderWarnings, type PeriodType,
@@ -58,21 +60,9 @@ async function verifyJWT(token: string, secret: string): Promise<JWTPayload | nu
   } catch { return null; }
 }
 
-async function hashPassword(pw: string): Promise<string> {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const hex = (b: Uint8Array) => Array.from(b).map(x=>x.toString(16).padStart(2,"0")).join("");
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({name:"PBKDF2",salt,iterations:100000,hash:"SHA-256"}, key, 256);
-  return `${hex(salt)}:${hex(new Uint8Array(bits))}`;
-}
-
-async function verifyPassword(pw: string, stored: string): Promise<boolean> {
-  const [saltHex, hashHex] = stored.split(":");
-  const salt = new Uint8Array(saltHex.match(/.{2}/g)!.map(b=>parseInt(b,16)));
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({name:"PBKDF2",salt,iterations:100000,hash:"SHA-256"}, key, 256);
-  return Array.from(new Uint8Array(bits)).map(b=>b.toString(16).padStart(2,"0")).join("") === hashHex;
-}
+// Password & one-time-code hashing live in ./auth_crypto (imported above):
+// hashPassword / verifyPassword (PBKDF2 v2, 600k iters, legacy-compatible),
+// needsRehash, secureOtp, hashOtp, verifyOtp.
 
 // ── Helpers ──────────────────────────────────────────────────────────
 function json(data: unknown, status = 200): Response {
@@ -8172,6 +8162,10 @@ export default {
 const LOGIN_MAX_FAILS = 5;      // attempts before lockout
 const LOGIN_WINDOW_MIN = 15;    // rolling window for counting failures
 const LOGIN_LOCKOUT_MIN = 15;   // lockout duration once tripped
+// Privileged roles are counted but never hard-locked, so an attacker can't lock
+// an admin out by spamming their email (NIST/anti-lockout). They still face the
+// throttle counter for monitoring; a progressive per-request delay is a later step.
+const PRIVILEGED_NOLOCK_ROLES = new Set(["super_admin", "ops_manager", "ops", "admin", "finance", "procurement"]);
 
 async function loginLockedFor(env: Env, email: string): Promise<number> {
   try {
@@ -8184,7 +8178,7 @@ async function loginLockedFor(env: Env, email: string): Promise<number> {
   } catch { /* table missing — treat as unlocked */ }
   return 0;
 }
-async function loginRecordFail(env: Env, email: string): Promise<void> {
+async function loginRecordFail(env: Env, email: string, opts: { noLock?: boolean } = {}): Promise<void> {
   const now = Date.now();
   try {
     const row = await env.DB.prepare("SELECT fails, first_fail FROM login_throttle WHERE email=?")
@@ -8193,7 +8187,7 @@ async function loginRecordFail(env: Env, email: string): Promise<void> {
     const withinWindow = row && (now - firstMs) <= LOGIN_WINDOW_MIN * 60000;
     const fails = withinWindow ? (Number(row?.fails) || 0) + 1 : 1;
     const firstFail = withinWindow ? (row?.first_fail as string) : new Date(now).toISOString();
-    const lockedUntil = fails >= LOGIN_MAX_FAILS ? new Date(now + LOGIN_LOCKOUT_MIN * 60000).toISOString() : null;
+    const lockedUntil = (!opts.noLock && fails >= LOGIN_MAX_FAILS) ? new Date(now + LOGIN_LOCKOUT_MIN * 60000).toISOString() : null;
     await env.DB.prepare("INSERT OR REPLACE INTO login_throttle (email, fails, first_fail, locked_until) VALUES (?,?,?,?)")
       .bind(email, fails, firstFail, lockedUntil).run();
   } catch { /* non-fatal */ }
@@ -8222,20 +8216,28 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
   // accept them during the transition, but upgrade to PBKDF2 on the spot below so
   // plaintext is removed. Startup migration handles accounts that never log in.
   else if (hash.startsWith("SEED:")) { valid = password === hash.slice(5); wasSeed = valid; }
-  if (!valid) { await loginRecordFail(env, emailKey); return json({error:"Invalid credentials"}, 401); }
+  if (!valid) {
+    await loginRecordFail(env, emailKey, { noLock: PRIVILEGED_NOLOCK_ROLES.has(String(row.role)) });
+    return json({error:"Invalid credentials"}, 401);
+  }
 
   await loginClearFails(env, emailKey); // successful credentials — reset the counter
   if (wasSeed) {
+    try { await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
+      .bind("hash:" + await hashPassword(password), row.id).run(); } catch { /* non-fatal */ }
+  } else if (hash.startsWith("hash:") && needsRehash(hash.slice(5))) {
+    // Legacy PBKDF2 (100k) → upgrade to current parameters now that we have the
+    // plaintext in hand. Never blocks login if it fails.
     try { await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
       .bind("hash:" + await hashPassword(password), row.id).run(); } catch { /* non-fatal */ }
   }
 
   // If OTP enabled, issue a partial token and require OTP step
   if (env.OTP_ENABLED === "true") {
-    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    const otp = secureOtp();
     const exp = new Date(Date.now() + parseInt(env.OTP_EXPIRY_MINUTES||"5") * 60000).toISOString();
     await env.DB.prepare("INSERT OR REPLACE INTO otp_store (email,code,expires_at,attempts) VALUES (?,?,?,0)")
-      .bind(email, otp, exp).run();
+      .bind(email, await hashOtp(otp), exp).run();
     await sendEmail(env, email, "Vistarone OTP",
       `Your login OTP is: ${otp}\nValid for ${env.OTP_EXPIRY_MINUTES||5} minutes.`,
       `<p>Your Vistarone login OTP is: <b style="font-size:24px">${otp}</b></p><p>Valid for ${env.OTP_EXPIRY_MINUTES||5} minutes.</p>`);
@@ -8251,10 +8253,10 @@ async function handleOTPSend(request: Request, env: Env): Promise<Response> {
   const user = await env.DB.prepare("SELECT * FROM users WHERE email=? AND active=1").bind(email).first() as Record<string,string>|null;
   if (!user) return json({ok:true}); // security: don't reveal user existence
 
-  const otp = String(Math.floor(100000 + Math.random() * 900000));
+  const otp = secureOtp();
   const exp = new Date(Date.now() + parseInt(env.OTP_EXPIRY_MINUTES||"5") * 60000).toISOString();
   await env.DB.prepare("INSERT OR REPLACE INTO otp_store (email,code,expires_at,attempts) VALUES (?,?,?,0)")
-    .bind(email, otp, exp).run();
+    .bind(email, await hashOtp(otp), exp).run();
   await sendEmail(env, email, "Vistarone OTP", `Your OTP is: ${otp}`);
   if (user.phone) await sendSMS(env, user.phone, otp);
   return json({ok:true});
@@ -8271,7 +8273,7 @@ async function handleOTPVerify(request: Request, env: Env): Promise<Response> {
     return json({error:"OTP expired"}, 400);
   }
   if ((record.attempts as number) >= 5) return json({error:"Too many attempts"}, 429);
-  if (record.code !== otp) {
+  if (!(await verifyOtp(otp, String(record.code)))) {
     await env.DB.prepare("UPDATE otp_store SET attempts=attempts+1 WHERE email=?").bind(email).run();
     return json({error:"Invalid OTP"}, 400);
   }
@@ -16013,6 +16015,10 @@ async function handleCreateUser(request: Request, env: Env): Promise<Response> {
   const denied = requireUser(user); if (denied) return denied;
   if (user!.role !== "super_admin") return json({error:"Forbidden"}, 403);
   const body = await request.json() as Record<string,string>;
+  if (body.password && (await getConfig(env, "auth_enforce_policy", "")) === "1") {
+    const v = validatePassword(body.password, { email: body.email, name: body.name });
+    if (!v.ok) return json({ error: v.errors.join(" ") }, 400);
+  }
   const id = `u${uid().slice(0,6)}`;
   const ph = `hash:${await hashPassword(body.password||"password")}`;
   const initials = body.name.split(" ").map((w:string)=>w[0]).join("").slice(0,2).toUpperCase();
@@ -16159,6 +16165,10 @@ async function handlePatchProfile(request: Request, env: Env): Promise<Response>
     else if (hash.startsWith("SEED:")) valid = body.current_password === hash.slice(5);
     else                                valid = body.current_password === hash;
     if (!valid) return json({error:"Current password is incorrect"}, 400);
+    if ((await getConfig(env, "auth_enforce_policy", "")) === "1") {
+      const v = validatePassword(body.new_password, { email: user!.email, name: body.name || user!.name });
+      if (!v.ok) return json({ error: v.errors.join(" ") }, 400);
+    }
     fields.push("password_hash=?"); vals.push(`hash:${await hashPassword(body.new_password)}`);
   }
 
