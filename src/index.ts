@@ -112,17 +112,30 @@ function withSecurityHeaders(res: Response): Response {
 }
 function uid(): string { return crypto.randomUUID().replace(/-/g,"").slice(0,16); }
 
+// Session-revocation enforcement flag, cached per isolate (short TTL) so the hot
+// path reads app_config at most once every few seconds, not on every request. A
+// flip takes effect within the TTL in production; tests reset it via
+// __resetSessionFlagCache for determinism.
+let _sessFlag: { on: boolean; at: number } | null = null;
+async function sessionCheckEnabled(env: Env): Promise<boolean> {
+  const now = Date.now();
+  if (_sessFlag && now - _sessFlag.at < 5000) return _sessFlag.on;
+  const on = (await getConfig(env, "auth_session_check", "")) === "1";
+  _sessFlag = { on, at: now };
+  return on;
+}
+export function __resetSessionFlagCache(): void { _sessFlag = null; }
+
 async function getUser(req: Request, env: Env): Promise<JWTPayload | null> {
   const auth = req.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return null;
   const payload = await verifyJWT(auth.slice(7), env.JWT_SECRET);
   if (!payload) return null;
-  // Instant revocation: when the "auth_session_check" flag is on, confirm the
-  // account is still active and the token's version still matches the user row —
-  // one small indexed read per request. Off by default. Fails open on any DB/schema
-  // error so a missing column can never lock everyone out.
+  // Instant revocation: only when enabled (cached flag → no per-request config read
+  // while off). Confirms the account is still active and the token's version matches
+  // the user row. Fails open on any DB/schema error so it can never lock everyone out.
   try {
-    if ((await getConfig(env, "auth_session_check", "")) === "1") {
+    if (await sessionCheckEnabled(env)) {
       const row = await env.DB.prepare("SELECT active, token_version FROM users WHERE id=?")
         .bind(payload.sub).first() as { active?: number; token_version?: number } | null;
       if (!row || Number(row.active) === 0) return null;
