@@ -12,6 +12,13 @@ export default defineWorkersConfig({
     // too tight (a timeout mid-test also corrupts the pool's isolated-storage stack).
     testTimeout: 30000,
     hookTimeout: 60000,
+    // The Workers pool occasionally throws a workerd-internal "RangeError: Maximum
+    // call stack size exceeded" from value marshalling ("Uncaught (in promise)")
+    // that lands on whatever request coincides with it — a runtime/harness crash,
+    // not an assertion failure, and it does not cascade. Retry transient failures a
+    // couple of times so this known flake doesn't fail the whole run; a genuinely
+    // broken test still fails every attempt.
+    retry: 2,
     poolOptions: {
       workers: {
         singleWorker: true,
