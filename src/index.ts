@@ -115,7 +115,21 @@ function uid(): string { return crypto.randomUUID().replace(/-/g,"").slice(0,16)
 async function getUser(req: Request, env: Env): Promise<JWTPayload | null> {
   const auth = req.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return null;
-  return verifyJWT(auth.slice(7), env.JWT_SECRET);
+  const payload = await verifyJWT(auth.slice(7), env.JWT_SECRET);
+  if (!payload) return null;
+  // Instant revocation: when the "auth_session_check" flag is on, confirm the
+  // account is still active and the token's version still matches the user row —
+  // one small indexed read per request. Off by default. Fails open on any DB/schema
+  // error so a missing column can never lock everyone out.
+  try {
+    if ((await getConfig(env, "auth_session_check", "")) === "1") {
+      const row = await env.DB.prepare("SELECT active, token_version FROM users WHERE id=?")
+        .bind(payload.sub).first() as { active?: number; token_version?: number } | null;
+      if (!row || Number(row.active) === 0) return null;
+      if ((Number(row.token_version) || 0) !== (Number(payload.tv) || 0)) return null;
+    }
+  } catch { /* schema/config not ready — fail open */ }
+  return payload;
 }
 function requireUser(u: JWTPayload | null): Response | null {
   return u ? null : json({error:"Unauthorized"}, 401);
@@ -4247,6 +4261,10 @@ async function fixCategoryNames(env: Env): Promise<void> {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS login_throttle (
       email TEXT PRIMARY KEY, fails INTEGER DEFAULT 0, first_fail TEXT, locked_until TEXT)`).run();
   } catch { /* ignore */ }
+  // Session revocation: bumping a user's token_version invalidates all of that
+  // user's existing JWTs at once (account disable, logout-all, admin revoke).
+  // Enforced per request in getUser, but only while the "auth_session_check" flag is on.
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0").run(); } catch { /* column already exists */ }
   try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tower_snapshots (
       day TEXT PRIMARY KEY, data TEXT, created_at TEXT DEFAULT (datetime('now')))`).run();
@@ -7598,6 +7616,7 @@ export default {
       if (path==="/api/auth/me"         && method==="GET")  return handleMe(request,env);
       if (path==="/api/auth/otp/send"   && method==="POST") return handleOTPSend(request,env);
       if (path==="/api/auth/otp/verify" && method==="POST") return handleOTPVerify(request,env);
+      if (path==="/api/auth/logout-all" && method==="POST") return handleLogoutAll(request,env);
 
       // Contact / "Book a demo" lead capture — POST is public, GET is admin-only.
       if (path==="/api/contact"         && method==="POST") return handleCreateContact(request,env);
@@ -7877,6 +7896,7 @@ export default {
       if (path==="/api/client-locations"        && method==="GET")   return handleAllClientLocations(request,env);
       if (path==="/api/users"                   && method==="GET")   return handleListUsers(request,env);
       if (path==="/api/users"                   && method==="POST")  return handleCreateUser(request,env);
+      if (path.match(/^\/api\/users\/[^/]+\/revoke-sessions$/) && method==="POST") return handleRevokeUserSessions(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+$/)   && method==="PATCH") return handlePatchUser(request,env,path);
 
       // Profile (self)
@@ -8291,6 +8311,7 @@ async function issueToken(row: Record<string,string>, env: Env): Promise<Respons
   const payload: JWTPayload = {
     sub: row.id, email: row.email, role: row.role,
     name: row.name, org: row.org, initials: row.initials,
+    tv: Number(row.token_version) || 0,
     ...(row.client_id ? { client_id: row.client_id } : {}),
     ...(loc?.location_id ? { location_id: loc.location_id } : {}),
     ...(loc?.location_name ? { location_name: loc.location_name } : {}),
@@ -8299,6 +8320,28 @@ async function issueToken(row: Record<string,string>, env: Env): Promise<Respons
   const token = await signJWT(payload, env.JWT_SECRET);
   await audit(env, payload, "LOGIN", "user", row.id);
   return json({token, user: payload});
+}
+
+// Revoke every session for the signed-in user by bumping their token_version. The
+// current token is invalidated too (once auth_session_check is on); the client then
+// clears it and signs in again.
+async function handleLogoutAll(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  await env.DB.prepare("UPDATE users SET token_version = COALESCE(token_version,0) + 1 WHERE id=?").bind(user!.sub).run();
+  await audit(env, user, "LOGOUT_ALL", "user", user!.sub);
+  return json({ ok: true });
+}
+
+// Admin: revoke all of another user's sessions without otherwise changing the account.
+async function handleRevokeUserSessions(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  const id = path.split("/")[3];
+  await env.DB.prepare("UPDATE users SET token_version = COALESCE(token_version,0) + 1 WHERE id=?").bind(id).run();
+  await audit(env, user, "REVOKE_SESSIONS", "user", id);
+  return json({ ok: true });
 }
 
 async function handleMe(request: Request, env: Env): Promise<Response> {
@@ -16116,7 +16159,18 @@ async function handlePatchUser(request: Request, env: Env, path: string): Promis
                        updates.push("initials=?");       vals.push(body.name.split(/\s+/).map(w=>w[0]).join("").slice(0,2).toUpperCase()); }
   if (body.email)    { updates.push("email=?");          vals.push(body.email.toLowerCase().trim()); }
   if (body.org)      { updates.push("org=?");            vals.push(body.org); }
-  if (body.password) { updates.push("password_hash=?"); vals.push(`hash:${await hashPassword(body.password)}`); }
+  if (body.password) {
+    if ((await getConfig(env, "auth_enforce_policy", "")) === "1") {
+      const v = validatePassword(body.password, { email: body.email, name: body.name });
+      if (!v.ok) return json({ error: v.errors.join(" ") }, 400);
+    }
+    updates.push("password_hash=?"); vals.push(`hash:${await hashPassword(body.password)}`);
+  }
+  // Disabling the account, changing its role, or resetting its password revokes the
+  // user's existing sessions (effective once auth_session_check is on).
+  if (body.active === 0 || body.role || body.password) {
+    updates.push("token_version=COALESCE(token_version,0)+1");
+  }
   if (!updates.length) return json({error:"Nothing to update"}, 400);
   vals.push(id);
   try {

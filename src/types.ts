@@ -39,6 +39,7 @@ export interface JWTPayload {
   client_id?: string;
   location_id?: string;
   location_name?: string;
+  tv?: number;   // token_version at issue; checked against the user row to allow instant revocation
   iat: number;
   exp: number;
 }
