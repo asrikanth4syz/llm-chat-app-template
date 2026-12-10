@@ -126,20 +126,30 @@ async function sessionCheckEnabled(env: Env): Promise<boolean> {
 }
 export function __resetSessionFlagCache(): void { _sessFlag = null; }
 
+// Pure revocation decision (unit-tested): a token is revoked if the account is gone
+// or inactive, or its version no longer matches the user row. A token minted before
+// this feature carries no tv and reads as 0, matching the default row value, so it
+// stays valid until an explicit bump or expiry.
+export function isTokenRevoked(
+  payloadTv: number | undefined,
+  row: { active?: number; token_version?: number } | null,
+): boolean {
+  if (!row || Number(row.active) === 0) return true;
+  return (Number(row.token_version) || 0) !== (Number(payloadTv) || 0);
+}
+
 async function getUser(req: Request, env: Env): Promise<JWTPayload | null> {
   const auth = req.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return null;
   const payload = await verifyJWT(auth.slice(7), env.JWT_SECRET);
   if (!payload) return null;
   // Instant revocation: only when enabled (cached flag → no per-request config read
-  // while off). Confirms the account is still active and the token's version matches
-  // the user row. Fails open on any DB/schema error so it can never lock everyone out.
+  // while off). Fails open on any DB/schema error so it can never lock everyone out.
   try {
     if (await sessionCheckEnabled(env)) {
       const row = await env.DB.prepare("SELECT active, token_version FROM users WHERE id=?")
         .bind(payload.sub).first() as { active?: number; token_version?: number } | null;
-      if (!row || Number(row.active) === 0) return null;
-      if ((Number(row.token_version) || 0) !== (Number(payload.tv) || 0)) return null;
+      if (isTokenRevoked(payload.tv, row)) return null;
     }
   } catch { /* schema/config not ready — fail open */ }
   return payload;
