@@ -2267,10 +2267,10 @@ async function renderClientOrder(el) {
         <div class="card" style="padding:30px 28px;text-align:center;margin-top:16px">
           <div style="font-size:2.6rem">📝</div>
           <div style="font-weight:800;color:var(--navy);font-size:1.15rem;margin-top:10px">Draft ${h(o.id)}</div>
-          <div style="color:var(--text-muted);font-size:.88rem;margin-top:6px;line-height:1.5">This order hasn't been submitted yet. Continue editing it to add or change items, or submit it to 4SYZ for processing.${dPeriod ? `<br>Order for <b>${dPeriod}</b>.` : ''}</div>
+          <div style="color:var(--text-muted);font-size:.88rem;margin-top:6px;line-height:1.5">This order hasn't been submitted yet. Continue editing it to add or change items, or submit it to VistarOne for processing.${dPeriod ? `<br>Order for <b>${dPeriod}</b>.` : ''}</div>
           <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:22px">
             <button class="btn btn-gold" ${dataAct('editDraftOrder', o.id)}>✏️ Edit draft</button>
-            <button class="btn btn-secondary" ${dataAct('submitDraftOrder', o.id)}>Submit to 4SYZ</button>
+            <button class="btn btn-secondary" ${dataAct('submitDraftOrder', o.id)}>Submit to VistarOne</button>
             <button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('cancelOrder', o.id)}>Delete draft</button>
           </div>
         </div>
@@ -2614,7 +2614,7 @@ async function confirmCancelOrder(id) {
 
 async function submitDraftOrder(id) {
   openModal(`Submit Order ${id}`,
-    `<p class="u-muted">Submit draft order <b>${id}</b> to 4SYZ for processing?</p>`,
+    `<p class="u-muted">Submit draft order <b>${id}</b> to VistarOne for processing?</p>`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Not Yet</button>
      <button class="btn btn-gold" ${dataAct('confirmSubmitDraft', id)}>Submit Order</button>`);
 }
@@ -2622,7 +2622,7 @@ async function submitDraftOrder(id) {
 async function confirmSubmitDraft(id) {
   const res = await api(`/orders/${id}/transition`, { method:'POST', body: JSON.stringify({ to:'SUBMITTED', note:'Draft submitted by client' }) });
   closeModal();
-  if (res) { showToast(`Order ${id} submitted to 4SYZ`); navigate(draftListPage()); }
+  if (res) { showToast(`Order ${id} submitted to VistarOne`); navigate(draftListPage()); }
 }
 
 /* ============================================================
@@ -2735,7 +2735,7 @@ function submitDraftEdits() {
   if (!APP.cart.length) { showToast('A draft needs at least one item.', 'error'); return; }
   const grand = APP.cart.reduce((s, i) => s + i.qty * i.unit_price, 0) * 1.18; // display only; server recomputes exact GST
   openModal(`Submit Order ${ed.id}`,
-    `<p class="u-muted" style="margin-bottom:10px">Save your changes and submit draft <b>${h(ed.id)}</b> to 4SYZ for processing?</p>
+    `<p class="u-muted" style="margin-bottom:10px">Save your changes and submit draft <b>${h(ed.id)}</b> to VistarOne for processing?</p>
      <div class="cart-row cart-total"><span>Approx. total</span><span>${fmt(grand)}</span></div>`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Not yet</button>
      <button class="btn btn-gold" ${dataAct('confirmSubmitDraftEdits')}>Save &amp; Submit</button>`);
@@ -2752,7 +2752,7 @@ async function confirmSubmitDraftEdits() {
   closeModal();
   if (res && !res.error) {
     clearDraftEditState();
-    showToast(`Order ${ed.id} submitted to 4SYZ`);
+    showToast(`Order ${ed.id} submitted to VistarOne`);
     navigate(draftListPage());
   }
 }
@@ -2812,7 +2812,7 @@ async function submitReprice(id) {
   const res = await api(`/orders/${id}/reprice`, { method:'POST', body: JSON.stringify({ prices }) });
   closeModal();
   if (res) {
-    showToast(`Order ${id} priced — ${res.status==='PENDING_APPROVAL'?'sent for approval':res.status==='APPROVED'?'auto-approved':'released to 4SYZ'}`);
+    showToast(`Order ${id} priced — ${res.status==='PENDING_APPROVAL'?'sent for approval':res.status==='APPROVED'?'auto-approved':'released to VistarOne'}`);
     afterOrderAction(id, 'orders');
   }
 }

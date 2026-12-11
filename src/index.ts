@@ -4288,6 +4288,9 @@ async function fixCategoryNames(env: Env): Promise<void> {
   // user's existing JWTs at once (account disable, logout-all, admin revoke).
   // Enforced per request in getUser, but only while the "auth_session_check" flag is on.
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0").run(); } catch { /* column already exists */ }
+  // Rebrand: the internal platform org is now shown as "VistarOne Platform" (4SYZ
+  // stays the legal entity on documents only). Rename existing rows; idempotent.
+  try { await env.DB.prepare("UPDATE users SET org='VistarOne Platform' WHERE org='4SYZ Platform'").run(); } catch { /* ignore */ }
   try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tower_snapshots (
       day TEXT PRIMARY KEY, data TEXT, created_at TEXT DEFAULT (datetime('now')))`).run();
@@ -9846,7 +9849,7 @@ async function handleCreateOrder(request: Request, env: Env): Promise<Response> 
       await env.DB.prepare("UPDATE inventory SET reserved=MIN(stock,reserved+?) WHERE sku=?").bind(item.qty, item.sku).run();
   }
 
-  const histNote = awaitingPricing ? "Ad-hoc request — awaiting pricing by 4SYZ"
+  const histNote = awaitingPricing ? "Ad-hoc request — awaiting pricing by VistarOne"
     : status==="PENDING_APPROVAL" ? "Approval required — amount exceeds threshold" : null;
   await env.DB.prepare(`INSERT INTO order_history (id,order_id,from_status,to_status,actor_id,actor_name,note) VALUES (?,?,NULL,?,?,?,?)`)
     .bind(uid(), id, status, user!.sub, user!.name, histNote).run();
@@ -10339,7 +10342,7 @@ async function handleRepriceOrder(request: Request, env: Env, path: string): Pro
     await env.DB.prepare("UPDATE inventory SET reserved=MIN(stock,reserved+?) WHERE sku=?").bind(it.qty, it.sku).run();
   }
   await env.DB.prepare(`INSERT INTO order_history (id,order_id,from_status,to_status,actor_id,actor_name,note) VALUES (?,?,?,?,?,?,?)`)
-    .bind(uid(), id, "PENDING_PRICING", status, user!.sub, user!.name, `Priced by 4SYZ — grand total ${grand_total}`).run();
+    .bind(uid(), id, "PENDING_PRICING", status, user!.sub, user!.name, `Priced by VistarOne — grand total ${grand_total}`).run();
   await pushNotification(env, null, `Ad-hoc order ${id} priced → ${status.replace(/_/g," ")}`);
   await audit(env, user, "REPRICE", "order", id, "PENDING_PRICING", `status:${status},total:${grand_total}`);
   return json({id, status, grand_total});
@@ -11784,7 +11787,7 @@ async function handleAddVendor(request: Request, env: Env): Promise<Response> {
   const subErr = await saveVendorSubResources(env, id, body);
   if (subErr) return json({ error: subErr }, 400);
   await sendEmail(env, body.contact_email as string, "Welcome to VistarOne Vendor Portal",
-    `Dear ${body.name},\n\nYou have been registered as a vendor on the VistarOne platform.\n\nVendor Code: ${vendorCode}\n\nRegards,\n4SYZ VistarOne Team`);
+    `Dear ${body.name},\n\nYou have been registered as a vendor on the VistarOne platform.\n\nVendor Code: ${vendorCode}\n\nRegards,\nThe VistarOne Team`);
   await audit(env, user, "CREATE", "vendor", id, undefined, body.name as string);
   return json({id}, 201);
 }
@@ -11940,7 +11943,7 @@ async function handleCreatePO(request: Request, env: Env): Promise<Response> {
     const vendor = await env.DB.prepare("SELECT * FROM vendors WHERE id=?").bind(body.vendor_id).first() as Record<string,string>|null;
     if (vendor?.contact_email) {
       await sendEmail(env, vendor.contact_email, `New Purchase Order ${id}`,
-        `Dear ${vendor.name},\n\nPO ${id} has been raised for ₹${grand_total.toLocaleString("en-IN")}.\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ VistarOne`);
+        `Dear ${vendor.name},\n\nPO ${id} has been raised for ₹${grand_total.toLocaleString("en-IN")}.\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\nVistarOne`);
     }
     await pushNotification(env, "vendor_admin", `New PO ${id} received — ₹${grand_total.toLocaleString("en-IN")}`);
   }
@@ -12067,7 +12070,7 @@ async function handlePOFromDemand(request: Request, env: Env): Promise<Response>
       const vendor = await env.DB.prepare("SELECT contact_email,name FROM vendors WHERE id=?").bind(g.vendor_id).first() as Record<string,string>|null;
       if (vendor?.contact_email) {
         await sendEmail(env, vendor.contact_email, `New Purchase Order ${id}`,
-          `Dear ${vendor.name},\n\nPO ${id} has been raised for ₹${g.grand_total.toLocaleString("en-IN")} (${g.lines.length} items).\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ VistarOne`);
+          `Dear ${vendor.name},\n\nPO ${id} has been raised for ₹${g.grand_total.toLocaleString("en-IN")} (${g.lines.length} items).\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\nVistarOne`);
       }
       await pushNotification(env, "vendor_admin", `New PO ${id} received — ₹${g.grand_total.toLocaleString("en-IN")}`);
     }
@@ -12114,7 +12117,7 @@ async function handlePatchPO(request: Request, env: Env, path: string): Promise<
       const vendor = await env.DB.prepare("SELECT contact_email,name FROM vendors WHERE id=?").bind(po.vendor_id).first() as Record<string,string>|null;
       if (vendor?.contact_email) {
         await sendEmail(env, vendor.contact_email, `New Purchase Order ${id}`,
-          `Dear ${vendor.name},\n\nPO ${id} has been approved and raised for ₹${Number(po.grand_total).toLocaleString("en-IN")}.\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\n4SYZ VistarOne`);
+          `Dear ${vendor.name},\n\nPO ${id} has been approved and raised for ₹${Number(po.grand_total).toLocaleString("en-IN")}.\nPlease log in to the vendor portal to accept or reject.\n\nRegards,\nVistarOne`);
       }
       await pushNotification(env, "vendor_admin", `New PO ${id} received — ₹${Number(po.grand_total).toLocaleString("en-IN")}`);
     }
@@ -16090,12 +16093,12 @@ async function handleCreateUser(request: Request, env: Env): Promise<Response> {
   const ph = `hash:${await hashPassword(body.password||"password")}`;
   const initials = body.name.split(" ").map((w:string)=>w[0]).join("").slice(0,2).toUpperCase();
 
-  // Org rules: client roles → onboarded client; vendor roles → existing vendor; platform roles → fixed "4SYZ Platform"
+  // Org rules: client roles → onboarded client; vendor roles → existing vendor; platform roles → fixed "VistarOne Platform"
   const isClientRole = ["client_admin","client_approver","client_user"].includes(body.role);
   const isVendorRole = ["vendor_admin","vendor_user"].includes(body.role);
   let clientId: string | null = null;
   let locationId: string | null = null;
-  let org = "4SYZ Platform";
+  let org = "VistarOne Platform";
   if (isClientRole) {
     await ensureClientLocationSchema(env);
     if (body.location_id) {
@@ -16123,7 +16126,7 @@ async function handleCreateUser(request: Request, env: Env): Promise<Response> {
   await env.DB.prepare("INSERT INTO users (id,email,password_hash,role,name,org,initials,client_id,location_id) VALUES (?,?,?,?,?,?,?,?,?)")
     .bind(id,body.email,ph,body.role,body.name,org,initials,clientId,locationId).run();
   await sendEmail(env, body.email, "Welcome to VistarOne",
-    `Dear ${body.name},\n\nYour VistarOne account has been created.\n\nEmail: ${body.email}\nTemporary Password: ${body.password||"password"}\n\nPlease log in and change your password immediately.\n\nRegards,\n4SYZ Platform`);
+    `Dear ${body.name},\n\nYour VistarOne account has been created.\n\nEmail: ${body.email}\nTemporary Password: ${body.password||"password"}\n\nPlease log in and change your password immediately.\n\nRegards,\nVistarOne`);
   await audit(env, user, "CREATE", "user", id, undefined, `email:${body.email},role:${body.role}`);
   return json({id}, 201);
 }
@@ -16172,9 +16175,9 @@ async function handlePatchUser(request: Request, env: Env, path: string): Promis
     updates.push("location_id=?"); vals.push(null); // vendor users have no client location
     body.org = undefined;
   }
-  // Platform (non-client, non-vendor) roles always belong to 4SYZ Platform
+  // Platform (non-client, non-vendor) roles always belong to VistarOne Platform
   if (body.role && !["client_admin","client_approver","client_user","vendor_admin","vendor_user"].includes(body.role)) {
-    updates.push("org=?"); vals.push("4SYZ Platform");
+    updates.push("org=?"); vals.push("VistarOne Platform");
     if (body.client_id === undefined) { updates.push("client_id=?"); vals.push(null); }
     updates.push("location_id=?"); vals.push(null); // platform roles have no client location
     body.org = undefined;

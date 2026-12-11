@@ -10,7 +10,7 @@ function renderCatalog(el) {
 }
 
 const PI_BADGE = {
-  verified: '<span class="badge" style="background:var(--verify-bg,#dff3ef);color:var(--success,#0d9488)">✔ 4SYZ Verified</span>',
+  verified: '<span class="badge" style="background:var(--verify-bg,#dff3ef);color:var(--success,#0d9488)">✔ VistarOne Verified</span>',
   ai_screened: '<span class="badge" style="background:#fdf0dc;color:#b45309">◔ AI Screened</span>',
   ai_extracted: '<span class="badge" style="background:#eef1f5;color:#66738a">AI Extracted</span>',
   evidence_requested: '<span class="badge" style="background:#fcecd6;color:#d97706">Evidence requested</span>',
@@ -64,7 +64,7 @@ async function loadPIQueue(body) {
   body.innerHTML = `
     ${kpiRow}
     <div class="note" style="background:#fdf0dc;color:#b45309;border-radius:11px;padding:11px 14px;font-size:.82rem;margin-bottom:14px">
-      ℹ AI extracts &amp; screens. A claim shows <b>4SYZ Verified</b> only after you approve the evidence — AI never publishes a verification.
+      ℹ AI extracts &amp; screens. A claim shows <b>VistarOne Verified</b> only after you approve the evidence — AI never publishes a verification.
     </div>
     ${Object.values(bySku).map(g => `
       <div class="card" style="padding:15px 17px;margin-bottom:12px">
@@ -108,7 +108,7 @@ async function piApprove(claimId) {
     <label style="display:flex;gap:7px;align-items:center;font-size:.84rem;margin-bottom:6px"><input type="checkbox" id="pi-na"> No evidence required for this attribute</label>
     <textarea id="pi-note" class="input" rows="2" placeholder="Reviewer note (optional)"></textarea>`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
-     <button class="btn btn-success" ${dataAct('piApproveConfirm', claimId)}>Publish as 4SYZ Verified</button>`);
+     <button class="btn btn-success" ${dataAct('piApproveConfirm', claimId)}>Publish as VistarOne Verified</button>`);
 }
 async function piApproveConfirm(claimId) {
   const body = {
@@ -118,7 +118,7 @@ async function piApproveConfirm(claimId) {
   };
   const res = await api(`/claims/${claimId}/approve`, { method: 'POST', body: JSON.stringify(body) });
   closeModal();
-  if (res) { showToast('Claim published as 4SYZ Verified'); piReload(); }
+  if (res) { showToast('Claim published as VistarOne Verified'); piReload(); }
 }
 async function piReject(claimId) {
   const res = await api(`/claims/${claimId}/reject`, { method: 'POST', body: JSON.stringify({ note: 'Rejected by reviewer' }) });
@@ -375,7 +375,7 @@ const PI_DIET_OPTS = ['', 'vegan', 'vegetarian', 'gluten free', 'jain'];
 function piRuleSummary(rule) {
   const bits = [];
   if (rule.attribute) bits.push(rule.attribute);
-  if (rule.verified) bits.push('4SYZ Verified');
+  if (rule.verified) bits.push('VistarOne Verified');
   if (rule.category) bits.push(rule.category);
   if (rule.pmax) bits.push('≤ ' + fmt(rule.pmax));
   if (rule.pmin) bits.push('≥ ' + fmt(rule.pmin));
@@ -397,7 +397,7 @@ async function loadPICollections(body) {
         <div><label class="u-label">Category</label><input id="col-cat" class="input" placeholder="optional"></div>
         <div><label class="u-label">Max price (₹)</label><input id="col-pmax" class="input" type="number" min="0" placeholder="optional"></div>
       </div>
-      <label style="display:flex;gap:7px;align-items:center;font-size:.85rem;margin-top:10px"><input type="checkbox" id="col-verified"> 4SYZ Verified only</label>
+      <label style="display:flex;gap:7px;align-items:center;font-size:.85rem;margin-top:10px"><input type="checkbox" id="col-verified"> VistarOne Verified only</label>
       <label style="display:flex;gap:7px;align-items:center;font-size:.85rem;margin-top:6px"><input type="checkbox" id="col-published" checked> Published (visible to clients)</label>
       <div style="margin-top:11px"><button class="btn btn-primary" ${dataAct('piSaveCollection')}>Create collection</button></div>
     </div>
@@ -470,7 +470,7 @@ async function piToggleCollectionPublish(id, name, published, rule) {
    never refetches. Counts are facet-aware (each option holds its own group out).
    ──────────────────────────────────────────────────────────────────────── */
 const CAT_DIET = [['vegan', 'Vegan'], ['vegetarian', 'Vegetarian'], ['gluten free', 'Gluten Free'], ['jain', 'Jain'], ['no added sugar', 'No Added Sugar'], ['no artificial colours', 'No Artificial Colours']];
-const CAT_VER = [['verified', '4SYZ Verified'], ['ai', 'AI Screened'], ['none', 'Not yet verified']];
+const CAT_VER = [['verified', 'VistarOne Verified'], ['ai', 'AI Screened'], ['none', 'Not yet verified']];
 const CAT_AVAIL = [['in', 'In stock'], ['low', 'Low stock'], ['out', 'On order']];
 // A representative icon per product type — assigned to a product's card when it
 // has no custom emoji, and shown beside the type in facets/enrich.
@@ -678,7 +678,7 @@ function catApply() {
 
   // active-filter chips
   const chips = [];
-  const verL = { verified: '4SYZ Verified', ai: 'AI Screened', none: 'Not verified' };
+  const verL = { verified: 'VistarOne Verified', ai: 'AI Screened', none: 'Not verified' };
   f.type.forEach(v => chips.push(['type', v, v]));
   f.ver.forEach(v => chips.push(['ver', v, verL[v]]));
   f.diet.forEach(v => chips.push(['diet', v, (CAT_DIET.find(d => d[0] === v) || [v, v])[1]]));

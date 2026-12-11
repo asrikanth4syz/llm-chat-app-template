@@ -61,13 +61,13 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 
 // ── Role Config ────────────────────────────────────────────
 const ROLES = {
-  super_admin:         { label:'Super Admin',          org:'4SYZ Platform',    initials:'SA', nav:'platform' },
-  ops_admin:           { label:'Operations Admin',     org:'4SYZ Platform',    initials:'OA', nav:'ops' },
-  procurement_manager: { label:'Procurement Manager',  org:'4SYZ Platform',    initials:'PM', nav:'procurement' },
-  warehouse_exec:      { label:'Warehouse Executive',  org:'4SYZ Platform',    initials:'WE', nav:'warehouse' },
-  delivery_manager:    { label:'Delivery Manager',     org:'4SYZ Platform',    initials:'DM', nav:'delivery' },
-  delivery_exec:       { label:'Delivery Executive',   org:'4SYZ Platform',    initials:'DE', nav:'delivery_exec' },
-  finance_admin:       { label:'Finance Admin',        org:'4SYZ Platform',    initials:'FA', nav:'finance' },
+  super_admin:         { label:'Super Admin',          org:'VistarOne Platform',    initials:'SA', nav:'platform' },
+  ops_admin:           { label:'Operations Admin',     org:'VistarOne Platform',    initials:'OA', nav:'ops' },
+  procurement_manager: { label:'Procurement Manager',  org:'VistarOne Platform',    initials:'PM', nav:'procurement' },
+  warehouse_exec:      { label:'Warehouse Executive',  org:'VistarOne Platform',    initials:'WE', nav:'warehouse' },
+  delivery_manager:    { label:'Delivery Manager',     org:'VistarOne Platform',    initials:'DM', nav:'delivery' },
+  delivery_exec:       { label:'Delivery Executive',   org:'VistarOne Platform',    initials:'DE', nav:'delivery_exec' },
+  finance_admin:       { label:'Finance Admin',        org:'VistarOne Platform',    initials:'FA', nav:'finance' },
   client_admin:        { label:'Client Admin',         org:'Corporate Client', initials:'CA', nav:'client' },
   client_approver:     { label:'Client Approver',      org:'Corporate Client', initials:'AP', nav:'approver' },
   client_user:         { label:'Client User',          org:'Corporate Client', initials:'CU', nav:'client_user' },

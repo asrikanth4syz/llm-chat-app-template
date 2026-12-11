@@ -517,7 +517,7 @@ async function showAdhocOrderModal() {
   openModal('⚡ Quick / Ad-hoc Request',
     `<div style="font-size:.84rem;color:var(--text-muted);margin-bottom:14px;line-height:1.5">
        Need something that isn't in the catalogue? Describe it here — no product selection needed.
-       4SYZ will confirm pricing, then the request follows the usual approval &amp; delivery flow.
+       VistarOne will confirm pricing, then the request follows the usual approval &amp; delivery flow.
      </div>
      ${clientPicker}
      ${locBlock}
@@ -529,7 +529,7 @@ async function showAdhocOrderModal() {
      <button class="btn btn-secondary btn-sm" style="margin-top:2px" ${dataAct('adhocAddLine')}>+ Add another item</button>
 
      <div style="margin-top:16px">
-       <label style="display:block;margin-bottom:6px;font-weight:600;font-size:.85rem">Notes for 4SYZ <span style="color:var(--text-muted);font-weight:400">(optional)</span></label>
+       <label style="display:block;margin-bottom:6px;font-weight:600;font-size:.85rem">Notes for VistarOne <span style="color:var(--text-muted);font-weight:400">(optional)</span></label>
        <textarea id="adhoc-notes" rows="2" placeholder="Brand preference, specs, delivery address, contact person…"
          style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;font-size:.86rem;box-sizing:border-box;resize:vertical"></textarea>
      </div>
@@ -615,7 +615,7 @@ async function submitAdhocOrder() {
   if (result) {
     APP._adhocLines = null;
     APP._adhocImage = null;
-    showToast(`Ad-hoc request ${result.id} submitted — 4SYZ will confirm pricing`);
+    showToast(`Ad-hoc request ${result.id} submitted — VistarOne will confirm pricing`);
     navigate('my_orders');
   }
 }
@@ -1377,7 +1377,7 @@ async function confirmOrder(saveAsDraft) {
     if (saveAsDraft) {
       showToast(`Draft ${result.id} saved — submit it from My Orders`);
     } else {
-      showToast(`Order ${result.id} placed — ${result.status==='PENDING_APPROVAL'?'sent for approval':'submitted to 4SYZ'}`);
+      showToast(`Order ${result.id} placed — ${result.status==='PENDING_APPROVAL'?'sent for approval':'submitted to VistarOne'}`);
     }
     navigate('my_orders');
   }

@@ -602,7 +602,7 @@ const VENDOR_ROLES = ['vendor_admin','vendor_user'];
 // The picker label for a client location: "<display name> · <client>".
 function userLocLabel(l) { return l ? `${l.display_name}${l.client_name ? ' · ' + l.client_name : ''}` : ''; }
 
-/* Org field by role: client-location combobox / vendor dropdown / fixed 4SYZ Platform */
+/* Org field by role: client-location combobox / vendor dropdown / fixed VistarOne Platform */
 function userOrgFieldHtml(prefix, role, clients, vendors, locations, cur) {
   cur = cur || {};
   if (CLIENT_ROLES.includes(role)) {
@@ -626,9 +626,9 @@ function userOrgFieldHtml(prefix, role, clients, vendors, locations, cur) {
     <div style="font-size:.72rem;color:var(--text-muted);margin-top:4px">Vendor users must belong to an existing vendor</div>`;
   }
   // Platform roles (Super Admin, Ops, Delivery, Finance…) — company is fixed
-  return `<input type="text" id="${prefix}-org" value="4SYZ Platform" readonly
+  return `<input type="text" id="${prefix}-org" value="VistarOne Platform" readonly
     style="background:var(--surface-alt,#f3f4f6);color:var(--text-muted);cursor:not-allowed">
-  <div style="font-size:.72rem;color:var(--text-muted);margin-top:4px">Platform roles always belong to 4SYZ Platform</div>`;
+  <div style="font-size:.72rem;color:var(--text-muted);margin-top:4px">Platform roles always belong to VistarOne Platform</div>`;
 }
 
 // Filter the client-location combobox list on both client name and location display name.
@@ -710,7 +710,7 @@ async function saveUser() {
     if (!vendorId) { showToast('Select a vendor — vendor users must belong to an existing vendor','error'); return; }
     body.vendor_id = vendorId;
   }
-  // Platform roles: org is fixed server-side to 4SYZ Platform
+  // Platform roles: org is fixed server-side to VistarOne Platform
   const res = await api('/users', { method:'POST', body: JSON.stringify(body) });
   if (!res) return;
   closeModal();
