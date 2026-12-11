@@ -8,8 +8,8 @@
     try { var t = localStorage.getItem('sp-theme'); if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t); } catch (e) {}
   </script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Vistarone – 4SYZ Corporate Procurement Platform</title>
-  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <title>VistarOne SmartPantry</title>
+  <link rel="icon" type="image/svg+xml" href="vistarone-app-icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500;600;700&family=Archivo:wght@600;700;800&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
@@ -86,6 +86,9 @@
       display: flex; align-items: center; gap: 14px; margin-bottom: 36px;
     }
     .brand-logo svg { filter: drop-shadow(0 0 20px rgba(13,148,136,.5)); }
+    /* Primary lockup on the dark hero: reversed to white so the full "VistarOne
+       SmartPantry" artwork reads on the dark panel. */
+    .brand-lockup { height: 46px; width: auto; max-width: 100%; filter: brightness(0) invert(1); }
     .brand-name { font-size: 1.5rem; font-weight: 800; color: white; letter-spacing: -.03em; }
     .brand-sub { font-size: .75rem; color: rgba(255,255,255,.4); margin-top: 2px; letter-spacing: .08em; text-transform: uppercase; }
     .brand-sub strong { color: #2dd4bf; }
@@ -659,17 +662,7 @@
 
         <!-- Brand -->
         <div class="brand-logo">
-          <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-            <rect width="48" height="48" rx="12" fill="#0d9488"/>
-            <path d="M12 28C12 22 17 16 24 14C31 16 36 22 36 28" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
-            <circle cx="24" cy="30" r="6" fill="white"/>
-            <path d="M20 30L22 32L28 26" stroke="#0d9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-            <rect x="18" y="34" width="12" height="3" rx="1.5" fill="white" opacity="0.5"/>
-          </svg>
-          <div>
-            <div class="brand-name">Vistarone</div>
-            <div class="brand-sub">by <strong>4SYZ</strong></div>
-          </div>
+          <img class="brand-lockup" src="vistarone-logo-primary.svg" alt="VistarOne SmartPantry" />
         </div>
 
         <div class="live-badge">
@@ -742,7 +735,7 @@
             <div class="pf-sidebar">
               <div class="pf-sb-logo">
                 <div class="pf-sb-icon"></div>
-                <div class="pf-sb-name">Vistarone</div>
+                <div class="pf-sb-name">VistarOne</div>
               </div>
               <div class="pf-nav">🏠 Dashboard</div>
               <div class="pf-nav active">📦 Inventory</div>
@@ -852,12 +845,8 @@
   <div class="demo-modal">
     <div class="demo-modal-header">
       <div class="demo-modal-title">
-        <svg width="20" height="20" viewBox="0 0 48 48" fill="none">
-          <rect width="48" height="48" rx="10" fill="#0d9488"/>
-          <circle cx="24" cy="24" r="8" fill="white"/>
-          <path d="M21 20l7 4-7 4V20z" fill="#0d9488"/>
-        </svg>
-        Vistarone — Product Demo
+        <img src="vistarone-app-icon.svg" width="20" height="20" alt="" />
+        VistarOne — Product Demo
         <span style="font-size:.65rem;font-weight:500;color:rgba(255,255,255,.4);margin-left:4px">5 feature highlights</span>
       </div>
       <button class="demo-close" data-act="closeDemo">
@@ -1104,15 +1093,10 @@
     <div class="sidebar-header">
       <div class="sidebar-brand">
         <div class="sb-logo">
-          <svg width="30" height="30" viewBox="0 0 48 48" fill="none">
-            <rect width="48" height="48" rx="10" fill="#0d9488"/>
-            <path d="M12 28C12 22 17 16 24 14C31 16 36 22 36 28" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
-            <circle cx="24" cy="30" r="6" fill="white"/>
-            <path d="M20 30L22 32L28 26" stroke="#0d9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
+          <img src="vistarone-app-icon.svg" width="30" height="30" alt="" />
         </div>
         <div class="sb-titles">
-          <div class="sb-name">Vistarone</div>
+          <div class="sb-name">VistarOne</div>
           <div class="sb-tag">4SYZ Platform</div>
         </div>
       </div>

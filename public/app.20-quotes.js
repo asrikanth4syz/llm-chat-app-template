@@ -447,7 +447,7 @@ async function quoteRevise(id) {
   if (r && r.id) { showToast(`Revision ${r.revision} created as draft`); await quoteOpenDetail(r.id); if (window.quoteRefreshBell) quoteRefreshBell(); }
 }
 // Convert-to-order now routes through a catalogue mapping gate: every quoted line
-// must point to a real Vistarone catalogue item (so the order tracks stock), or
+// must point to a real VistarOne catalogue item (so the order tracks stock), or
 // be explicitly marked a custom one-off line. Lines are auto-matched by SKU then by
 // name; the rest the user resolves before the draft order is created.
 async function quoteConvert(id) {
@@ -468,7 +468,7 @@ async function quoteConvert(id) {
   });
   APP._qConv = { id, rows, catalog, searchIdx: -1, searchResults: [] };
   openModal(`Convert quote ${h(d.quote_no || id)} to order`,
-    `<div style="font-size:.84rem;color:var(--text-muted);margin-bottom:10px">Link each quoted line to a Vistarone catalogue item so the order tracks real stock. A line with no catalogue match must be linked, or kept as a custom one-off line.</div>
+    `<div style="font-size:.84rem;color:var(--text-muted);margin-bottom:10px">Link each quoted line to a VistarOne catalogue item so the order tracks real stock. A line with no catalogue match must be linked, or kept as a custom one-off line.</div>
      <div id="qconv-body"></div>`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
      <button class="btn btn-gold" id="qconv-go" ${dataAct('qConvSubmit')}>Create draft order</button>`);
