@@ -326,6 +326,9 @@ const COMPANY_SEED: Record<string, string> = {
   contact: "accounts@4syz.com",
   website: "www.4syz.com",
   accent: "#16284a",
+  // Default document logo on letterheads / PDFs (shown white on the header band).
+  // The legal-name text beside it stays 4SYZ; a super admin can override in Settings.
+  logo_url: "/vistarone-logo-primary.svg",
 };
 async function readBranding(env: Env): Promise<Record<string, string>> {
   const out: Record<string, string> = {};

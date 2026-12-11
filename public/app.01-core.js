@@ -1933,7 +1933,7 @@ const BRAND_DEFAULTS = {
   tagline: 'Corporate pantry & workplace supplies',
   cin: '', gstin: '', pan: '', state_code: '',
   address: '', contact: 'accounts@4syz.com', website: 'www.4syz.com',
-  logo_url: '', accent: '#16284a',
+  logo_url: '/vistarone-logo-primary.svg', accent: '#16284a',  // default document logo (letterhead/PDF); 4SYZ stays the legal name text
 };
 function brandInfo() {
   const b = { ...BRAND_DEFAULTS, ...(APP.branding || {}) };
