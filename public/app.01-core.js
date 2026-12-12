@@ -1933,7 +1933,7 @@ const BRAND_DEFAULTS = {
   tagline: 'Corporate pantry & workplace supplies',
   cin: '', gstin: '', pan: '', state_code: '',
   address: '', contact: 'accounts@4syz.com', website: 'www.4syz.com',
-  logo_url: '/vistarone-logo-primary.svg', accent: '#16284a',  // default document logo (letterhead/PDF); 4SYZ stays the legal name text
+  logo_url: '/vistarone-logo-primary.svg', accent: '#075B57',  // default document logo (letterhead/PDF); 4SYZ stays the legal name text
 };
 function brandInfo() {
   const b = { ...BRAND_DEFAULTS, ...(APP.branding || {}) };
@@ -1998,7 +1998,7 @@ function brandLetterheadHTML() {
   const ids = [b.gstin ? 'GSTIN ' + b.gstin : '', b.cin ? 'CIN ' + b.cin : '', b.pan ? 'PAN ' + b.pan : ''].filter(Boolean).join(' · ');
   const details = [b.address, ids, [b.contact, b.website].filter(Boolean).join(' · ')]
     .filter(Boolean).map(s => `<div>${h(s)}</div>`).join('');
-  return `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:20px;background:linear-gradient(155deg,#16284a,#0f1c33);color:#fff;padding:18px 22px;border-radius:6px 6px 0 0;-webkit-print-color-adjust:exact;print-color-adjust:exact">
+  return `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:20px;background:linear-gradient(155deg,#075B57,#053f3c);color:#fff;padding:18px 22px;border-radius:6px 6px 0 0;-webkit-print-color-adjust:exact;print-color-adjust:exact">
     <div>${logo}<div style="margin-top:6px;font-size:13.5px;font-weight:700">${h(b.legal_name || b.company_name)}</div>${b.tagline ? `<div style="font-size:11px;color:#aeb8cc;margin-top:1px">${h(b.tagline)}</div>` : ''}</div>
     <div style="text-align:right;font-size:10.5px;line-height:1.6;color:#c6cfde;max-width:300px">${details}</div>
   </div>

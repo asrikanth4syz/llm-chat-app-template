@@ -709,7 +709,7 @@ function financePrintStatement() {
   const header = `
     <div style="margin:0 0 14px">
       <div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#99a0ad;font-weight:700">Statement for</div>
-      <div style="font-size:24px;font-weight:800;color:#16284a;line-height:1.1">${h(name)}</div>
+      <div style="font-size:24px;font-weight:800;color:#075B57;line-height:1.1">${h(name)}</div>
       <div style="width:46px;height:3px;background:#c79a4b;margin:8px 0 6px;border-radius:2px;-webkit-print-color-adjust:exact;print-color-adjust:exact"></div>
       ${meta ? `<div style="font-size:12px;color:#6b7488">${h(meta)}</div>` : ''}
       ${st.outstanding != null ? `<div style="margin-top:8px;font-size:13px;color:#6b7488"><b style="color:#b3261e;font-size:17px">${h(fmtMoney(st.outstanding))}</b> total outstanding${st.overdue != null ? ` · <b style="color:#9a6a12">${h(fmtMoney(st.overdue))}</b> overdue` : ''}</div>` : ''}

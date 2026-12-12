@@ -1373,7 +1373,7 @@ async function renderBrandingTab(el) {
       <div style="${lbl}">Document styling</div>
       <div style="display:grid;grid-template-columns:1fr 130px;gap:12px;align-items:end">
         <div class="form-group" style="margin:0"><label>Logo URL (optional)</label><input id="br-logo_url" value="${v('logo_url')}" placeholder="https://…/logo.png — blank = text wordmark" style="${inp}"></div>
-        <div class="form-group" style="margin:0"><label>Accent colour</label><input id="br-accent" type="color" value="${b.accent || '#16284a'}" style="width:100%;height:38px;padding:2px;border:1px solid var(--border);border-radius:6px"></div>
+        <div class="form-group" style="margin:0"><label>Accent colour</label><input id="br-accent" type="color" value="${b.accent || '#075B57'}" style="width:100%;height:38px;padding:2px;border:1px solid var(--border);border-radius:6px"></div>
       </div>
 
       <div style="margin-top:4px"><button class="btn btn-primary" ${dataAct('saveBranding')}>Save company profile</button></div>

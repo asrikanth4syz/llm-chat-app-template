@@ -146,7 +146,7 @@ function injectOpCss() {
   .op-prio.high{background:var(--danger-bg);color:var(--danger)} .op-prio.normal{background:var(--surface-2);color:var(--text-muted)}
   .op-empty{background:var(--surface);border:1px dashed var(--border);border-radius:12px;padding:40px 20px;text-align:center;color:var(--text-muted)}
   .op-panel{background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden;position:sticky;top:16px}
-  .op-phead{background:linear-gradient(155deg,var(--navy),#0f1c33);color:#fff;padding:16px 18px}
+  .op-phead{background:linear-gradient(155deg,var(--navy),#053f3c);color:#fff;padding:16px 18px}
   .op-ptop{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
   .op-pid{font-weight:800;font-size:1.05rem}
   .op-pclient{font-size:.8rem;color:#c6cfde;margin-top:2px}

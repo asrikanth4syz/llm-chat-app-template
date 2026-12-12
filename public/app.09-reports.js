@@ -727,8 +727,8 @@ async function printReport(key) {
   const rows = data?.rows || data || [];
   const html = `<html><head><title>${def.title}</title><style>
     body{font-family:sans-serif;padding:20px} table{width:100%;border-collapse:collapse;font-size:.85rem}
-    th,td{padding:8px;border:1px solid #ddd;text-align:left} th{background:#16284a;color:#fff}
-    h2{color:#16284a}
+    th,td{padding:8px;border:1px solid #ddd;text-align:left} th{background:#075B57;color:#fff}
+    h2{color:#075B57}
   </style></head><body>
   <h2>VistarOne — ${def.title}</h2>
   <p>Generated: ${new Date().toLocaleString('en-IN')}</p>

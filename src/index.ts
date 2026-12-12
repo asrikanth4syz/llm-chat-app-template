@@ -325,7 +325,7 @@ const COMPANY_SEED: Record<string, string> = {
   tagline: "Corporate pantry & workplace supplies",
   contact: "accounts@4syz.com",
   website: "www.4syz.com",
-  accent: "#16284a",
+  accent: "#075B57",
   // Default document logo on letterheads / PDFs (shown white on the header band).
   // The legal-name text beside it stays 4SYZ; a super admin can override in Settings.
   logo_url: "/vistarone-logo-primary.svg",
@@ -6416,7 +6416,7 @@ function buildQuoteDocumentHtml(
   docTerms?: { payment_terms?: string; terms?: string },
   charges?: any[],
 ): string {
-  const accent = /^#[0-9a-fA-F]{3,8}$/.test(brand.accent || "") ? brand.accent : "#16284a";
+  const accent = /^#[0-9a-fA-F]{3,8}$/.test(brand.accent || "") ? brand.accent : "#075B57";
   const sellerName = qEsc(brand.legal_name || brand.company_name || "");
   const pct = (bp: number) => `${(bp / 100).toFixed(bp % 100 ? 2 : 0)}%`;
   const chargeList = Array.isArray(charges) ? charges : [];

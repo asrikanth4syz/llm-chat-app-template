@@ -8,14 +8,15 @@
 /* 2 ── Design Tokens ────────────────────────────────────── */
 :root {
   /* Brand */
-  --navy:       #1e3a5f;
-  --navy-deep:  #162d4a;
-  --navy-mid:   #274f7a;
-  --navy-light: #3a6fa8;
+  /* Brand dark — VistarOne deep teal (was navy) */
+  --navy:       #075B57;
+  --navy-deep:  #05413e;
+  --navy-mid:   #0c7d72;
+  --navy-light: #15a08e;
 
-  /* Primary action — pine teal (Fresh Pantry) */
-  --primary:        #0d9488;
-  --primary-hover:  #0f766e;
+  /* Primary action — VistarOne emerald */
+  --primary:        #118f85;
+  --primary-hover:  #0c7064;
   --primary-light:  #f0fdfa;
   --primary-border: #99f6e4;
 
@@ -112,7 +113,7 @@
    ═══════════════════════════════════════════════════════════ */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --navy:#8fbcf0; --navy-deep:#a9cef7; --navy-mid:#7fb0e6; --navy-light:#6fa3dc;
+  --navy:#6fded0; --navy-deep:#93ebdd; --navy-mid:#58d2c2; --navy-light:#44c2b2;
   --primary:#14b8a6; --primary-hover:#2dd4bf; --primary-light:#0f2e2a; --primary-border:#134e48;
   --blue:#60a5fa; --blue-hover:#93c5fd; --blue-light:#17263f;
   --gold:#fbbf24; --gold-bg:#2a2410; --gold-border:#4a3d16;
@@ -134,7 +135,7 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --navy:#8fbcf0; --navy-deep:#a9cef7; --navy-mid:#7fb0e6; --navy-light:#6fa3dc;
+    --navy:#6fded0; --navy-deep:#93ebdd; --navy-mid:#58d2c2; --navy-light:#44c2b2;
     --primary:#14b8a6; --primary-hover:#2dd4bf; --primary-light:#0f2e2a; --primary-border:#134e48;
     --blue:#60a5fa; --blue-hover:#93c5fd; --blue-light:#17263f;
     --gold:#fbbf24; --gold-bg:#2a2410; --gold-border:#4a3d16;

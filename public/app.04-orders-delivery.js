@@ -3316,7 +3316,7 @@ function ddLoadScript(src) {
 // chips, a line table with NO item-id column, and a faint per-page watermark.
 function ddExportPDF() {
   const d = APP._dd; if (!d) { showToast('Open an order first', 'error'); return; }
-  const b = (typeof brandInfo === 'function') ? brandInfo() : { company_name: '4SYZ', accent: '#16284a' };
+  const b = (typeof brandInfo === 'function') ? brandInfo() : { company_name: '4SYZ', accent: '#075B57' };
   const rupee = v => '₹' + Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
   const s = d.summary || {};
   const ov = s.total_ordered_value || 0, dv = s.total_delivered_value || 0, duev = s.total_due_value || 0;
@@ -3353,7 +3353,7 @@ function ddExportPDF() {
     </tr>`;
   }).join('');
 
-  const acc = h(b.accent || '#16284a');
+  const acc = h(b.accent || '#075B57');
   const doc = `
   <div class="ddp-wrap">
     ${wm}
@@ -3437,8 +3437,8 @@ function ddExportPDF() {
   #dd-print .ddp-wrap>*{position:relative;z-index:1}
   #dd-print .ddp-wm{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:0}
   #dd-print .ddp-wm img{width:55%;max-width:460px;filter:grayscale(1);opacity:.05}
-  #dd-print .ddp-wm-text{font-weight:800;font-size:150px;color:#16284a;opacity:.045;transform:rotate(-26deg);letter-spacing:.04em}
-  #dd-print .ddp-head{display:flex;justify-content:space-between;align-items:flex-start;gap:24px;background:linear-gradient(155deg,#16284a,#0f1c33);color:#fff;padding:22px 26px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  #dd-print .ddp-wm-text{font-weight:800;font-size:150px;color:#075B57;opacity:.045;transform:rotate(-26deg);letter-spacing:.04em}
+  #dd-print .ddp-head{display:flex;justify-content:space-between;align-items:flex-start;gap:24px;background:linear-gradient(155deg,#075B57,#053f3c);color:#fff;padding:22px 26px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
   #dd-print .ddp-brand .ddp-logo{height:40px;max-width:170px;object-fit:contain;filter:brightness(0) invert(1)}
   #dd-print .ddp-brand .ddp-word{font-size:24px;font-weight:800;letter-spacing:.22em;color:#c79a4b;text-transform:uppercase}
   #dd-print .ddp-legal{margin-top:6px;font-size:14px;font-weight:700}
@@ -3446,7 +3446,7 @@ function ddExportPDF() {
   #dd-print .ddp-co{text-align:right;font-size:10.5px;line-height:1.6;color:#c6cfde;max-width:300px}
   #dd-print .ddp-rule{height:3px;background:linear-gradient(90deg,#c79a4b 0 62%,transparent 62%);-webkit-print-color-adjust:exact;print-color-adjust:exact}
   #dd-print .ddp-title{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;padding:16px 26px 0}
-  #dd-print .ddp-title>div:first-child{font:700 20px/1 'Space Grotesk',sans-serif;color:#16284a;text-transform:uppercase}
+  #dd-print .ddp-title>div:first-child{font:700 20px/1 'Space Grotesk',sans-serif;color:#075B57;text-transform:uppercase}
   #dd-print .ddp-title span{display:block;font-size:10.5px;letter-spacing:.16em;color:#c79a4b;text-transform:uppercase;margin-bottom:3px;font-weight:600}
   #dd-print .ddp-meta{display:flex;gap:16px;font-size:11px;color:#6b7488;flex-wrap:wrap}
   #dd-print .ddp-meta em{font-style:normal;color:#99a0ad;margin-right:5px}
@@ -3456,19 +3456,19 @@ function ddExportPDF() {
   #dd-print .ddp-sumhead .cell{padding:10px 14px;border-right:1px solid #e6e4dc}
   #dd-print .ddp-sumhead .cell:last-child{border-right:0}
   #dd-print .cell .k{font-size:9.5px;letter-spacing:.08em;text-transform:uppercase;color:#99a0ad;font-weight:600}
-  #dd-print .cell .v{margin-top:4px;font-weight:700;color:#16284a;font-size:13px}
+  #dd-print .cell .v{margin-top:4px;font-weight:700;color:#075B57;font-size:13px}
   #dd-print .status{display:inline-block;font-weight:700;font-size:11px;padding:3px 10px;border-radius:100px;background:#f6ecd6;color:#9a6a12}
   #dd-print .ddp-sumbody{display:grid;grid-template-columns:1.25fr 1fr}
   #dd-print .odd{padding:12px 14px;border-right:1px solid #e6e4dc}
   #dd-print .odd .r{display:flex;align-items:center;gap:10px;font-size:12.5px;padding:2px 0}
   #dd-print .odd .r .lab{width:40px;font-size:10px;font-weight:600;color:#99a0ad;text-transform:uppercase}
   #dd-print .odd .r b{font-variant-numeric:tabular-nums}
-  #dd-print .odd .r.ord b{color:#16284a}#dd-print .odd .r.del b{color:#1f8a5b}#dd-print .odd .r.due b{color:#b3261e}
+  #dd-print .odd .r.ord b{color:#075B57}#dd-print .odd .r.del b{color:#1f8a5b}#dd-print .odd .r.due b{color:#b3261e}
   #dd-print .vals{display:flex;gap:8px;margin-top:7px}
   #dd-print .vals .val{flex:1;text-align:center;background:#faf9f5;border:1px solid #eceae3;border-radius:6px;padding:7px 4px}
   #dd-print .vals .val .k{font-size:9px;letter-spacing:.05em;text-transform:uppercase;color:#99a0ad;font-weight:600}
   #dd-print .vals .val .n{margin-top:3px;font-weight:700;font-size:12.5px;font-variant-numeric:tabular-nums}
-  #dd-print .vals .val.ord .n{color:#16284a}#dd-print .vals .val.del .n{color:#1f8a5b}#dd-print .vals .val.due .n{color:#b3261e}
+  #dd-print .vals .val.ord .n{color:#075B57}#dd-print .vals .val.del .n{color:#1f8a5b}#dd-print .vals .val.due .n{color:#b3261e}
   #dd-print .comp{padding:12px 16px;display:flex;flex-direction:column;justify-content:center;gap:8px}
   #dd-print .comp .top{display:flex;justify-content:space-between;align-items:baseline}
   #dd-print .comp .k{font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:#99a0ad;font-weight:600}
@@ -3477,21 +3477,21 @@ function ddExportPDF() {
   #dd-print .fill{height:100%;border-radius:6px;background:linear-gradient(90deg,#2fa36b,#1f8a5b);-webkit-print-color-adjust:exact;print-color-adjust:exact}
   #dd-print .comp .cap{font-size:11px;color:#6b7488}
   #dd-print .ddp-sech{display:flex;align-items:center;gap:10px;padding:18px 26px 0}
-  #dd-print .ddp-sech h2{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#16284a;margin:0;font-weight:600}
+  #dd-print .ddp-sech h2{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#075B57;margin:0;font-weight:600}
   #dd-print .ddp-sech .hr{flex:1;height:1px;background:#e6e4dc}
   #dd-print .ddp-tbl{border-collapse:collapse;font-size:11.5px;margin:8px 26px 0;width:calc(100% - 52px)}
-  #dd-print .ddp-tbl thead th{font-size:9.5px;letter-spacing:.05em;text-transform:uppercase;color:#6b7488;text-align:left;padding:8px 8px;border-bottom:2px solid #16284a;font-weight:600}
+  #dd-print .ddp-tbl thead th{font-size:9.5px;letter-spacing:.05em;text-transform:uppercase;color:#6b7488;text-align:left;padding:8px 8px;border-bottom:2px solid #075B57;font-weight:600}
   #dd-print .ddp-tbl th.n,#dd-print .ddp-tbl td.n{text-align:right;font-variant-numeric:tabular-nums}
   #dd-print .ddp-tbl th.c,#dd-print .ddp-tbl td.c{text-align:center}
   #dd-print .ddp-tbl tbody td{padding:7px 8px;border-bottom:1px solid #eceae3;vertical-align:top}
   #dd-print .ddp-tbl .item{font-weight:600}
   #dd-print .ddp-tbl .via{font-size:10px;color:#6b7488;line-height:1.5}
-  #dd-print .ddp-tbl .via b{color:#16284a}
+  #dd-print .ddp-tbl .via b{color:#075B57}
   #dd-print .muted{color:#99a0ad}
   #dd-print .chip{display:inline-block;font-weight:700;font-size:10px;padding:2px 9px;border-radius:100px;white-space:nowrap}
   #dd-print .chip.ok{color:#1f8a5b;background:#e4f3ea}#dd-print .chip.part{color:#9a6a12;background:#f6ecd6}
   #dd-print .chip.no{color:#b3261e;background:#f7e2e0}#dd-print .chip.over{color:#6b4ea8;background:#efeaf7}
-  #dd-print .ddp-tbl tfoot td{padding:9px 8px;border-top:2px solid #16284a;font-weight:700;color:#16284a;font-variant-numeric:tabular-nums}
+  #dd-print .ddp-tbl tfoot td{padding:9px 8px;border-top:2px solid #075B57;font-weight:700;color:#075B57;font-variant-numeric:tabular-nums}
   #dd-print .ddp-tbl tfoot td.lbl{text-transform:uppercase;font-size:10px;letter-spacing:.08em;color:#6b7488}
   #dd-print .ddp-foot{margin:18px 26px 0;background:#f7f6f1;border-top:1px solid #e6e4dc;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;font-size:10.5px;color:#6b7488}
   #dd-print .ddp-foot .gold{color:#c79a4b;font-weight:600;letter-spacing:.1em;text-transform:uppercase}`;
@@ -4734,7 +4734,7 @@ function renderConsolModal(d) {
 // Branded consolidated statement → print / Save as PDF (reuses brandInfo() letterhead).
 function consolExportPDF() {
   const d = APP._consolData; if (!d) { showToast('Open a consolidated view first', 'error'); return; }
-  const b = (typeof brandInfo === 'function') ? brandInfo() : { company_name: '4SYZ', accent: '#16284a' };
+  const b = (typeof brandInfo === 'function') ? brandInfo() : { company_name: '4SYZ', accent: '#075B57' };
   const rupee = v => '₹' + Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
   const t = d.totals, pct = t.ordered_units ? Math.round(t.delivered_units / t.ordered_units * 100) : 0, dueVal = t.value - t.delivered_value;
   const ml = oqMonthLabel(d.month) || d.month;
@@ -4763,11 +4763,11 @@ function consolExportPDF() {
     <table class="cp-tbl"><thead><tr><th>Item</th><th class="n">Ordered</th><th class="n">Delivered</th><th class="n">Due</th><th class="n">%</th></tr></thead><tbody>${srows}</tbody></table>
     <div class="cp-foot"><span>${h(b.legal_name || b.company_name || '4SYZ')} — consolidated statement</span><span class="gold">${ids || ''}</span></div>
   </div>`;
-  const acc = h(b.accent || '#16284a');
+  const acc = h(b.accent || '#075B57');
   const css = `@media print{body>*{display:none!important}#consol-print{display:block!important}@page{size:A4;margin:12mm}}
   #consol-print{font-family:'Space Grotesk',-apple-system,Segoe UI,Roboto,sans-serif;color:#1c2433}
   #consol-print *{box-sizing:border-box}
-  #consol-print .cp-head{display:flex;justify-content:space-between;align-items:flex-start;gap:24px;background:linear-gradient(155deg,${acc},#0f1c33);color:#fff;padding:20px 24px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  #consol-print .cp-head{display:flex;justify-content:space-between;align-items:flex-start;gap:24px;background:linear-gradient(155deg,${acc},#053f3c);color:#fff;padding:20px 24px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
   #consol-print .cp-logo{height:38px;max-width:170px;object-fit:contain;filter:brightness(0) invert(1)}
   #consol-print .cp-word{font-size:22px;font-weight:800;letter-spacing:.22em;color:#c79a4b;text-transform:uppercase}
   #consol-print .cp-legal{margin-top:6px;font-size:14px;font-weight:700}#consol-print .cp-tag{margin-top:2px;font-size:11px;color:#aeb8cc}
