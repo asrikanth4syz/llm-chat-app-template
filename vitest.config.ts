@@ -15,13 +15,18 @@ export default defineWorkersConfig({
     // The Workers pool occasionally throws a workerd-internal "RangeError: Maximum
     // call stack size exceeded" from value marshalling ("Uncaught (in promise)")
     // that lands on whatever request coincides with it — a runtime/harness crash,
-    // not an assertion failure, and it does not cascade. Retry transient failures a
-    // couple of times so this known flake doesn't fail the whole run; a genuinely
-    // broken test still fails every attempt.
+    // not an assertion failure. With a single shared worker it poisoned the one
+    // isolate and cascaded into every file that ran afterwards (and retry re-ran in
+    // the same dead isolate, so it could not recover). Running each test file in its
+    // own worker isolate (singleWorker: false) contains such a crash to that one file,
+    // and retry then re-runs it in a fresh isolate. Storage isolation is governed by
+    // isolatedStorage (on by default), independent of this, so per-test rollback is
+    // unchanged. A genuinely broken test still fails every attempt.
     retry: 2,
     poolOptions: {
       workers: {
-        singleWorker: true,
+        // One isolate per test file so a workerd marshalling crash cannot cascade.
+        singleWorker: false,
         // Test-only config: mirrors wrangler.jsonc but omits the Workers AI
         // binding, which the pool would otherwise provision via a remote proxy
         // that needs an interactive login (breaking offline/CI test runs).
