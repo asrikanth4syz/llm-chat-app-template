@@ -3880,6 +3880,34 @@ export function orderSiteChangeAllowed(status: unknown): boolean {
   return String(status) === "DRAFT";
 }
 
+// Multi-Site R1 master flag. The R1 ring shipped live, so this is a rollback kill switch,
+// not an inert gate: it defaults ON and only an explicit "0" in app_config turns the
+// server-side enforcement (site-deactivation guard, draft site-change lock + re-pricing)
+// back to pre-R1 behaviour. The additive display (site code on DCs and in the order
+// picker) is harmless and stays on regardless. Pure split so the string→bool rule is
+// unit-tested.
+export function multisiteFlagOn(value: string | null | undefined): boolean {
+  return String(value ?? "1") !== "0";
+}
+async function multisiteR1Enabled(env: Env): Promise<boolean> {
+  return multisiteFlagOn(await getConfig(env, "multisite_r1", "1"));
+}
+
+// GET/PUT /api/admin/multisite — read or flip the Multi-Site R1 kill switch (super admin).
+// PUT { enabled: false } reverts the server-side R1 enforcement to pre-R1 behaviour.
+async function handleMultisiteFlag(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean };
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    await setConfig(env, "multisite_r1", body.enabled ? "1" : "0", user!.sub);
+    await audit(env, user, "UPDATE", "feature_flag", "multisite_r1", undefined, body.enabled ? "on" : "off");
+  }
+  return json({ enabled: await multisiteR1Enabled(env) });
+}
+
 // ════════════════════════════════════════════════════════════════════
 // MAIN HANDLER
 // ════════════════════════════════════════════════════════════════════
@@ -7721,6 +7749,7 @@ export default {
       // configure the per-user allowlist + settings.
       if (path==="/api/quotes/access"          && method==="GET")  return handleQuoteAccess(request,env);
       if (path==="/api/quotes/calc"            && method==="POST") return handleQuoteCalc(request,env);
+      if (path==="/api/admin/multisite"        && (method==="GET"||method==="PUT")) return handleMultisiteFlag(request,env);
       if (path==="/api/admin/quote-access"     && method==="GET")  return handleAdminQuoteAccessGet(request,env);
       if (path==="/api/admin/quote-access"     && method==="PUT")  return handleAdminQuoteAccessPut(request,env);
       if (path==="/api/admin/quote-settings"   && method==="GET")  return handleAdminQuoteSettingsGet(request,env);
@@ -11127,8 +11156,10 @@ async function handlePatchOrder(request: Request, env: Env, path: string): Promi
   // submission through every screen and API. On a change the lines are re-resolved
   // through the one price resolver (resolveClientPrice), so the order is priced for the
   // new site exactly as a fresh order would be, and totals/GST are recomputed.
+  // Gated by the multisite_r1 kill switch (default on). When off, location_id is ignored
+  // on an order PATCH exactly as before R1 — no site change, no lock, no re-pricing.
   let siteChanged = false;
-  if ('location_id' in body) {
+  if ((await multisiteR1Enabled(env)) && 'location_id' in body) {
     const wantLoc = String(body.location_id || "").trim();
     if (!orderSiteChangeAllowed(cur.status)) {
       return json({ error: "This order has been submitted — its site is locked and can no longer be changed.", code: "SITE_LOCKED" }, 409);
@@ -13856,8 +13887,9 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
   // Multi-Site R1: do not let a site be deactivated while it still has open orders — they
   // reference it by location_id and would be orphaned. Only guards the active→inactive
-  // transition; renaming, address edits and re-activation are unaffected.
-  if (body.active !== undefined && !(body.active === true || Number(body.active) === 1)) {
+  // transition; renaming, address edits and re-activation are unaffected. Gated by the
+  // multisite_r1 kill switch (default on) so it can be reverted to pre-R1 behaviour.
+  if ((await multisiteR1Enabled(env)) && body.active !== undefined && !(body.active === true || Number(body.active) === 1)) {
     const ph = ORDER_TERMINAL.map(() => "?").join(",");
     const openRow = await env.DB.prepare(
       `SELECT COUNT(*) AS n FROM orders WHERE location_id=? AND status NOT IN (${ph})`

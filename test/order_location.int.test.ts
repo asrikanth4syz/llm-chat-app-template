@@ -12,6 +12,7 @@ const BASE = "http://localhost";
 const hdr = (t?: string) => ({ "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) });
 const post = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "POST", headers: hdr(t), body: JSON.stringify(b) });
 const patch = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "PATCH", headers: hdr(t), body: JSON.stringify(b) });
+const put = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "PUT", headers: hdr(t), body: JSON.stringify(b) });
 const get = (p: string, t?: string) => SELF.fetch(`${BASE}${p}`, { headers: hdr(t) });
 async function login(email: string, password: string): Promise<string> {
   return (await (await post("/api/auth/login", { email, password })).json() as { token: string }).token;
@@ -133,6 +134,30 @@ describe("order site change on draft, locked after submit (R1)", () => {
     expect((await res.json() as any).code).toBe("SITE_LOCKED");
     const o = await db().prepare("SELECT location_id FROM orders WHERE id=?").bind(r.id).first() as any;
     expect(o.location_id).toBe("locEGL");
+  });
+});
+
+// Multi-Site R1 (item #6): the master kill switch. Default on; the admin endpoint flips
+// it; when off, an order PATCH ignores location_id (pre-R1 behaviour).
+describe("multisite_r1 kill switch (R1)", () => {
+  it("defaults on and the admin toggle reports and flips it (super admin)", async () => {
+    expect((await (await get("/api/admin/multisite", opsTok)).json() as any).enabled).toBe(true);
+    const off = await put("/api/admin/multisite", { enabled: false }, opsTok);
+    expect(off.status).toBe(200);
+    expect((await off.json() as any).enabled).toBe(false);
+  });
+
+  it("is super-admin only", async () => {
+    expect((await put("/api/admin/multisite", { enabled: false }, cliTok)).status).toBe(403);
+  });
+
+  it("when off, an order PATCH ignores location_id (no change, no SITE_LOCKED)", async () => {
+    await put("/api/admin/multisite", { enabled: false }, opsTok);
+    const r = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL", save_as_draft: true }, opsTok)).json() as any;
+    const res = await patch(`/api/orders/${r.id}`, { location_id: "locBAG" }, opsTok);
+    expect(res.status).toBe(200);                       // not 409 — the block is skipped
+    const o = await db().prepare("SELECT location_id FROM orders WHERE id=?").bind(r.id).first() as any;
+    expect(o.location_id).toBe("locEGL");               // unchanged — flag off
   });
 });
 
