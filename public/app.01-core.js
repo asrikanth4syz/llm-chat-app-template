@@ -1734,19 +1734,27 @@ function _dcParts(dc) {
     legal: String(dc.client_name == null ? '' : dc.client_name).trim(),
     disp: String(dc.client_display_name == null ? '' : dc.client_display_name).trim(),
     site: String(dc.site_name == null ? '' : dc.site_name).trim(),
+    code: String(dc.site_code == null ? '' : dc.site_code).trim(),
   };
 }
+// The site label with its code in parentheses, e.g. "Hyderabad (HYD)".
+function _dcSiteLabel(site, code) {
+  if (!site) return '';
+  return code ? `${site} (${code})` : site;
+}
 function dcIdentityText(dc) {
-  const { legal, disp, site } = _dcParts(dc);
+  const { legal, disp, site, code } = _dcParts(dc);
   if (!DC_IDENTITY_V2) return legal || 'Unknown client';
   const name = disp || legal || 'Unknown client';
-  return site ? `${name} · ${site}` : name;
+  const siteLabel = _dcSiteLabel(site, code);
+  return siteLabel ? `${name} · ${siteLabel}` : name;
 }
 function dcIdentityHtml(dc) {
-  const { legal, disp, site } = _dcParts(dc);
+  const { legal, disp, site, code } = _dcParts(dc);
   if (!DC_IDENTITY_V2) return `<span>${h(legal || 'Unknown client')}</span>`;
   const name = disp || legal || 'Unknown client';
-  const primary = site ? `${name} · ${site}` : name;
+  const siteLabel = _dcSiteLabel(site, code);
+  const primary = siteLabel ? `${name} · ${siteLabel}` : name;
   const admin = ['super_admin', 'ops_admin', 'ops_manager', 'warehouse_exec'].includes(APP.user?.role || '');
   let sec = '';
   if (disp && legal && legal.toLowerCase() !== disp.toLowerCase()) sec = h(legal);

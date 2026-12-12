@@ -12226,7 +12226,7 @@ async function handleListDCs(request: Request, env: Env): Promise<Response> {
   let query = `SELECT dc.*,o.client_id,c.name as client_name,c.display_name AS client_display_name,o.grand_total as order_value,
     c.address AS client_address, c.location AS client_location, c.zone AS client_zone,
     c.map_pin AS client_map_pin, c.contact_name AS client_contact_name, c.contact_phone AS client_contact_phone,
-    cl.display_name AS site_name, cl.shipping_address AS site_address, cl.contact_name AS site_contact, cl.contact_phone AS site_phone,
+    cl.display_name AS site_name, cl.site_code AS site_code, cl.city AS site_city, cl.shipping_address AS site_address, cl.contact_name AS site_contact, cl.contact_phone AS site_phone,
     COALESCE((SELECT COUNT(*) FROM dc_documents d WHERE d.dc_id=dc.id),0) AS doc_count,
     COALESCE((SELECT COUNT(*) FROM dc_items di WHERE di.dc_id=dc.id),0) AS item_count,
     COALESCE((SELECT SUM(di.qty_ordered) FROM dc_items di WHERE di.dc_id=dc.id),0) AS total_qty
@@ -12268,7 +12268,7 @@ async function handleGetDC(request: Request, env: Env, path: string): Promise<Re
     `SELECT dc.*, c.name as client_name, c.display_name AS client_display_name, o.client_id AS _owner_client_id,
        c.address AS client_address, c.location AS client_location, c.zone AS client_zone,
        c.map_pin AS client_map_pin, c.contact_name AS client_contact_name, c.contact_phone AS client_contact_phone,
-       cl.display_name AS site_name, cl.shipping_address AS site_address, cl.contact_name AS site_contact, cl.contact_phone AS site_phone
+       cl.display_name AS site_name, cl.site_code AS site_code, cl.city AS site_city, cl.shipping_address AS site_address, cl.contact_name AS site_contact, cl.contact_phone AS site_phone
      FROM delivery_challans dc
      LEFT JOIN orders o ON dc.order_id=o.id LEFT JOIN clients c ON o.client_id=c.id
      LEFT JOIN client_locations cl ON o.location_id=cl.id WHERE dc.id=?`

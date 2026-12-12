@@ -1859,7 +1859,7 @@ function podScanRow(dc) {
   const podEff = podOk || scanOk;
   const complete = podEff && scanOk;
   const docCount = dc.doc_count || 0;
-  const search = (dc.id+' '+(dc.order_id||'')+' '+(dc.client_name||'')+' '+(dc.client_display_name||'')+' '+(dc.site_name||'')+' '+(dc.driver_name||'')).toLowerCase();
+  const search = (dc.id+' '+(dc.order_id||'')+' '+(dc.client_name||'')+' '+(dc.client_display_name||'')+' '+(dc.site_name||'')+' '+(dc.site_code||'')+' '+(dc.driver_name||'')).toLowerCase();
 
   const podCell = podOk
     ? `<span class="badge badge-success">✓ Uploaded</span> <button class="btn btn-secondary btn-sm" style="margin-left:4px" ${dataAct('markPOD', dc.id)}>Re-upload</button>`
