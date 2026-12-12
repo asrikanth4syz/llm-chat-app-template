@@ -3872,6 +3872,14 @@ export function siteDeactivationBlocked(currentActive: unknown, requestedActive:
   return isOn && wantsOff && openOrders > 0;
 }
 
+// Multi-Site R1 (PRD §6/§139): an order's ship-to site may be changed only while the
+// order is a DRAFT; it is locked at first submission, through every screen and API.
+// DRAFT is the only pre-submission state (ad-hoc orders move straight to PENDING_PRICING
+// on submit). Pure and exported so the rule is unit-tested in one place.
+export function orderSiteChangeAllowed(status: unknown): boolean {
+  return String(status) === "DRAFT";
+}
+
 // ════════════════════════════════════════════════════════════════════
 // MAIN HANDLER
 // ════════════════════════════════════════════════════════════════════
@@ -11107,22 +11115,66 @@ async function handlePatchOrder(request: Request, env: Env, path: string): Promi
   const denied = requireUser(user);
   if (denied) return denied;
   const id = path.split("/").pop()!;
-  const body = await request.json() as {notes?:string; predicted_delivery_date?:string; need_by_date?:string};
+  const body = await request.json() as {notes?:string; predicted_delivery_date?:string; need_by_date?:string; location_id?:string};
   // A cancelled/closed order is terminal — its dates, ETA and notes are frozen.
-  const cur = await env.DB.prepare("SELECT status, client_id FROM orders WHERE id=?").bind(id).first() as { status?: string; client_id?: string } | null;
+  const cur = await env.DB.prepare("SELECT status, client_id, location_id FROM orders WHERE id=?").bind(id).first() as { status?: string; client_id?: string; location_id?: string } | null;
   if (!cur) return json({ error: "Not found" }, 404);
   const cross = await denyClientCrossAccess(env, user!, cur.client_id); if (cross) return cross;
   if (ORDER_TERMINAL.includes(String(cur.status))) return json({ error: `This order is ${String(cur.status).toLowerCase()} — it can no longer be modified.`, code: "ORDER_TERMINAL" }, 409);
+
+  // Multi-Site R1 (PRD §6/§139): the ship-to site may be changed only while the order is
+  // a DRAFT, only to a site of this client that is active; it is locked at first
+  // submission through every screen and API. On a change the lines are re-resolved
+  // through the one price resolver (resolveClientPrice), so the order is priced for the
+  // new site exactly as a fresh order would be, and totals/GST are recomputed.
+  let siteChanged = false;
+  if ('location_id' in body) {
+    const wantLoc = String(body.location_id || "").trim();
+    if (!orderSiteChangeAllowed(cur.status)) {
+      return json({ error: "This order has been submitted — its site is locked and can no longer be changed.", code: "SITE_LOCKED" }, 409);
+    }
+    if (!wantLoc) return json({ error: "A site is required.", code: "E_SITE_REQUIRED" }, 400);
+    const site = await env.DB.prepare("SELECT id FROM client_locations WHERE id=? AND client_id=? AND active=1")
+      .bind(wantLoc, cur.client_id).first() as { id?: string } | null;
+    if (!site?.id) return json({ error: "That site does not belong to this client or is not active.", code: "E_SITE_INVALID" }, 400);
+    if (wantLoc !== String(cur.location_id || "")) {
+      // Re-resolve every line through the one resolver (same rule as order creation:
+      // an agreed client price wins; otherwise the stored price stands).
+      const refDate = new Date().toISOString().slice(0, 10);
+      const { results: lines } = await env.DB.prepare("SELECT id, sku, qty, unit_price FROM order_items WHERE order_id=?").bind(id).all() as { results: Array<{ id: string; sku: string; qty: number; unit_price: number }> };
+      let subtotal = 0;
+      const repriced: Array<{ sku: string; qty: number; unit_price: number }> = [];
+      for (const ln of lines) {
+        const r = await resolveClientPrice(env, cur.client_id, String(ln.sku || ""), refDate);
+        const price = (r.known && r.source === "client") ? r.price : Number(ln.unit_price) || 0;
+        const src = (r.known && r.source === "client") ? "client" : "standard";
+        const qty = Number(ln.qty) || 0;
+        const total = qty * price;
+        subtotal += total;
+        repriced.push({ sku: String(ln.sku || ""), qty, unit_price: price });
+        await env.DB.prepare("UPDATE order_items SET unit_price=?, total=?, price_source=? WHERE id=?").bind(price, total, src, ln.id).run();
+      }
+      const gst = await computeOrderGst(env, repriced);
+      const grand = subtotal + gst;
+      await env.DB.prepare("UPDATE orders SET location_id=?, subtotal=?, gst=?, grand_total=?, updated_at=datetime('now') WHERE id=?")
+        .bind(wantLoc, subtotal, gst, grand, id).run();
+      await env.DB.prepare("INSERT INTO order_history (id,order_id,from_status,to_status,actor_id,actor_name,note) VALUES (?,?,?,?,?,?,?)")
+        .bind(uid(), id, String(cur.status), String(cur.status), user!.sub, user!.name, `Ship-to site changed; lines re-priced`).run();
+      await audit(env, user, "SET_ORDER_SITE", "order", id, String(cur.location_id || ""), wantLoc);
+      siteChanged = true;
+    }
+  }
+
   const fields: string[] = [];
   const vals: unknown[] = [];
   if ('notes' in body)                   { fields.push("notes=?");                   vals.push(body.notes||null); }
   if ('predicted_delivery_date' in body) { fields.push("predicted_delivery_date=?"); vals.push(body.predicted_delivery_date||null); }
   if ('need_by_date' in body)            { fields.push("need_by_date=?");            vals.push(body.need_by_date||null); }
-  if (!fields.length) return json({id});
+  if (!fields.length) return json({ id, ...(siteChanged ? { location_id: String(body.location_id || "").trim(), repriced: true } : {}) });
   fields.push("updated_at=datetime('now')");
   vals.push(id);
   await env.DB.prepare(`UPDATE orders SET ${fields.join(',')} WHERE id=?`).bind(...vals).run();
-  return json({id});
+  return json({ id, ...(siteChanged ? { location_id: String(body.location_id || "").trim(), repriced: true } : {}) });
 }
 
 // Gap 15: Order comments

@@ -11,6 +11,7 @@ const migrations = Object.entries(migrationModules).sort(([a], [b]) => a.localeC
 const BASE = "http://localhost";
 const hdr = (t?: string) => ({ "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) });
 const post = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "POST", headers: hdr(t), body: JSON.stringify(b) });
+const patch = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "PATCH", headers: hdr(t), body: JSON.stringify(b) });
 const get = (p: string, t?: string) => SELF.fetch(`${BASE}${p}`, { headers: hdr(t) });
 async function login(email: string, password: string): Promise<string> {
   return (await (await post("/api/auth/login", { email, password })).json() as { token: string }).token;
@@ -88,6 +89,46 @@ describe("create order with a chosen location (P2c)", () => {
     expect(r.status).toBe("DRAFT");
     const o = await db().prepare("SELECT location_id FROM orders WHERE id=?").bind(r.id).first() as any;
     expect(o.location_id).toBe("locBAG");
+  });
+});
+
+// Multi-Site R1 (item #3): a draft order's site can change (re-resolving prices through
+// the one resolver); it is locked at first submission, through the API.
+describe("order site change on draft, locked after submit (R1)", () => {
+  it("changes a draft's site and re-resolves prices through the one resolver", async () => {
+    const r = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL", save_as_draft: true }, opsTok)).json() as any;
+    let line = await db().prepare("SELECT unit_price FROM order_items WHERE order_id=?").bind(r.id).first() as any;
+    expect(line.unit_price).toBe(100); // standard price at create (no client price yet)
+
+    // A client price added afterwards is picked up when the site changes (one resolver).
+    await db().prepare("INSERT INTO client_price_history (id,client_id,sku,price,effective_from) VALUES ('cph-r1','cM','LOC-WIDGET',80,'2020-01-01')").run();
+    const res = await patch(`/api/orders/${r.id}`, { location_id: "locBAG" }, opsTok);
+    expect(res.status).toBe(200);
+    expect((await res.json() as any).repriced).toBe(true);
+
+    const o = await db().prepare("SELECT location_id, subtotal FROM orders WHERE id=?").bind(r.id).first() as any;
+    expect(o.location_id).toBe("locBAG");
+    expect(o.subtotal).toBe(160); // 2 × 80
+    line = await db().prepare("SELECT unit_price, price_source FROM order_items WHERE order_id=?").bind(r.id).first() as any;
+    expect(line.unit_price).toBe(80);
+    expect(line.price_source).toBe("client");
+  });
+
+  it("rejects a site that is not this client's (E_SITE_INVALID)", async () => {
+    const r = await (await post("/api/orders", { client_id: "cM", items, save_as_draft: true }, opsTok)).json() as any;
+    const res = await patch(`/api/orders/${r.id}`, { location_id: "locELSEWHERE" }, opsTok);
+    expect(res.status).toBe(400);
+    expect((await res.json() as any).code).toBe("E_SITE_INVALID");
+  });
+
+  it("locks the site after submission (SITE_LOCKED) and leaves it unchanged", async () => {
+    const r = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL" }, opsTok)).json() as any;
+    expect(r.status).not.toBe("DRAFT");
+    const res = await patch(`/api/orders/${r.id}`, { location_id: "locBAG" }, opsTok);
+    expect(res.status).toBe(409);
+    expect((await res.json() as any).code).toBe("SITE_LOCKED");
+    const o = await db().prepare("SELECT location_id FROM orders WHERE id=?").bind(r.id).first() as any;
+    expect(o.location_id).toBe("locEGL");
   });
 });
 
