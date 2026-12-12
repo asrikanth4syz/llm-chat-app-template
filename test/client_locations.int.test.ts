@@ -80,37 +80,26 @@ describe("client locations", () => {
 });
 
 // Multi-Site R1: the Site fields added by migration 0072 / ensureClientLocationSchema.
+// One light case proves the columns round-trip through the API (set, read, PATCH, clear);
+// derivation correctness is covered by the pure unit test in site_code.test.ts, and the
+// SQL backfill rule by a direct-DB check here (no extra HTTP round-trip).
 describe("client locations — Site fields (R1)", () => {
-  it("derives a site_code when none is supplied (3 upper letters, spaces dropped)", async () => {
-    const add = await (await post("/api/clients/cL/locations", { display_name: "Bengaluru West", shipping_address: "A" }, opsTok)).json() as any;
-    expect(add.site_code).toBe("BEN");
-    const r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
-    const row = r.locations.find((l: any) => l.id === add.id);
-    expect(row.site_code).toBe("BEN");
-  });
-
-  it("stores an explicit site_code and city, and returns them on read", async () => {
+  it("stores, reads, edits and clears site_code/city via the API", async () => {
     const add = await (await post("/api/clients/cL/locations", { display_name: "Hyderabad HiTec", site_code: "HYD", city: "Hyderabad" }, opsTok)).json() as any;
     expect(add.site_code).toBe("HYD");
-    const r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
-    const row = r.locations.find((l: any) => l.id === add.id);
+    let r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
+    let row = r.locations.find((l: any) => l.id === add.id);
     expect(row.site_code).toBe("HYD");
     expect(row.city).toBe("Hyderabad");
-  });
-
-  it("edits site_code and city via PATCH; blank clears to NULL", async () => {
-    const add = await (await post("/api/clients/cL/locations", { display_name: "Pune East", site_code: "PUN", city: "Pune" }, opsTok)).json() as any;
-    await patch(`/api/clients/cL/locations/${add.id}`, { site_code: "PNE", city: "Pune" }, opsTok);
-    let r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
-    expect(r.locations.find((l: any) => l.id === add.id).site_code).toBe("PNE");
-    await patch(`/api/clients/cL/locations/${add.id}`, { city: "" }, opsTok);
+    await patch(`/api/clients/cL/locations/${add.id}`, { site_code: "HYT", city: "" }, opsTok);
     r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
-    expect(r.locations.find((l: any) => l.id === add.id).city).toBeNull();
+    row = r.locations.find((l: any) => l.id === add.id);
+    expect(row.site_code).toBe("HYT");
+    expect(row.city).toBeNull();
   });
 
-  it("backfills a site_code for a location inserted without one", async () => {
+  it("applies the SQL backfill rule to a codeless site", async () => {
     await db().prepare("INSERT INTO client_locations (id,client_id,display_name,is_default,active) VALUES ('loc-nocode','cL','Chennai OMR',0,1)").run();
-    // Re-run the backfill rule directly (the runtime ensure guards once-per-isolate).
     await db().prepare("UPDATE client_locations SET site_code = UPPER(SUBSTR(REPLACE(display_name,' ',''),1,3)) WHERE (site_code IS NULL OR site_code='') AND display_name IS NOT NULL AND display_name<>''").run();
     const row = await db().prepare("SELECT site_code FROM client_locations WHERE id='loc-nocode'").first() as any;
     expect(row.site_code).toBe("CHE");

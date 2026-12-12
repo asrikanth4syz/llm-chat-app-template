@@ -13567,6 +13567,16 @@ async function handlePatchClient(request: Request, env: Env, path: string): Prom
 // ════════════════════════════════════════════════════════════════════
 // CLIENT ACCOUNT / LOCATIONS (P1) — a client (account) owns ship-to locations
 // ════════════════════════════════════════════════════════════════════
+
+// Multi-Site R1: derive a short Site code from a display name — the first three
+// non-space letters, upper-cased ("Bengaluru West" → "BEN"). Returns null for an
+// empty/space-only name. Pure and exported so it is unit-tested without the Workers
+// HTTP pool (the SQL backfill mirrors this rule in UPPER(SUBSTR(REPLACE(...)))).
+export function deriveSiteCode(name: string | null | undefined): string | null {
+  const code = String(name || "").replace(/\s+/g, "").slice(0, 3).toUpperCase();
+  return code || null;
+}
+
 let _clientLocReady = false;
 async function ensureClientLocationSchema(env: Env): Promise<void> {
   if (_clientLocReady) return;
@@ -13638,7 +13648,7 @@ async function ensureDefaultLocation(env: Env, client: Record<string, unknown>):
   const seedName = accountLabel(client) || String(client.name || "Main");
   // Multi-Site R1: derive a site_code so even auto-seeded defaults carry one (the one-time
   // backfill may have already run in this isolate before this location existed).
-  const seedCode = (seedName.replace(/\s+/g, "").slice(0, 3).toUpperCase()) || null;
+  const seedCode = deriveSiteCode(seedName);
   await env.DB.prepare(
     "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,site_code,is_default,active) VALUES (?,?,?,?,?,?,?,1,1)"
   ).bind(uid(), String(client.id), seedName, String(client.address || ""), String(client.contact_name || ""), String(client.contact_phone || ""), seedCode).run().catch(() => {});
@@ -13762,7 +13772,7 @@ async function handleAddClientLocation(request: Request, env: Env, path: string)
   const locId = uid();
   // Multi-Site R1: optional Site fields. site_code falls back to a derived 3-letter code
   // (same rule as the backfill) so every site has a code even when the caller omits one.
-  const siteCode = (String(body.site_code || "").trim() || display.replace(/\s+/g, "").slice(0, 3).toUpperCase()) || null;
+  const siteCode = String(body.site_code || "").trim() || deriveSiteCode(display);
   const city = String(body.city || "").trim() || null;
   await env.DB.prepare(
     "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,site_code,city,is_default,active) VALUES (?,?,?,?,?,?,?,?,?,?,1)"
