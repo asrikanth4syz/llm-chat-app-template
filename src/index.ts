@@ -13669,6 +13669,16 @@ export function deriveSiteCode(name: string | null | undefined): string | null {
   return code || null;
 }
 
+// Normalize an explicitly-supplied site code: trim, upper-case and cap length so a crafted
+// request cannot store an unbounded value (the UI maxlength is not a server control).
+// Returns null for blank. Pure and exported so the cap is unit-tested.
+const SITE_CODE_MAX = 16;
+const SITE_CITY_MAX = 80;
+export function normalizeSiteCode(raw: string | null | undefined): string | null {
+  const v = String(raw ?? "").trim().toUpperCase().slice(0, SITE_CODE_MAX);
+  return v || null;
+}
+
 let _clientLocReady = false;
 async function ensureClientLocationSchema(env: Env): Promise<void> {
   if (_clientLocReady) return;
@@ -13865,8 +13875,8 @@ async function handleAddClientLocation(request: Request, env: Env, path: string)
   const locId = uid();
   // Multi-Site R1: optional Site fields. site_code falls back to a derived 3-letter code
   // (same rule as the backfill) so every site has a code even when the caller omits one.
-  const siteCode = String(body.site_code || "").trim() || deriveSiteCode(display);
-  const city = String(body.city || "").trim() || null;
+  const siteCode = normalizeSiteCode(body.site_code as string) || deriveSiteCode(display);
+  const city = String(body.city || "").trim().slice(0, SITE_CITY_MAX) || null;
   await env.DB.prepare(
     "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,site_code,city,is_default,active) VALUES (?,?,?,?,?,?,?,?,?,?,1)"
   ).bind(locId, id, display, String(body.shipping_address || ""), String(body.contact_name || ""), String(body.contact_phone || ""), String(body.zoho_address_id || "") || null, siteCode, city, isDefault).run();
@@ -13887,9 +13897,10 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
   // Multi-Site R1: do not let a site be deactivated while it still has open orders — they
   // reference it by location_id and would be orphaned. Only guards the active→inactive
-  // transition; renaming, address edits and re-activation are unaffected. Gated by the
-  // multisite_r1 kill switch (default on) so it can be reverted to pre-R1 behaviour.
-  if ((await multisiteR1Enabled(env)) && body.active !== undefined && !(body.active === true || Number(body.active) === 1)) {
+  // transition; renaming, address edits and re-activation are unaffected. This is a
+  // protective data-integrity invariant, so it is NOT behind the multisite_r1 kill switch
+  // (that flag gates only the new site-change flow in handlePatchOrder).
+  if (body.active !== undefined && !(body.active === true || Number(body.active) === 1)) {
     const ph = ORDER_TERMINAL.map(() => "?").join(",");
     const openRow = await env.DB.prepare(
       `SELECT COUNT(*) AS n FROM orders WHERE location_id=? AND status NOT IN (${ph})`
@@ -13917,9 +13928,9 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   if (body.shipping_address !== undefined) { fields.push("shipping_address=?"); vals.push(String(body.shipping_address || "")); }
   if (body.contact_name !== undefined) { fields.push("contact_name=?"); vals.push(String(body.contact_name || "")); }
   if (body.contact_phone !== undefined) { fields.push("contact_phone=?"); vals.push(String(body.contact_phone || "")); }
-  // Multi-Site R1: editable Site fields. Blank keeps the column NULL rather than "".
-  if (body.site_code !== undefined) { fields.push("site_code=?"); vals.push(String(body.site_code || "").trim() || null); }
-  if (body.city !== undefined) { fields.push("city=?"); vals.push(String(body.city || "").trim() || null); }
+  // Multi-Site R1: editable Site fields, length-capped server-side. Blank keeps NULL.
+  if (body.site_code !== undefined) { fields.push("site_code=?"); vals.push(normalizeSiteCode(body.site_code as string)); }
+  if (body.city !== undefined) { fields.push("city=?"); vals.push(String(body.city || "").trim().slice(0, SITE_CITY_MAX) || null); }
   if (body.active !== undefined) { fields.push("active=?"); vals.push(body.active ? 1 : 0); }
   if (fields.length) { vals.push(locId); await env.DB.prepare(`UPDATE client_locations SET ${fields.join(",")} WHERE id=?`).bind(...vals).run(); }
   await audit(env, user, "EDIT_LOCATION", "client", id, undefined, locId);

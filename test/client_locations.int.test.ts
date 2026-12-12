@@ -90,6 +90,13 @@ describe("client locations — Site fields (R1)", () => {
     expect(row.site_code).toBe("CHE");
     expect(row.city).toBe("Chennai");
   });
+
+  it("caps an over-long site_code on add (M1 — server-side, not just the UI maxlength)", async () => {
+    const add = await (await post("/api/clients/cL/locations", { display_name: "Capped Site", site_code: "X".repeat(40) }, opsTok)).json() as any;
+    expect(add.site_code.length).toBe(16);
+    const r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
+    expect(r.locations.find((l: any) => l.id === add.id).site_code.length).toBe(16);
+  });
 });
 
 // Multi-Site R1 (item #2): a site cannot be deactivated while it has open orders.
@@ -112,6 +119,16 @@ describe("client locations — deactivation guard (R1)", () => {
     const ok = await patch("/api/clients/cL/locations/loc-guard", { active: false }, opsTok);
     expect(ok.status).toBe(200);
     expect(((await db().prepare("SELECT active FROM client_locations WHERE id='loc-guard'").first()) as any).active).toBe(0);
+  });
+
+  it("still blocks deactivation when multisite_r1 is OFF (M3 — the guard is flag-independent)", async () => {
+    await db().prepare("CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT, updated_by TEXT)").run();
+    await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('multisite_r1','0')").run();
+    await db().prepare("INSERT INTO client_locations (id,client_id,display_name,is_default,active) VALUES ('loc-guard2','cL','Guard Site 2',0,1)").run();
+    await db().prepare("INSERT INTO orders (id,client_id,created_by,status,location_id) VALUES ('ord-open2','cL','u-ops2','SUBMITTED','loc-guard2')").run();
+    const res = await patch("/api/clients/cL/locations/loc-guard2", { active: false }, opsTok);
+    expect(res.status).toBe(409);
+    expect((await res.json() as any).code).toBe("SITE_HAS_OPEN_ORDERS");
   });
 });
 

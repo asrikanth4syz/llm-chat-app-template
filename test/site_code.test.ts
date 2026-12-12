@@ -4,7 +4,7 @@
 // a known workerd marshalling-crash threshold. The handler/column round-trip is covered
 // by a single light case in client_locations.int.test.ts.
 import { describe, it, expect } from "vitest";
-import { deriveSiteCode } from "../src/index";
+import { deriveSiteCode, normalizeSiteCode } from "../src/index";
 
 describe("deriveSiteCode", () => {
   it("takes the first three letters, upper-cased", () => {
@@ -27,5 +27,21 @@ describe("deriveSiteCode", () => {
     expect(deriveSiteCode("   ")).toBeNull();
     expect(deriveSiteCode(null)).toBeNull();
     expect(deriveSiteCode(undefined)).toBeNull();
+  });
+});
+
+describe("normalizeSiteCode (M1: server-side cap on an explicit code)", () => {
+  it("trims and upper-cases", () => {
+    expect(normalizeSiteCode("  hyd ")).toBe("HYD");
+  });
+  it("caps length at 16 characters", () => {
+    expect(normalizeSiteCode("A".repeat(50))).toBe("A".repeat(16));
+    expect(normalizeSiteCode("A".repeat(50))!.length).toBe(16);
+  });
+  it("returns null for blank/empty", () => {
+    expect(normalizeSiteCode("")).toBeNull();
+    expect(normalizeSiteCode("   ")).toBeNull();
+    expect(normalizeSiteCode(null)).toBeNull();
+    expect(normalizeSiteCode(undefined)).toBeNull();
   });
 });
