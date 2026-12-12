@@ -13581,7 +13581,33 @@ async function ensureClientLocationSchema(env: Env): Promise<void> {
   await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_client_locations_disp ON client_locations (client_id, display_name)").run().catch(() => {});
   // A user belongs to a specific client location, not just the client.
   await env.DB.prepare("ALTER TABLE users ADD COLUMN location_id TEXT").run().catch(() => {});
+  // Multi-Site R1: a location IS the PRD "Site". Two nullable Site fields, additive and
+  // inert until the UI surfaces them (behavior gated by the multisite_r1 flag elsewhere).
+  // site_code: a short human code for the site; city: its city for display/search.
+  await env.DB.prepare("ALTER TABLE client_locations ADD COLUMN site_code TEXT").run().catch(() => {});
+  await env.DB.prepare("ALTER TABLE client_locations ADD COLUMN city TEXT").run().catch(() => {});
   _clientLocReady = true;
+}
+
+// Multi-Site R1: one-time, idempotent backfill of site_code for pre-existing sites that
+// have none, derived from the first three non-space letters of the display name (UPPER).
+// Kept separate from ensureClientLocationSchema because D1 cannot reference a just-added
+// column in the same session: this runs on a later request, once the column is visible.
+// The guard flips only on success, so a request whose session still has the stale schema
+// simply retries on the next request rather than marking the backfill permanently done.
+let _siteCodeBackfilled = false;
+async function ensureSiteCodeBackfill(env: Env): Promise<void> {
+  if (_siteCodeBackfilled) return;
+  await ensureClientLocationSchema(env);
+  try {
+    await env.DB.prepare(
+      `UPDATE client_locations
+          SET site_code = UPPER(SUBSTR(REPLACE(display_name, ' ', ''), 1, 3))
+        WHERE (site_code IS NULL OR site_code = '')
+          AND display_name IS NOT NULL AND display_name <> ''`
+    ).run();
+    _siteCodeBackfilled = true; // only on success — otherwise retry on a fresh session
+  } catch { /* column not yet visible in this session; a later request completes it */ }
 }
 
 // One-time backfill: link existing client-role users to their client's default location
@@ -13609,9 +13635,13 @@ async function ensureUserLocationBackfill(env: Env): Promise<void> {
 async function ensureDefaultLocation(env: Env, client: Record<string, unknown>): Promise<void> {
   const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM client_locations WHERE client_id=?").bind(String(client.id)).first() as { n?: number } | null;
   if ((row?.n || 0) > 0) return;
+  const seedName = accountLabel(client) || String(client.name || "Main");
+  // Multi-Site R1: derive a site_code so even auto-seeded defaults carry one (the one-time
+  // backfill may have already run in this isolate before this location existed).
+  const seedCode = (seedName.replace(/\s+/g, "").slice(0, 3).toUpperCase()) || null;
   await env.DB.prepare(
-    "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,is_default,active) VALUES (?,?,?,?,?,?,1,1)"
-  ).bind(uid(), String(client.id), accountLabel(client) || String(client.name || "Main"), String(client.address || ""), String(client.contact_name || ""), String(client.contact_phone || "")).run().catch(() => {});
+    "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,site_code,is_default,active) VALUES (?,?,?,?,?,?,?,1,1)"
+  ).bind(uid(), String(client.id), seedName, String(client.address || ""), String(client.contact_name || ""), String(client.contact_phone || ""), seedCode).run().catch(() => {});
 }
 
 // GET /api/clients/:id/locations — the account + its ship-to locations (seeds a default).
@@ -13620,12 +13650,13 @@ async function handleListClientLocations(request: Request, env: Env, path: strin
   const denied = requireUser(user); if (denied) return denied;
   if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
   await ensureClientLocationSchema(env);
+  await ensureSiteCodeBackfill(env);
   const id = path.split("/").slice(-2)[0];
   const client = await env.DB.prepare("SELECT id,name,display_name,legal_name,address,contact_name,contact_phone,gstin FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!client) return json({ error: "Client not found" }, 404);
   await ensureDefaultLocation(env, client);
   const { results } = await env.DB.prepare(
-    "SELECT id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,is_default,active FROM client_locations WHERE client_id=? ORDER BY is_default DESC, created_at ASC"
+    "SELECT id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,site_code,city,is_default,active FROM client_locations WHERE client_id=? ORDER BY is_default DESC, created_at ASC"
   ).bind(id).all();
   return json({
     client_id: id, account_label: accountLabel(client),
@@ -13661,6 +13692,7 @@ async function handleAllClientLocations(request: Request, env: Env): Promise<Res
   const denied = requireUser(user); if (denied) return denied;
   if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
   await ensureClientLocationSchema(env);
+  await ensureSiteCodeBackfill(env);
   const { results: clients } = await env.DB.prepare("SELECT id,name,display_name,legal_name,address,contact_name,contact_phone FROM clients WHERE active=1").all() as { results: Record<string, unknown>[] };
   for (const c of clients) await ensureDefaultLocation(env, c);
   const { results } = await env.DB.prepare(
@@ -13728,11 +13760,15 @@ async function handleAddClientLocation(request: Request, env: Env, path: string)
   const isDefault = (body.is_default === true || Number(body.is_default) === 1 || (existing?.n || 0) === 0) ? 1 : 0;
   if (isDefault) await env.DB.prepare("UPDATE client_locations SET is_default=0 WHERE client_id=?").bind(id).run();
   const locId = uid();
+  // Multi-Site R1: optional Site fields. site_code falls back to a derived 3-letter code
+  // (same rule as the backfill) so every site has a code even when the caller omits one.
+  const siteCode = (String(body.site_code || "").trim() || display.replace(/\s+/g, "").slice(0, 3).toUpperCase()) || null;
+  const city = String(body.city || "").trim() || null;
   await env.DB.prepare(
-    "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,is_default,active) VALUES (?,?,?,?,?,?,?,?,1)"
-  ).bind(locId, id, display, String(body.shipping_address || ""), String(body.contact_name || ""), String(body.contact_phone || ""), String(body.zoho_address_id || "") || null, isDefault).run();
-  await audit(env, user, "ADD_LOCATION", "client", id, undefined, display);
-  return json({ id: locId, is_default: isDefault }, 201);
+    "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,site_code,city,is_default,active) VALUES (?,?,?,?,?,?,?,?,?,?,1)"
+  ).bind(locId, id, display, String(body.shipping_address || ""), String(body.contact_name || ""), String(body.contact_phone || ""), String(body.zoho_address_id || "") || null, siteCode, city, isDefault).run();
+  await audit(env, user, "ADD_LOCATION", "client", id, undefined, siteCode ? `${display} (${siteCode})` : display);
+  return json({ id: locId, is_default: isDefault, site_code: siteCode }, 201);
 }
 
 // PATCH /api/clients/:id/locations/:locId — edit a location (name / address / default).
@@ -13761,6 +13797,9 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   if (body.shipping_address !== undefined) { fields.push("shipping_address=?"); vals.push(String(body.shipping_address || "")); }
   if (body.contact_name !== undefined) { fields.push("contact_name=?"); vals.push(String(body.contact_name || "")); }
   if (body.contact_phone !== undefined) { fields.push("contact_phone=?"); vals.push(String(body.contact_phone || "")); }
+  // Multi-Site R1: editable Site fields. Blank keeps the column NULL rather than "".
+  if (body.site_code !== undefined) { fields.push("site_code=?"); vals.push(String(body.site_code || "").trim() || null); }
+  if (body.city !== undefined) { fields.push("city=?"); vals.push(String(body.city || "").trim() || null); }
   if (body.active !== undefined) { fields.push("active=?"); vals.push(body.active ? 1 : 0); }
   if (fields.length) { vals.push(locId); await env.DB.prepare(`UPDATE client_locations SET ${fields.join(",")} WHERE id=?`).bind(...vals).run(); }
   await audit(env, user, "EDIT_LOCATION", "client", id, undefined, locId);
