@@ -13743,6 +13743,7 @@ async function handleOrderLocations(request: Request, env: Env, path: string): P
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   await ensureClientLocationSchema(env);
+  await ensureSiteCodeBackfill(env);
   const id = path.split("/").slice(-2)[0];
   const isClientRole = ["client_admin", "client_user", "client_approver"].includes(user!.role);
   if (isClientRole && user!.client_id !== id) return json({ error: "Forbidden" }, 403);
@@ -13750,7 +13751,7 @@ async function handleOrderLocations(request: Request, env: Env, path: string): P
   if (!client) return json({ error: "Client not found" }, 404);
   await ensureDefaultLocation(env, client);
   const { results } = await env.DB.prepare(
-    "SELECT id,display_name,shipping_address,is_default FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, created_at ASC"
+    "SELECT id,display_name,site_code,city,shipping_address,is_default FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, created_at ASC"
   ).bind(id).all();
   return json({ client_id: id, locations: results });
 }

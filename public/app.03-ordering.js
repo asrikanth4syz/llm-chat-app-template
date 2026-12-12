@@ -1196,7 +1196,7 @@ async function loadOrderLocations(clientId) {
 // (a single-location client resolves server-side, so no choice is needed).
 function orderLocationPickerHTML(locs, selectId, changeFn) {
   if (!locs || locs.length <= 1) return '';
-  const opts = locs.map(l => `<option value="${h(l.id)}"${l.is_default ? ' selected' : ''}>${h(l.display_name)}${l.shipping_address ? ' — ' + h(l.shipping_address) : ''}</option>`).join('');
+  const opts = locs.map(l => `<option value="${h(l.id)}"${l.is_default ? ' selected' : ''}>${h(l.display_name)}${l.site_code ? ' (' + h(l.site_code) + ')' : ''}${l.shipping_address ? ' — ' + h(l.shipping_address) : ''}</option>`).join('');
   return `<div style="margin-bottom:16px">
     <label style="display:block;margin-bottom:6px;font-weight:600">📍 Deliver to</label>
     <select id="${selectId}" ${changeFn ? dataChangeEl(changeFn) : ''} style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px">${opts}</select>

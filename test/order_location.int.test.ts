@@ -39,8 +39,11 @@ beforeAll(async () => {
   await d.prepare("INSERT OR IGNORE INTO inventory (sku,name,category,unit_price,stock,reserved,gst_rate) VALUES ('LOC-WIDGET','Widget','Misc',100,1000,0,18)").run();
   // Multi-location client cM (EGL default + Bagmane); single-location client is seeded by the server default.
   await d.prepare("INSERT OR IGNORE INTO clients (id,name,address,active) VALUES ('cM','ServiceNow India','Manyata EGL',1)").run();
-  await d.prepare("INSERT OR IGNORE INTO client_locations (id,client_id,display_name,shipping_address,is_default,active) VALUES ('locEGL','cM','ServiceNow · EGL','Manyata EGL',1,1)").run();
-  await d.prepare("INSERT OR IGNORE INTO client_locations (id,client_id,display_name,shipping_address,is_default,active) VALUES ('locBAG','cM','ServiceNow · Bagmane','Bagmane',0,1)").run();
+  // Explicit ALTERs so these INSERTs see the R1 Site columns (D1 does not surface a
+  // migration-added column to a same-session statement).
+  for (const s of ["ALTER TABLE client_locations ADD COLUMN site_code TEXT", "ALTER TABLE client_locations ADD COLUMN city TEXT"]) await d.prepare(s).run().catch(() => {});
+  await d.prepare("INSERT OR IGNORE INTO client_locations (id,client_id,display_name,site_code,city,shipping_address,is_default,active) VALUES ('locEGL','cM','ServiceNow · EGL','EGL','Bengaluru','Manyata EGL',1,1)").run();
+  await d.prepare("INSERT OR IGNORE INTO client_locations (id,client_id,display_name,site_code,city,shipping_address,is_default,active) VALUES ('locBAG','cM','ServiceNow · Bagmane','BAG','Bengaluru','Bagmane',0,1)").run();
   await d.prepare("INSERT OR IGNORE INTO clients (id,name,address,active) VALUES ('cOther','Globex','HQ',1)").run();
 
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-ops','ops@sp.test','SEED:pw123','super_admin','Ops','SP','OP',1,NULL)").run();
@@ -57,6 +60,7 @@ describe("order-locations endpoint (P2c)", () => {
     expect(r.locations.length).toBe(2);
     expect(r.locations[0].id).toBe("locEGL");       // default ordered first
     expect(r.locations[0].is_default).toBe(1);
+    expect(r.locations[0].site_code).toBe("EGL");   // R1 item #5: code shown in the order picker
   });
   it("a client user may read their own client's locations", async () => {
     const res = await get("/api/clients/cM/order-locations", cliTok);

@@ -237,12 +237,14 @@ async function confirmExecDelivery(dcId) {
 // ---- Client account: ship-to locations + rename (super admin / ops) ----------
 const _clSuper = () => APP.user?.role === 'super_admin';
 async function clientLocations(id) {
-  openModal('Locations', `<div class="loading-state"><div class="spinner"></div><p>Loading locations…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  openModal('Sites', `<div class="loading-state"><div class="spinner"></div><p>Loading sites…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
   const d = await api('/clients/' + id + '/locations').catch(() => null);
-  if (!d || d.error) { openModal('Locations', `<div class="u-muted">${h((d && d.error) || 'Could not load locations.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  if (!d || d.error) { openModal('Sites', `<div class="u-muted">${h((d && d.error) || 'Could not load sites.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
   APP._clLoc = { id, data: d };
   const rows = (d.locations || []).map(l => `<tr>
     <td><input type="text" id="cl-nm-${l.id}" value="${h(l.display_name || '')}" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
+    <td><input type="text" id="cl-sc-${l.id}" value="${h(l.site_code || '')}" maxlength="12" placeholder="e.g. HYD" style="width:74px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;text-transform:uppercase"></td>
+    <td><input type="text" id="cl-ct-${l.id}" value="${h(l.city || '')}" placeholder="City" style="width:110px;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td><input type="text" id="cl-ad-${l.id}" value="${h(l.shipping_address || '')}" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td style="text-align:center"><input type="radio" name="cl-def" ${Number(l.is_default) === 1 ? 'checked' : ''} ${dataAct('clientLocDefault', id, l.id)}></td>
     <td><button class="btn btn-secondary btn-sm" ${dataAct('clientLocSave', id, l.id)}>Save</button></td>
@@ -259,17 +261,20 @@ async function clientLocations(id) {
       </div>
     </div>
     <div style="overflow-x:auto"><table class="table" style="font-size:.84rem;margin:0">
-      <thead><tr><th>Display name</th><th>Shipping address</th><th style="text-align:center">Default</th><th></th></tr></thead>
+      <thead><tr><th>Site</th><th>Code</th><th>City</th><th>Shipping address</th><th style="text-align:center">Default</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div>
     <div style="border:1px dashed var(--border);border-radius:8px;padding:10px 12px;margin-top:12px">
-      <div style="font-weight:700;font-size:.82rem;margin-bottom:6px">Add location</div>
+      <div style="font-weight:700;font-size:.82rem;margin-bottom:6px">Add site</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <input type="text" id="cl-new-nm" placeholder="Display name (e.g. Manyata EGL)" style="flex:1;min-width:150px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
-        <input type="text" id="cl-new-ad" placeholder="Shipping address" style="flex:2;min-width:180px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
+        <input type="text" id="cl-new-nm" placeholder="Site name (e.g. Manyata EGL)" style="flex:1;min-width:140px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
+        <input type="text" id="cl-new-sc" placeholder="Code" maxlength="12" style="width:80px;padding:7px 9px;border:1px solid var(--border);border-radius:6px;text-transform:uppercase">
+        <input type="text" id="cl-new-ct" placeholder="City" style="width:120px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
+        <input type="text" id="cl-new-ad" placeholder="Shipping address" style="flex:2;min-width:160px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
         <button class="btn btn-primary btn-sm" ${dataAct('clientLocAdd', id)}>Add</button>
       </div>
+      <div style="font-size:.72rem;color:var(--text-muted);margin-top:6px">A short code is auto-derived from the name if you leave it blank (e.g. “Manyata EGL” → MAN).</div>
     </div>`;
-  openModal('Locations — ' + h(d.name || ''), body, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  openModal('Sites — ' + h(d.name || ''), body, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
 }
 async function clientSaveDisplay(id) {
   const v = (document.getElementById('cl-display') || {}).value || '';
@@ -279,8 +284,10 @@ async function clientSaveDisplay(id) {
 async function clientLocSave(id, locId) {
   const display_name = (document.getElementById('cl-nm-' + locId) || {}).value || '';
   const shipping_address = (document.getElementById('cl-ad-' + locId) || {}).value || '';
-  const r = await api('/clients/' + id + '/locations/' + locId, { method: 'PATCH', body: JSON.stringify({ display_name, shipping_address }) }).catch(() => null);
-  showToast(r && !r.error ? 'Location saved' : (r && r.error) || 'Save failed', r && !r.error ? 'success' : 'error');
+  const site_code = ((document.getElementById('cl-sc-' + locId) || {}).value || '').trim().toUpperCase();
+  const city = ((document.getElementById('cl-ct-' + locId) || {}).value || '').trim();
+  const r = await api('/clients/' + id + '/locations/' + locId, { method: 'PATCH', body: JSON.stringify({ display_name, shipping_address, site_code, city }) }).catch(() => null);
+  showToast(r && !r.error ? 'Site saved' : (r && r.error) || 'Save failed', r && !r.error ? 'success' : 'error');
 }
 async function clientLocDefault(id, locId) {
   const r = await api('/clients/' + id + '/locations/' + locId, { method: 'PATCH', body: JSON.stringify({ is_default: true }) }).catch(() => null);
@@ -289,9 +296,11 @@ async function clientLocDefault(id, locId) {
 async function clientLocAdd(id) {
   const display_name = (document.getElementById('cl-new-nm') || {}).value || '';
   const shipping_address = (document.getElementById('cl-new-ad') || {}).value || '';
-  if (!display_name.trim()) { showToast('Display name required', 'error'); return; }
-  const r = await api('/clients/' + id + '/locations', { method: 'POST', body: JSON.stringify({ display_name, shipping_address }) }).catch(() => null);
-  if (r && !r.error) { showToast('Location added'); clientLocations(id); } else showToast((r && r.error) || 'Add failed', 'error');
+  const site_code = ((document.getElementById('cl-new-sc') || {}).value || '').trim().toUpperCase();
+  const city = ((document.getElementById('cl-new-ct') || {}).value || '').trim();
+  if (!display_name.trim()) { showToast('Site name required', 'error'); return; }
+  const r = await api('/clients/' + id + '/locations', { method: 'POST', body: JSON.stringify({ display_name, shipping_address, site_code, city }) }).catch(() => null);
+  if (r && !r.error) { showToast('Site added'); clientLocations(id); } else showToast((r && r.error) || 'Add failed', 'error');
 }
 function clientRenameModal(id) {
   openModal('Rename client (legal name)', `
@@ -465,7 +474,7 @@ async function renderClients(el) {
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn btn-secondary btn-sm" ${dataAct('viewClientById', _regClient(c))}>View</button>
         <button class="btn btn-gold btn-sm" ${dataAct('editClientById', _regClient(c))}>Edit</button>
-        ${['super_admin','ops_admin','ops_manager'].includes(APP.user?.role) ? `<button class="btn btn-sm" style="background:#ecfdf5;color:#047857;border:none;font-weight:600" ${dataAct('clientLocations', c.id)}>🏢 Locations</button>` : ''}
+        ${['super_admin','ops_admin','ops_manager'].includes(APP.user?.role) ? `<button class="btn btn-sm" style="background:#ecfdf5;color:#047857;border:none;font-weight:600" ${dataAct('clientLocations', c.id)}>🏢 Sites</button>` : ''}
         <button class="btn btn-sm" style="background:#e0f2fe;color:#0369a1;border:none;font-weight:600" ${dataAct('manageClientCatalog', c.id, c.name)}>📦 Products</button>
         ${canBudget
           ? `<button class="btn btn-sm" style="background:#fef3c7;color:#92400e;border:none;font-weight:600;cursor:pointer" ${dataAct('clientBudgetById', _regClient(c))}>💰 Budget</button>`
