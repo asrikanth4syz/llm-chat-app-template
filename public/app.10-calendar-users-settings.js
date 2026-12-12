@@ -824,6 +824,7 @@ const SETTINGS_NAV = [
   { id:'pipeline_sla',  icon:'⏱️', label:'Pipeline SLA',      desc:'Per-stage SLA targets' },
   { id:'zones',         icon:'📍', label:'Location Zones',    desc:'Delivery / client zones' },
   { id:'branding',      icon:'🏢', label:'Company Profile',    desc:'Legal identity & letterhead', superOnly:true },
+  { id:'multisite',     icon:'📍', label:'Multi-Site',        desc:'Site model kill switch', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
 
@@ -1319,9 +1320,59 @@ async function settingsTab(tab, btn) {
     await renderBrandingTab(el);
   }
 
+  else if (tab === 'multisite') {
+    await renderMultisiteTab(el);
+  }
+
   else if (tab === 'cleanup') {
     await renderOrderCleanupTab(el);
   }
+}
+
+// ── Multi-Site kill switch (super-admin) ──────────────────────────────────
+// Reads/writes the multisite_r1 flag via /api/admin/multisite. ON (default) is the
+// normal state; turning it OFF reverts only the new site-change + re-pricing flow on
+// orders to pre-R1 behaviour (the open-orders deactivation guard stays on regardless).
+async function renderMultisiteTab(el) {
+  if (APP.user?.role !== 'super_admin') {
+    el.innerHTML = `<div class="alert alert-warning">The Multi-Site kill switch is restricted to super admins.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div></div>`;
+  const r = await api('/admin/multisite').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div class="alert alert-warning">Could not read the Multi-Site flag${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const on = !!r.enabled;
+  el.innerHTML = `<div class="card">
+    <div class="card-header"><span>Multi-Site (R1)</span>
+      ${on ? `<span class="badge badge-success">On</span>` : `<span class="badge badge-warning">Off — reverted to pre-R1</span>`}
+    </div>
+    <div class="card-body" style="display:grid;gap:16px;padding:20px">
+      <div style="font-size:.9rem;line-height:1.55;color:var(--text)">
+        The Site model is <b>${on ? 'active' : 'turned off'}</b>. This is a safety kill switch — leave it <b>On</b> for normal operation.
+      </div>
+      <div style="display:grid;gap:8px;padding:14px;background:var(--bg);border-radius:10px;border:1px solid var(--border);font-size:.84rem;color:var(--text-muted)">
+        <div><b>On</b> — an order's delivery site can be changed while it is a draft (prices re-resolve) and is locked once submitted.</div>
+        <div><b>Off</b> — order site-changes are ignored, exactly as before Multi-Site shipped. Use only to roll back if a problem appears.</div>
+        <div>Not affected either way: sites still can't be deactivated while they have open orders, and DCs still show the site.</div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        ${on
+          ? `<button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('toggleMultisite', 'off')}>Turn Multi-Site off</button>`
+          : `<button class="btn btn-primary" ${dataAct('toggleMultisite', 'on')}>Turn Multi-Site on</button>`}
+        <span style="font-size:.78rem;color:var(--text-muted)">Every change is audited.</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function toggleMultisite(dir) {
+  const enable = dir === 'on';
+  if (!enable && !confirm('Turn Multi-Site OFF? Order site-changes will be ignored (pre-R1 behaviour). Use only to roll back.')) return;
+  const res = await api('/admin/multisite', { method: 'PUT', body: JSON.stringify({ enabled: enable }) }).catch(() => null);
+  if (res && !res.error) {
+    showToast(res.enabled ? 'Multi-Site is on' : 'Multi-Site turned off', res.enabled ? 'success' : 'info');
+    renderMultisiteTab(document.getElementById('settings-content'));
+  } else showToast((res && res.error) || 'Could not change the flag', 'error');
 }
 
 // ── Document Branding (super-admin) — letterhead on PDFs & CSV exports ─────
