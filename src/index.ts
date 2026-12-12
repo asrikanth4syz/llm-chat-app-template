@@ -3863,6 +3863,15 @@ const ORDER_FSM: Record<string, string[]> = {
 // (both map to []); this guards the handlers that write order fields directly.
 const ORDER_TERMINAL = ["CANCELLED", "CLOSED"];
 
+// Multi-Site R1: may a site be deactivated? Blocked only when an active site is being
+// turned off while it still has open (non-terminal) orders. Pure and exported so the
+// decision is unit-tested without the orders query. Re-activation and no-op edits pass.
+export function siteDeactivationBlocked(currentActive: unknown, requestedActive: unknown, openOrders: number): boolean {
+  const isOn = currentActive === 1 || currentActive === true;
+  const wantsOff = !(requestedActive === 1 || requestedActive === true);
+  return isOn && wantsOff && openOrders > 0;
+}
+
 // ════════════════════════════════════════════════════════════════════
 // MAIN HANDLER
 // ════════════════════════════════════════════════════════════════════
@@ -13789,9 +13798,25 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   await ensureClientLocationSchema(env);
   const parts = path.split("/"); // ['', 'api', 'clients', <id>, 'locations', <locId>]
   const id = parts[3], locId = parts[5];
-  const loc = await env.DB.prepare("SELECT id FROM client_locations WHERE id=? AND client_id=?").bind(locId, id).first() as { id?: string } | null;
+  const loc = await env.DB.prepare("SELECT id, active FROM client_locations WHERE id=? AND client_id=?").bind(locId, id).first() as { id?: string; active?: number } | null;
   if (!loc?.id) return json({ error: "Location not found" }, 404);
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+  // Multi-Site R1: do not let a site be deactivated while it still has open orders — they
+  // reference it by location_id and would be orphaned. Only guards the active→inactive
+  // transition; renaming, address edits and re-activation are unaffected.
+  if (body.active !== undefined && !(body.active === true || Number(body.active) === 1)) {
+    const ph = ORDER_TERMINAL.map(() => "?").join(",");
+    const openRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM orders WHERE location_id=? AND status NOT IN (${ph})`
+    ).bind(locId, ...ORDER_TERMINAL).first() as { n?: number } | null;
+    const open = openRow?.n || 0;
+    if (siteDeactivationBlocked(loc.active, body.active, open)) {
+      return json({
+        error: `This site still has ${open} open order${open === 1 ? "" : "s"}. Close, cancel or move them to another site before deactivating it.`,
+        code: "SITE_HAS_OPEN_ORDERS", open_orders: open,
+      }, 409);
+    }
+  }
   if (body.is_default === true || Number(body.is_default) === 1) {
     await env.DB.prepare("UPDATE client_locations SET is_default=0 WHERE client_id=?").bind(id).run();
     await env.DB.prepare("UPDATE client_locations SET is_default=1 WHERE id=?").bind(locId).run();

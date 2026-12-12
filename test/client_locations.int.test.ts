@@ -80,11 +80,8 @@ describe("client locations", () => {
 });
 
 // Multi-Site R1: the Site fields added by migration 0072 / ensureClientLocationSchema.
-// Kept to a single direct-DB check (no added HTTP round-trip): the derivation rule is
-// covered by the pure unit test in site_code.test.ts, and the add/patch handlers are thin
-// binds over the same columns. Deliberately no new SELF.fetch cases here — extra HTTP
-// round-trips push the shared singleWorker pool over the known workerd marshalling-crash
-// threshold (it lands on the DC integration files that run late in the isolate).
+// Derivation correctness lives in the pure unit test site_code.test.ts; here one direct-DB
+// check that the columns exist and the SQL backfill rule works.
 describe("client locations — Site fields (R1)", () => {
   it("columns exist and the SQL backfill rule derives a code for a codeless site", async () => {
     await db().prepare("INSERT INTO client_locations (id,client_id,display_name,site_code,city,is_default,active) VALUES ('loc-nocode','cL','Chennai OMR',NULL,'Chennai',0,1)").run();
@@ -92,6 +89,29 @@ describe("client locations — Site fields (R1)", () => {
     const row = await db().prepare("SELECT site_code, city FROM client_locations WHERE id='loc-nocode'").first() as any;
     expect(row.site_code).toBe("CHE");
     expect(row.city).toBe("Chennai");
+  });
+});
+
+// Multi-Site R1 (item #2): a site cannot be deactivated while it has open orders.
+// The allow/block rule is unit-tested in site_deactivation.test.ts; this proves the
+// end-to-end guard, including the open-orders query, through the PATCH endpoint.
+describe("client locations — deactivation guard (R1)", () => {
+  it("blocks deactivating a site with an open order, then allows it once the order is terminal", async () => {
+    await db().prepare("INSERT INTO client_locations (id,client_id,display_name,is_default,active) VALUES ('loc-guard','cL','Guard Site',0,1)").run();
+    await db().prepare("INSERT INTO orders (id,client_id,created_by,status,location_id) VALUES ('ord-open','cL','u-ops2','SUBMITTED','loc-guard')").run();
+
+    const blocked = await patch("/api/clients/cL/locations/loc-guard", { active: false }, opsTok);
+    expect(blocked.status).toBe(409);
+    const body = await blocked.json() as any;
+    expect(body.code).toBe("SITE_HAS_OPEN_ORDERS");
+    expect(body.open_orders).toBe(1);
+    expect(((await db().prepare("SELECT active FROM client_locations WHERE id='loc-guard'").first()) as any).active).toBe(1);
+
+    // Making the order terminal clears the guard.
+    await db().prepare("UPDATE orders SET status='CLOSED' WHERE id='ord-open'").run();
+    const ok = await patch("/api/clients/cL/locations/loc-guard", { active: false }, opsTok);
+    expect(ok.status).toBe(200);
+    expect(((await db().prepare("SELECT active FROM client_locations WHERE id='loc-guard'").first()) as any).active).toBe(0);
   });
 });
 
