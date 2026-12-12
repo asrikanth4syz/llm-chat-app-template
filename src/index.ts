@@ -3902,10 +3902,48 @@ async function handleMultisiteFlag(request: Request, env: Env): Promise<Response
   if (request.method === "PUT") {
     const body = await request.json().catch(() => ({})) as { enabled?: boolean };
     if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    const su = await requireStepUp(env, user!); if (su) return su;   // flipping a kill switch is sensitive
     await setConfig(env, "multisite_r1", body.enabled ? "1" : "0", user!.sub);
     await audit(env, user, "UPDATE", "feature_flag", "multisite_r1", undefined, body.enabled ? "on" : "off");
   }
   return json({ enabled: await multisiteR1Enabled(env) });
+}
+
+// GET/PUT /api/admin/mfa — read or flip the mfa_required enforcement flag (super admin).
+// Default off. Turning it ON needs no step-up (bootstrap); turning it OFF is itself a
+// sensitive action, so it requires a recent step-up once enforcement is on.
+async function handleMfaFlag(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean };
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    if (body.enabled === false) { const su = await requireStepUp(env, user!); if (su) return su; }
+    await setConfig(env, "mfa_required", body.enabled ? "1" : "0", user!.sub);
+    await audit(env, user, "UPDATE", "feature_flag", "mfa_required", undefined, body.enabled ? "on" : "off");
+  }
+  return json({ enabled: await mfaEnforced(env) });
+}
+
+// POST /api/auth/step-up — re-confirm the signed-in user's password to unlock sensitive
+// actions for the next STEP_UP_WINDOW_MIN minutes (H2). Works whether or not enforcement
+// is on, so a client can pre-emptively step up.
+async function handleStepUp(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  const { password } = await request.json().catch(() => ({})) as { password?: string };
+  if (!password) return json({ error: "Password required", code: "E_VALIDATION" }, 400);
+  const row = await env.DB.prepare("SELECT password_hash FROM users WHERE id=? AND active=1").bind(user!.sub).first() as { password_hash?: string } | null;
+  let ok = false;
+  const ph = row?.password_hash || "";
+  if (ph.startsWith("hash:")) ok = await verifyPassword(password, ph.slice(5));
+  else if (ph.startsWith("SEED:")) ok = password === ph.slice(5);
+  if (!ok) return json({ error: "Invalid credentials" }, 401);
+  const until = new Date(Date.now() + STEP_UP_WINDOW_MIN * 60000).toISOString();
+  await env.DB.prepare("UPDATE users SET step_up_until=? WHERE id=?").bind(until, user!.sub).run();
+  await audit(env, user, "STEP_UP", "user", user!.sub);
+  return json({ ok: true, stepped_up_until: until });
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -4336,6 +4374,9 @@ async function fixCategoryNames(env: Env): Promise<void> {
   // user's existing JWTs at once (account disable, logout-all, admin revoke).
   // Enforced per request in getUser, but only while the "auth_session_check" flag is on.
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0").run(); } catch { /* column already exists */ }
+  // H2 step-up re-auth: timestamp until which a recent re-authentication is still valid
+  // for sensitive actions. Only consulted while the "mfa_required" flag is on.
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN step_up_until TEXT").run(); } catch { /* column already exists */ }
   // Rebrand: the internal platform org is now shown as "VistarOne Platform" (4SYZ
   // stays the legal entity on documents only). Rename existing rows; idempotent.
   try { await env.DB.prepare("UPDATE users SET org='VistarOne Platform' WHERE org='4SYZ Platform'").run(); } catch { /* ignore */ }
@@ -7692,6 +7733,7 @@ export default {
       if (path==="/api/auth/otp/send"   && method==="POST") return handleOTPSend(request,env);
       if (path==="/api/auth/otp/verify" && method==="POST") return handleOTPVerify(request,env);
       if (path==="/api/auth/logout-all" && method==="POST") return handleLogoutAll(request,env);
+      if (path==="/api/auth/step-up"    && method==="POST") return handleStepUp(request,env);
 
       // Contact / "Book a demo" lead capture — POST is public, GET is admin-only.
       if (path==="/api/contact"         && method==="POST") return handleCreateContact(request,env);
@@ -7750,6 +7792,7 @@ export default {
       if (path==="/api/quotes/access"          && method==="GET")  return handleQuoteAccess(request,env);
       if (path==="/api/quotes/calc"            && method==="POST") return handleQuoteCalc(request,env);
       if (path==="/api/admin/multisite"        && (method==="GET"||method==="PUT")) return handleMultisiteFlag(request,env);
+      if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
       if (path==="/api/admin/quote-access"     && method==="GET")  return handleAdminQuoteAccessGet(request,env);
       if (path==="/api/admin/quote-access"     && method==="PUT")  return handleAdminQuoteAccessPut(request,env);
       if (path==="/api/admin/quote-settings"   && method==="GET")  return handleAdminQuoteSettingsGet(request,env);
@@ -8263,6 +8306,34 @@ const LOGIN_LOCKOUT_MIN = 15;   // lockout duration once tripped
 // throttle counter for monitoring; a progressive per-request delay is a later step.
 const PRIVILEGED_NOLOCK_ROLES = new Set(["super_admin", "ops_manager", "ops", "admin", "finance", "procurement"]);
 
+// ── H2: mandatory MFA + step-up re-auth (all gated by the mfa_required flag) ──
+// Roles for which a second factor is mandatory at login once enforcement is on. These
+// are the high-privilege, client-data-bearing roles the PRD (§11) names.
+const MFA_REQUIRED_ROLES = new Set(["super_admin", "client_admin", "site_admin"]);
+// How long a step-up re-authentication stays valid for sensitive actions.
+const STEP_UP_WINDOW_MIN = 10;
+async function mfaEnforced(env: Env): Promise<boolean> {
+  return (await getConfig(env, "mfa_required", "")) === "1";
+}
+// Pure decision: does this login need the OTP second-factor step? True when the global
+// OTP toggle is on (unchanged legacy behaviour), OR enforcement is on and the user is in
+// a mandatory role, OR the user opted in via two_fa_enabled. Exported for unit testing.
+export function loginNeedsMfa(globalOtpOn: boolean, enforced: boolean, role: unknown, twoFaEnabled: unknown): boolean {
+  if (globalOtpOn) return true;
+  if (!enforced) return false;
+  return MFA_REQUIRED_ROLES.has(String(role)) || Number(twoFaEnabled) === 1 || twoFaEnabled === true;
+}
+// Gate a sensitive action on a recent step-up re-auth. No-op unless enforcement is on, so
+// it is inert in production until mfa_required is flipped. Returns a 403 response to send,
+// or null when the caller may proceed.
+async function requireStepUp(env: Env, user: JWTPayload): Promise<Response | null> {
+  if (!(await mfaEnforced(env))) return null;
+  const row = await env.DB.prepare("SELECT step_up_until FROM users WHERE id=?").bind(user.sub).first() as { step_up_until?: string } | null;
+  const until = row?.step_up_until ? Date.parse(row.step_up_until) : 0;
+  if (until && until > Date.now()) return null;
+  return json({ error: "This action needs you to re-confirm your password.", code: "STEP_UP_REQUIRED" }, 403);
+}
+
 async function loginLockedFor(env: Env, email: string): Promise<number> {
   try {
     const row = await env.DB.prepare("SELECT locked_until FROM login_throttle WHERE email=?")
@@ -8328,8 +8399,11 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
       .bind("hash:" + await hashPassword(password), row.id).run(); } catch { /* non-fatal */ }
   }
 
-  // If OTP enabled, issue a partial token and require OTP step
-  if (env.OTP_ENABLED === "true") {
+  // Second factor: the legacy global OTP toggle, plus (when the mfa_required flag is on)
+  // mandatory MFA for privileged roles and any user who opted in via two_fa_enabled.
+  // With the flag off, this is exactly the previous global-only behaviour.
+  const needMfa = loginNeedsMfa(env.OTP_ENABLED === "true", await mfaEnforced(env), row.role, row.two_fa_enabled);
+  if (needMfa) {
     const otp = secureOtp();
     const exp = new Date(Date.now() + parseInt(env.OTP_EXPIRY_MINUTES||"5") * 60000).toISOString();
     await env.DB.prepare("INSERT OR REPLACE INTO otp_store (email,code,expires_at,attempts) VALUES (?,?,?,0)")
@@ -16258,6 +16332,9 @@ async function handleCreateUser(request: Request, env: Env): Promise<Response> {
   const denied = requireUser(user); if (denied) return denied;
   if (user!.role !== "super_admin") return json({error:"Forbidden"}, 403);
   const body = await request.json() as Record<string,string>;
+  // H2: creating a privileged-role user is a sensitive action — require a recent step-up
+  // re-auth (no-op unless mfa_required is on).
+  if (MFA_REQUIRED_ROLES.has(String(body.role))) { const su = await requireStepUp(env, user!); if (su) return su; }
   if (body.password && (await getConfig(env, "auth_enforce_policy", "")) === "1") {
     const v = validatePassword(body.password, { email: body.email, name: body.name });
     if (!v.ok) return json({ error: v.errors.join(" ") }, 400);
