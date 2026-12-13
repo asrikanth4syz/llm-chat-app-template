@@ -825,6 +825,7 @@ const SETTINGS_NAV = [
   { id:'zones',         icon:'📍', label:'Location Zones',    desc:'Delivery / client zones' },
   { id:'branding',      icon:'🏢', label:'Company Profile',    desc:'Legal identity & letterhead', superOnly:true },
   { id:'multisite',     icon:'📍', label:'Multi-Site',        desc:'Site model kill switch', superOnly:true },
+  { id:'mfa',           icon:'🔒', label:'Admin MFA',         desc:'Mandatory 2-step for admins', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
 
@@ -1324,6 +1325,10 @@ async function settingsTab(tab, btn) {
     await renderMultisiteTab(el);
   }
 
+  else if (tab === 'mfa') {
+    await renderMfaTab(el);
+  }
+
   else if (tab === 'cleanup') {
     await renderOrderCleanupTab(el);
   }
@@ -1373,6 +1378,56 @@ async function toggleMultisite(dir) {
     showToast(res.enabled ? 'Multi-Site is on' : 'Multi-Site turned off', res.enabled ? 'success' : 'info');
     renderMultisiteTab(document.getElementById('settings-content'));
   } else showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+// ── Admin MFA enforcement (super-admin) ───────────────────────────────────
+// Reads/writes the mfa_required flag via /api/admin/mfa. When On, a second factor
+// (email OTP) is mandatory at login for admins, and sensitive actions require a step-up
+// re-auth. Default Off — keep it off until email OTP delivery is confirmed working.
+async function renderMfaTab(el) {
+  if (APP.user?.role !== 'super_admin') {
+    el.innerHTML = `<div class="alert alert-warning">Admin MFA is restricted to super admins.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div></div>`;
+  const r = await api('/admin/mfa').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div class="alert alert-warning">Could not read the MFA flag${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const on = !!r.enabled;
+  el.innerHTML = `<div class="card">
+    <div class="card-header"><span>Admin MFA</span>
+      ${on ? `<span class="badge badge-success">On — enforced</span>` : `<span class="badge badge-warning">Off</span>`}
+    </div>
+    <div class="card-body" style="display:grid;gap:16px;padding:20px">
+      <div style="font-size:.9rem;line-height:1.55">
+        Mandatory two-step verification is <b>${on ? 'enforced' : 'off'}</b>.
+      </div>
+      <div style="display:grid;gap:8px;padding:14px;background:var(--bg);border-radius:10px;border:1px solid var(--border);font-size:.84rem;color:var(--text-muted)">
+        <div><b>On</b> — super admins and client/site admins must enter an emailed one-time code at login, and sensitive actions (creating admins, flipping a kill switch) ask for the password again.</div>
+        <div><b>Off</b> — login works with password only (current behaviour).</div>
+      </div>
+      <div class="alert alert-warning" style="font-size:.82rem;margin:0">
+        ⚠️ Turn this on <b>only after</b> confirming the login code actually arrives by email for a test admin — otherwise admins can't receive their code and are locked out. Send a test from the Auth &amp; OTP tab first.
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        ${on
+          ? `<button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('toggleMfa', 'off')}>Turn MFA off</button>`
+          : `<button class="btn btn-primary" ${dataAct('toggleMfa', 'on')}>Turn MFA on</button>`}
+        <span style="font-size:.78rem;color:var(--text-muted)">Turning it off will ask for your password. Every change is audited.</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function toggleMfa(dir) {
+  const enable = dir === 'on';
+  if (enable && !confirm('Turn Admin MFA ON? Admins will need an emailed code at login. Make sure email delivery works for a test admin first, or they could be locked out.')) return;
+  // Turning it off triggers a server step-up (403 STEP_UP_REQUIRED), which api() handles
+  // by prompting for the password and retrying automatically.
+  const res = await api('/admin/mfa', { method: 'PUT', body: JSON.stringify({ enabled: enable }) }).catch(() => null);
+  if (res && !res.error) {
+    showToast(res.enabled ? 'Admin MFA is on' : 'Admin MFA turned off', res.enabled ? 'success' : 'info');
+    renderMfaTab(document.getElementById('settings-content'));
+  } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
 }
 
 // ── Document Branding (super-admin) — letterhead on PDFs & CSV exports ─────

@@ -363,6 +363,9 @@ const NAV = {
 
 // ── API wrapper ────────────────────────────────────────────
 async function api(path, opts = {}) {
+  // _suRetried is an internal flag (not a fetch option) that marks a call already retried
+  // once after a step-up re-auth, so a persistent 403 can't loop forever.
+  const { _suRetried, ...rest } = opts;
   const headers = { 'Content-Type': 'application/json' };
   if (APP.token) headers['Authorization'] = `Bearer ${APP.token}`;
   // Hard safety cap: a request must never hang the UI forever (which left pages stuck
@@ -372,10 +375,17 @@ async function api(path, opts = {}) {
   // body must not hang the UI; aborting cancels the body read too.
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 60000) : null;
   try {
-    const res = await fetch('/api' + path, { ...opts, headers: { ...headers, ...(opts.headers || {}) }, ...(ctrl ? { signal: ctrl.signal } : {}) });
+    const res = await fetch('/api' + path, { ...rest, headers: { ...headers, ...(rest.headers || {}) }, ...(ctrl ? { signal: ctrl.signal } : {}) });
     if (res.status === 401) { doLogout(); return null; }
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: res.statusText }));
+      // H2 step-up: a sensitive action needs a recent re-auth. Prompt for the password
+      // once and, on success, retry the original request transparently.
+      if (res.status === 403 && err.code === 'STEP_UP_REQUIRED' && !_suRetried) {
+        const ok = await promptStepUp(err.error);
+        if (ok) return api(path, { ...rest, _suRetried: true });
+        return null;
+      }
       showToast('Error: ' + (err.error || res.statusText), 'error');
       return null;
     }
@@ -385,6 +395,52 @@ async function api(path, opts = {}) {
     showToast('Error: ' + (to ? 'the server took too long to respond (timed out)' : 'could not reach the server'), 'error');
     return null;
   } finally { if (timer) clearTimeout(timer); }
+}
+
+// H2 step-up re-auth modal. Resolves true once the password is re-confirmed (the server
+// stamps a short validity window), false if cancelled. Uses a direct fetch — api() would
+// treat the step-up endpoint's own 401 as a session logout.
+let _stepUpResolve = null;
+function promptStepUp(reason) {
+  return new Promise((resolve) => {
+    _stepUpResolve = resolve;
+    openModal('Confirm it’s you',
+      `<p class="u-muted" style="margin:0 0 12px">${h(reason || 'This action needs you to re-enter your password.')}</p>
+       <input type="password" id="stepup-pw" placeholder="Your password" autocomplete="current-password"
+         style="width:100%;padding:9px 11px;border:1px solid var(--border);border-radius:6px;box-sizing:border-box;font:inherit"
+         onkeydown="if(event.key==='Enter'){event.preventDefault();submitStepUp();}">
+       <div id="stepup-err" class="hidden" style="color:var(--danger);font-size:.82rem;margin-top:8px"></div>`,
+      `<button class="btn btn-secondary" ${dataAct('cancelStepUp')}>Cancel</button>
+       <button class="btn btn-primary" ${dataAct('submitStepUp')}>Confirm</button>`);
+    setTimeout(() => { try { document.getElementById('stepup-pw')?.focus(); } catch (_) { /* ignore */ } }, 50);
+  });
+}
+async function submitStepUp() {
+  const pw = (document.getElementById('stepup-pw') || {}).value || '';
+  const err = document.getElementById('stepup-err');
+  if (!pw) { if (err) { err.textContent = 'Please enter your password.'; err.classList.remove('hidden'); } return; }
+  let res = null;
+  try {
+    res = await fetch('/api/auth/step-up', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(APP.token ? { Authorization: `Bearer ${APP.token}` } : {}) },
+      body: JSON.stringify({ password: pw }),
+    });
+  } catch (_) { /* network */ }
+  if (res && res.ok) {
+    closeModal();
+    const r = _stepUpResolve; _stepUpResolve = null;
+    showToast('Confirmed', 'success');
+    if (r) r(true);
+  } else if (err) {
+    err.textContent = (res && res.status === 401) ? 'That password didn’t match. Try again.' : 'Could not confirm — try again.';
+    err.classList.remove('hidden');
+  }
+}
+function cancelStepUp() {
+  closeModal();
+  const r = _stepUpResolve; _stepUpResolve = null;
+  if (r) r(false);
 }
 
 // ── Auth ───────────────────────────────────────────────────
