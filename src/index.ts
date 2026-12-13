@@ -166,16 +166,23 @@ function isExternalRole(role: string): boolean { return EXTERNAL_ROLES.includes(
 // A client-role user may only ever touch rows belonging to their own client. List
 // endpoints add "AND client_id=?"; single-resource endpoints that take an :id must
 // confirm ownership through these helpers before returning or mutating the row.
-const CLIENT_ROLES = ["client_admin", "client_approver", "client_user"];
+const CLIENT_ROLES = ["client_admin", "client_approver", "client_user", "site_admin"];
 function isClientRole(role: string): boolean { return CLIENT_ROLES.includes(role); }
 // The client_id a client-role user is confined to: the explicit account link, else a
 // match on their email domain (same fallback the list endpoints use).
 async function resolveClientScope(env: Env, user: JWTPayload): Promise<string | null> {
   if (user.client_id) return String(user.client_id);
+  // M2 (audit): fall back to the client whose contact email is on the SAME domain —
+  // matched EXACTLY on the domain part, not a substring. The old `LIKE %domain%` could
+  // over-match (a short/shared domain mapping a user to the wrong client — a cross-tenant
+  // risk in the very place isolation is decided). Scope to active clients and require a
+  // unique match, so an ambiguous domain resolves to nothing rather than the wrong tenant.
   const domain = (user.email || "").split("@")[1];
   if (!domain) return null;
-  const c = await env.DB.prepare("SELECT id FROM clients WHERE contact_email LIKE ?").bind(`%${domain}%`).first() as { id?: string } | null;
-  return c?.id ? String(c.id) : null;
+  const { results } = await env.DB.prepare(
+    "SELECT id FROM clients WHERE active=1 AND lower(substr(contact_email, instr(contact_email,'@')+1)) = lower(?) LIMIT 2"
+  ).bind(domain).all() as { results: Array<{ id: string }> };
+  return results.length === 1 ? String(results[0].id) : null;
 }
 // For a client-role user, deny access to a resource owned by another client. Returns a
 // 404 Response to deny (never leaking whether the row exists), or null to allow. Internal
@@ -237,12 +244,38 @@ async function poApprovalThreshold(env: Env): Promise<number> {
 }
 
 // ── Audit logger ─────────────────────────────────────────────────────
+// L1: which audit rows join the tamper-evident hash chain — the privileged, security-
+// relevant actions. Ordinary rows are stored as before (hash/prev_hash null).
+function auditTamperEvident(action: string, entityType: string): boolean {
+  if (entityType === "feature_flag") return true;
+  if (["SET_USER_SITES", "STEP_UP", "LOGOUT_ALL", "REVOKE_SESSIONS", "RENAME_CLIENT", "SET_ORDER_SITE", "TEST_EMAIL"].includes(action)) return true;
+  if (entityType === "user" && ["CREATE", "ENABLE_2FA", "DISABLE_2FA"].includes(action)) return true;
+  return false;
+}
+// The hash preimage for one chained row (its content + the previous row's hash). Pure so
+// the audit-verify endpoint recomputes it identically.
+function auditPreimage(prevHash: string, r: { id: string; actor_id: string; action: string; entity_type: string; entity_id: string; old_value: string | null; new_value: string | null; created_at: string }): string {
+  return canonicalize([prevHash, r.id, r.actor_id, r.action, r.entity_type, r.entity_id, r.old_value, r.new_value, r.created_at]);
+}
+
 async function audit(env: Env, actor: JWTPayload | null, action: string,
     entityType: string, entityId: string, oldVal?: string, newVal?: string): Promise<void> {
-  await env.DB.prepare(`INSERT INTO audit_logs (id,actor_id,actor_name,action,entity_type,entity_id,old_value,new_value)
-    VALUES (?,?,?,?,?,?,?,?)`)
-    .bind(uid(), actor?.sub||"system", actor?.name||"System", action,
-      entityType, entityId, oldVal||null, newVal||null).run().catch(()=>{});
+  const id = uid();
+  const actorId = actor?.sub || "system";
+  const createdAt = new Date().toISOString();
+  let hash: string | null = null, prev: string | null = null;
+  if (auditTamperEvident(action, entityType)) {
+    // Best-effort chaining — never block or fail the audit write.
+    try {
+      const last = await env.DB.prepare("SELECT hash FROM audit_logs WHERE hash IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1").first() as { hash?: string } | null;
+      prev = last?.hash || "GENESIS";
+      hash = await sha256Hex(auditPreimage(prev, { id, actor_id: actorId, action, entity_type: entityType, entity_id: entityId, old_value: oldVal ?? null, new_value: newVal ?? null, created_at: createdAt }));
+    } catch { hash = null; prev = null; }
+  }
+  await env.DB.prepare(`INSERT INTO audit_logs (id,actor_id,actor_name,action,entity_type,entity_id,old_value,new_value,created_at,hash,prev_hash)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    .bind(id, actorId, actor?.name||"System", action,
+      entityType, entityId, oldVal||null, newVal||null, createdAt, hash, prev).run().catch(()=>{});
 }
 
 // ── Email via MailChannels (Gap 3) ────────────────────────────────────
@@ -3963,6 +3996,31 @@ async function handleMfaFlag(request: Request, env: Env): Promise<Response> {
   return json({ enabled: await mfaEnforced(env) });
 }
 
+// GET /api/admin/audit-verify — recompute the privileged-action hash chain (L1) and report
+// any row whose content was altered (self-hash mismatch) or whose predecessor is missing
+// (a deletion). Super admin only.
+async function handleAuditVerify(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  const { results } = await env.DB.prepare(
+    "SELECT id,actor_id,action,entity_type,entity_id,old_value,new_value,created_at,hash,prev_hash FROM audit_logs WHERE hash IS NOT NULL ORDER BY created_at ASC, id ASC"
+  ).all();
+  const rows = results as Array<Record<string, string | null>>;
+  const seen = new Set<string>(["GENESIS"]);
+  const broken: Array<{ id: string; reason: string }> = [];
+  for (const r of rows) {
+    const recomputed = await sha256Hex(auditPreimage(String(r.prev_hash), {
+      id: String(r.id), actor_id: String(r.actor_id), action: String(r.action), entity_type: String(r.entity_type),
+      entity_id: String(r.entity_id), old_value: r.old_value as string | null, new_value: r.new_value as string | null, created_at: String(r.created_at),
+    }));
+    if (recomputed !== r.hash) broken.push({ id: String(r.id), reason: "content-altered" });
+    else if (!seen.has(String(r.prev_hash))) broken.push({ id: String(r.id), reason: "missing-predecessor" });
+    seen.add(String(r.hash));
+  }
+  return json({ checked: rows.length, intact: broken.length === 0, broken });
+}
+
 // POST /api/admin/test-email — a super admin sends a test message to their OWN address to
 // verify delivery before enabling MFA. Self-only (no arbitrary recipient), so it can't be
 // used to send mail to others.
@@ -4436,6 +4494,13 @@ async function fixCategoryNames(env: Env): Promise<void> {
   // create-then-query it within one D1 session (not reliably visible). Backfill is a
   // separate runtime step (ensureUserSitesBackfill).
   try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run(); } catch { /* exists */ }
+  // L1 tamper-evident audit: a SHA-256 hash chain over privileged audit rows so an edit
+  // or deletion of one is detectable. Columns are null for ordinary audit rows.
+  try { await env.DB.prepare("ALTER TABLE audit_logs ADD COLUMN hash TEXT").run(); } catch { /* exists */ }
+  try { await env.DB.prepare("ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT").run(); } catch { /* exists */ }
+  // R2 Slice 2: per-site approver designation (created at startup so no request creates-
+  // then-queries it in one D1 session).
+  try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_approvers ( site_id TEXT PRIMARY KEY, approver_user_id TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')), updated_by TEXT )").run(); } catch { /* exists */ }
   // Rebrand: the internal platform org is now shown as "VistarOne Platform" (4SYZ
   // stays the legal entity on documents only). Rename existing rows; idempotent.
   try { await env.DB.prepare("UPDATE users SET org='VistarOne Platform' WHERE org='4SYZ Platform'").run(); } catch { /* ignore */ }
@@ -7853,6 +7918,7 @@ export default {
       if (path==="/api/admin/multisite"        && (method==="GET"||method==="PUT")) return handleMultisiteFlag(request,env);
       if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
+      if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/quote-access"     && method==="GET")  return handleAdminQuoteAccessGet(request,env);
       if (path==="/api/admin/quote-access"     && method==="PUT")  return handleAdminQuoteAccessPut(request,env);
       if (path==="/api/admin/quote-settings"   && method==="GET")  return handleAdminQuoteSettingsGet(request,env);
@@ -8077,6 +8143,7 @@ export default {
       if (path==="/api/users"                   && method==="POST")  return handleCreateUser(request,env);
       if (path.match(/^\/api\/users\/[^/]+\/revoke-sessions$/) && method==="POST") return handleRevokeUserSessions(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+\/sites$/)           && (method==="GET"||method==="PUT")) return handleUserSites(request,env,path);
+      if (path.match(/^\/api\/sites\/[^/]+\/approver$/)        && (method==="GET"||method==="PUT")) return handleSiteApprover(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+$/)   && method==="PATCH") return handlePatchUser(request,env,path);
 
       // Profile (self)
@@ -8666,7 +8733,7 @@ async function handleListOrders(request: Request, env: Env): Promise<Response> {
     } else {
       // fallback: match by email domain
       const domain = user!.email.split("@")[1];
-      const c = await env.DB.prepare("SELECT id FROM clients WHERE contact_email LIKE ?").bind(`%${domain}%`).first() as Record<string,string>|null;
+      const c = await env.DB.prepare("SELECT id FROM clients WHERE active=1 AND lower(substr(contact_email, instr(contact_email,'@')+1)) = lower(?)").bind(domain).first() as Record<string,string>|null;
       if (c) { query += " AND o.client_id=?"; params.push(c.id); }
     }
   } else if (["vendor_admin","vendor_user"].includes(user!.role)) {
@@ -11031,6 +11098,14 @@ async function handleTransitionOrder(request: Request, env: Env, path: string): 
       if (!isClientApprover || !sameClient) {
         return json({ error: "This change must be approved by the client — ops/admin cannot approve an amendment to a client's order." }, 403);
       }
+    } else if (await multisiteR2Enabled(env) && isClientRole(user!.role)) {
+      // R2 Slice 2: a client-side approver may approve a normal order only if they are in
+      // the site's approver chain (site approver → site admins → client admins). Internal
+      // ops/super are never gated here. Inert unless multisite_r2 is on.
+      const approvers = await resolveOrderApproverIds(env, String(order.client_id), String(order.location_id || ""));
+      if (!approvers.includes(user!.sub)) {
+        return json({ error: "Only this site's approver, a site admin, or a client admin may approve this order.", code: "E_NOT_SITE_APPROVER" }, 403);
+      }
     }
   }
 
@@ -12430,7 +12505,7 @@ async function handleListDCs(request: Request, env: Env): Promise<Response> {
       query += " AND o.client_id=?"; params.push(user!.client_id);
     } else {
       const domain = user!.email.split("@")[1];
-      const cl = await env.DB.prepare("SELECT id FROM clients WHERE contact_email LIKE ?").bind(`%${domain}%`).first() as Record<string,string>|null;
+      const cl = await env.DB.prepare("SELECT id FROM clients WHERE active=1 AND lower(substr(contact_email, instr(contact_email,'@')+1)) = lower(?)").bind(domain).first() as Record<string,string>|null;
       if (cl) { query += " AND o.client_id=?"; params.push(cl.id); }
     }
     // R2 (H1): a client user only sees DCs for the sites assigned to them. Inert unless
@@ -13950,6 +14025,65 @@ async function userSiteIds(env: Env, user: JWTPayload): Promise<string[] | null>
   await ensureUserSitesBackfill(env);
   const { results } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(user.sub).all();
   return (results as Array<{ site_id: string }>).map(r => String(r.site_id));
+}
+
+// R2 Slice 2: per-site approvers. One designated approver per site; schema created at
+// runtime (also at startup for prod).
+let _siteApproversReady = false;
+async function ensureSiteApproversSchema(env: Env): Promise<void> {
+  if (_siteApproversReady) return;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_approvers ( site_id TEXT PRIMARY KEY, approver_user_id TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')), updated_by TEXT )").run().catch(() => {});
+  _siteApproversReady = true;
+}
+
+// The client-side user ids allowed to approve an order under R2, as the PRD fallback
+// chain: the site's designated approver, the site's Site Admins, and the client's Client
+// Admins (any of them may approve — the chain "falls through" leniently). Empty when none.
+async function resolveOrderApproverIds(env: Env, clientId: string, locationId: string): Promise<string[]> {
+  await ensureSiteApproversSchema(env);
+  const ids = new Set<string>();
+  if (locationId) {
+    const sa = await env.DB.prepare("SELECT approver_user_id FROM site_approvers WHERE site_id=?").bind(locationId).first() as { approver_user_id?: string } | null;
+    if (sa?.approver_user_id) ids.add(String(sa.approver_user_id));
+    const { results: admins } = await env.DB.prepare(
+      "SELECT u.id FROM users u JOIN user_sites us ON us.user_id=u.id WHERE u.role='site_admin' AND u.active=1 AND us.site_id=?"
+    ).bind(locationId).all().catch(() => ({ results: [] as Array<{ id: string }> }));
+    for (const a of admins as Array<{ id: string }>) ids.add(String(a.id));
+  }
+  if (clientId) {
+    const { results: ca } = await env.DB.prepare("SELECT id FROM users WHERE role='client_admin' AND active=1 AND client_id=?").bind(clientId).all();
+    for (const c of ca as Array<{ id: string }>) ids.add(String(c.id));
+  }
+  return [...ids];
+}
+
+// GET/PUT /api/sites/:id/approver — read or set a site's designated approver (R2 Slice 2).
+// Internal admins only; the approver must be an active member of the site's client. PUT is
+// sensitive (changing approvers, §11), so it is step-up-gated.
+async function handleSiteApprover(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env); await ensureSiteApproversSchema(env);
+  const siteId = path.split("/")[3]; // /api/sites/:id/approver
+  const site = await env.DB.prepare("SELECT id, client_id FROM client_locations WHERE id=?").bind(siteId).first() as { id?: string; client_id?: string } | null;
+  if (!site?.id) return json({ error: "Site not found" }, 404);
+  if (request.method === "PUT") {
+    const su = await requireStepUp(env, user!); if (su) return su;
+    const body = await request.json().catch(() => ({})) as { approver_user_id?: string };
+    const aid = String(body.approver_user_id || "").trim();
+    if (!aid) {
+      await env.DB.prepare("DELETE FROM site_approvers WHERE site_id=?").bind(siteId).run();
+      await audit(env, user, "SET_SITE_APPROVER", "site", siteId, undefined, "(none)");
+    } else {
+      const u = await env.DB.prepare("SELECT id FROM users WHERE id=? AND active=1 AND client_id=?").bind(aid, site.client_id).first() as { id?: string } | null;
+      if (!u?.id) return json({ error: "That user is not an active member of this site's client." }, 400);
+      await env.DB.prepare("INSERT INTO site_approvers (site_id,approver_user_id,updated_by) VALUES (?,?,?) ON CONFLICT(site_id) DO UPDATE SET approver_user_id=excluded.approver_user_id, updated_at=datetime('now'), updated_by=excluded.updated_by").bind(siteId, aid, user!.sub).run();
+      await audit(env, user, "SET_SITE_APPROVER", "site", siteId, undefined, aid);
+    }
+  }
+  const row = await env.DB.prepare("SELECT approver_user_id FROM site_approvers WHERE site_id=?").bind(siteId).first() as { approver_user_id?: string } | null;
+  return json({ site_id: siteId, approver_user_id: row?.approver_user_id || null });
 }
 
 // GET/PUT /api/users/:id/sites — read or set the sites a user may access (R2). Internal
@@ -16348,7 +16482,7 @@ async function handleCreateTicket(request: Request, env: Env): Promise<Response>
   if (isClientRole) clientId = user!.client_id || clientId; // clients always file under their own client
   if (!clientId) {
     const domain = user!.email.split("@")[1];
-    const c = await env.DB.prepare("SELECT id FROM clients WHERE contact_email LIKE ?").bind(`%${domain}%`).first() as Record<string,string>|null;
+    const c = await env.DB.prepare("SELECT id FROM clients WHERE active=1 AND lower(substr(contact_email, instr(contact_email,'@')+1)) = lower(?)").bind(domain).first() as Record<string,string>|null;
     clientId = c?.id || "c1";
   }
   // Optional order link (client order view raises a ticket pre-filled with its order).
@@ -16750,7 +16884,7 @@ async function handleDashboard(request: Request, env: Env): Promise<Response> {
     }
     if (!client) {
       const domain = user!.email.split("@")[1];
-      client = await env.DB.prepare("SELECT * FROM clients WHERE contact_email LIKE ?").bind(`%${domain}%`).first() as Record<string,unknown>|null;
+      client = await env.DB.prepare("SELECT * FROM clients WHERE active=1 AND lower(substr(contact_email, instr(contact_email,'@')+1)) = lower(?)").bind(domain).first() as Record<string,unknown>|null;
     }
     if (!client) return json({client:null, recentOrders:[], totalSpend:0, pendingApproval:0});
     const cid = client.id as string;

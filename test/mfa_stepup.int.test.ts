@@ -77,6 +77,20 @@ describe("test-email verifier", () => {
   });
 });
 
+describe("tamper-evident audit (L1)", () => {
+  it("chains privileged audit rows; verify reports intact, then detects an edit", async () => {
+    await put("/api/admin/multisite", { enabled: true }, saTok);   // feature_flag audit → chained
+    let v = await (await get("/api/admin/audit-verify", saTok)).json() as any;
+    expect(v.checked).toBeGreaterThan(0);
+    expect(v.intact).toBe(true);
+    // Edit a chained row directly in the DB → the chain must detect it.
+    await db().prepare("UPDATE audit_logs SET new_value='tampered' WHERE id=(SELECT id FROM audit_logs WHERE hash IS NOT NULL ORDER BY created_at DESC LIMIT 1)").run();
+    v = await (await get("/api/admin/audit-verify", saTok)).json() as any;
+    expect(v.intact).toBe(false);
+    expect(v.broken.length).toBeGreaterThan(0);
+  });
+});
+
 describe("mandatory MFA at login under enforcement", () => {
   it("forces OTP for a privileged role but not for a plain user", async () => {
     await enforce(true);

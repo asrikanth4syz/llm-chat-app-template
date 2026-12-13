@@ -69,6 +69,7 @@ const ROLES = {
   delivery_exec:       { label:'Delivery Executive',   org:'VistarOne Platform',    initials:'DE', nav:'delivery_exec' },
   finance_admin:       { label:'Finance Admin',        org:'VistarOne Platform',    initials:'FA', nav:'finance' },
   client_admin:        { label:'Client Admin',         org:'Corporate Client', initials:'CA', nav:'client' },
+  site_admin:          { label:'Site Admin',           org:'Corporate Client', initials:'SD', nav:'client' },
   client_approver:     { label:'Client Approver',      org:'Corporate Client', initials:'AP', nav:'approver' },
   client_user:         { label:'Client User',          org:'Corporate Client', initials:'CU', nav:'client_user' },
   vendor_admin:        { label:'Vendor Admin',         org:'Supplier/Vendor',  initials:'VA', nav:'vendor' },

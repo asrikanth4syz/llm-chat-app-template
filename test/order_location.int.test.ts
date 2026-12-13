@@ -39,6 +39,7 @@ beforeAll(async () => {
   // Pre-create user_sites in the shared DB so the worker never has to create-then-query it
   // in one D1 session (not reliably visible), matching how app_config/client_locations are seeded.
   await d.prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
+  await d.prepare("CREATE TABLE IF NOT EXISTS site_approvers ( site_id TEXT PRIMARY KEY, approver_user_id TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')), updated_by TEXT )").run();
 
   await d.prepare("INSERT OR IGNORE INTO inventory (sku,name,category,unit_price,stock,reserved,gst_rate) VALUES ('LOC-WIDGET','Widget','Misc',100,1000,0,18)").run();
   // Multi-location client cM (EGL default + Bagmane); single-location client is seeded by the server default.
@@ -220,6 +221,38 @@ describe("per-site access (R2)", () => {
     const res = await post("/api/orders", { client_id: "cM", items, location_id: "locBAG", save_as_draft: true }, cliuTok);
     expect(res.status).toBe(403);
     expect((await res.json() as any).code).toBe("SITE_NOT_IN_SCOPE");
+  });
+});
+
+// R2 Slice 2: per-site approvers. Approval of a normal order is restricted to the site's
+// approver chain (site approver → site admins → client admins) when multisite_r2 is on.
+describe("per-site approvers (R2 Slice 2)", () => {
+  async function r2on() { await db().prepare("CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT, updated_by TEXT)").run(); await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('multisite_r2','1')").run(); }
+
+  it("blocks a client user not in the chain, allows a client admin", async () => {
+    await r2on();
+    await db().prepare("INSERT INTO orders (id,client_id,created_by,status,location_id,revision) VALUES ('ord-ap1','cM','u-ops','PENDING_APPROVAL','locEGL',1)").run();
+    const blocked = await post("/api/orders/ord-ap1/transition", { to: "APPROVED" }, cliuTok); // client_user
+    expect(blocked.status).toBe(403);
+    expect((await blocked.json() as any).code).toBe("E_NOT_SITE_APPROVER");
+    const ok = await post("/api/orders/ord-ap1/transition", { to: "APPROVED" }, cliTok); // client_admin ∈ chain
+    expect(ok.status).toBe(200);
+  });
+
+  it("lets a designated site approver approve, and GET/PUT the approver (super-admin only)", async () => {
+    await r2on();
+    const put1 = await put("/api/sites/locEGL/approver", { approver_user_id: "u-cliu" }, opsTok);
+    expect((await put1.json() as any).approver_user_id).toBe("u-cliu");
+    expect((await put("/api/sites/locEGL/approver", { approver_user_id: "u-cliu" }, cliuTok)).status).toBe(403); // not internal admin
+    await db().prepare("INSERT INTO orders (id,client_id,created_by,status,location_id,revision) VALUES ('ord-ap2','cM','u-ops','PENDING_APPROVAL','locEGL',1)").run();
+    const ok = await post("/api/orders/ord-ap2/transition", { to: "APPROVED" }, cliuTok); // now the site approver
+    expect(ok.status).toBe(200);
+  });
+
+  it("rejects an approver who is not a member of the site's client", async () => {
+    await r2on();
+    const res = await put("/api/sites/locEGL/approver", { approver_user_id: "u-cli2" }, opsTok); // cli2 belongs to cOther
+    expect(res.status).toBe(400);
   });
 });
 

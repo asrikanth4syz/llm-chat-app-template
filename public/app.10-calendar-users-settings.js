@@ -596,7 +596,7 @@ async function renderUsers(el) {
   `;
 }
 
-const CLIENT_ROLES = ['client_admin','client_approver','client_user'];
+const CLIENT_ROLES = ['client_admin','client_approver','client_user','site_admin'];
 const VENDOR_ROLES = ['vendor_admin','vendor_user'];
 
 // The picker label for a client location: "<display name> · <client>".
