@@ -36,7 +36,7 @@ beforeAll(async () => {
   // the worker never creates-then-queries it in one D1 session).
   await d.prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
   await d.prepare("CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT, updated_by TEXT)").run();
-  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cd','cd@sp.test','SEED:pw123','client_admin','CD','ServiceNow','CD',1,'cD')").run();
+  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cd','cd@sp.test','SEED:pw123','client_user','CD','ServiceNow','CD',1,'cD')").run();
   saTok = await login("sa@sp.test", "pw123");
 });
 

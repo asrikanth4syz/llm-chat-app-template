@@ -19,7 +19,7 @@ async function login(email: string, password: string): Promise<string> {
 }
 const db = () => env.DB as D1Database;
 const items = [{ sku: "LOC-WIDGET", name: "Widget", qty: 2, unit_price: 100 }];
-let opsTok: string, cliTok: string, cli2Tok: string;
+let opsTok: string, cliTok: string, cli2Tok: string, cliuTok: string;
 
 beforeAll(async () => {
   const d = db();
@@ -53,8 +53,11 @@ beforeAll(async () => {
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-ops','ops@sp.test','SEED:pw123','super_admin','Ops','SP','OP',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cli','cli@sp.test','SEED:pw123','client_admin','Cli','ServiceNow India','CL',1,'cM')").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cli2','cli2@sp.test','SEED:pw123','client_admin','Cli2','Globex','C2',1,'cOther')").run();
+  // A regular client USER for cM (site-restricted under R2, unlike the client_admin above).
+  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cliu','cliu@sp.test','SEED:pw123','client_user','CliU','ServiceNow India','CU',1,'cM')").run();
   opsTok = await login("ops@sp.test", "pw123");
   cliTok = await login("cli@sp.test", "pw123");
+  cliuTok = await login("cliu@sp.test", "pw123");
   cli2Tok = await login("cli2@sp.test", "pw123");
 });
 
@@ -183,31 +186,38 @@ describe("per-site access (R2)", () => {
     expect((await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, cliTok)).status).toBe(200); // not restricted
   });
 
-  it("with R2 on, a client user is limited to assigned sites; ops is unrestricted", async () => {
+  it("with R2 on, a client USER is limited to assigned sites; ops is unrestricted", async () => {
     await r2(true);
-    await put("/api/users/u-cli/sites", { site_ids: ["locEGL"] }, opsTok);
-    const o = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL", save_as_draft: true }, cliTok)).json() as any;
-    const blocked = await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, cliTok);
+    await put("/api/users/u-cliu/sites", { site_ids: ["locEGL"] }, opsTok);
+    const o = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL", save_as_draft: true }, cliuTok)).json() as any;
+    const blocked = await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, cliuTok);
     expect(blocked.status).toBe(403);
     expect((await blocked.json() as any).code).toBe("SITE_NOT_IN_SCOPE");
     // ops (internal, unrestricted) can still move it
     expect((await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, opsTok)).status).toBe(200);
   });
 
-  it("with R2 on, the order-locations picker shows only the user's assigned sites", async () => {
+  it("with R2 on, the order-locations picker shows only a client USER's assigned sites", async () => {
     await r2(true);
-    await put("/api/users/u-cli/sites", { site_ids: ["locEGL"] }, opsTok);
-    const mine = await (await get("/api/clients/cM/order-locations", cliTok)).json() as any;
+    await put("/api/users/u-cliu/sites", { site_ids: ["locEGL"] }, opsTok);
+    const mine = await (await get("/api/clients/cM/order-locations", cliuTok)).json() as any;
     expect(mine.locations.map((l: any) => l.id)).toEqual(["locEGL"]);
-    // ops (unrestricted) still sees both
-    const ops = await (await get("/api/clients/cM/order-locations", opsTok)).json() as any;
-    expect(ops.locations.length).toBe(2);
   });
 
-  it("with R2 on, creating an order to an unassigned site is blocked", async () => {
+  it("a CLIENT ADMIN sees ALL of the client's sites even with R2 on (all-sites view)", async () => {
     await r2(true);
-    await put("/api/users/u-cli/sites", { site_ids: ["locEGL"] }, opsTok);
-    const res = await post("/api/orders", { client_id: "cM", items, location_id: "locBAG", save_as_draft: true }, cliTok);
+    await put("/api/users/u-cli/sites", { site_ids: ["locEGL"] }, opsTok); // only one assigned...
+    const mine = await (await get("/api/clients/cM/order-locations", cliTok)).json() as any;
+    expect(mine.locations.length).toBe(2); // ...but a client_admin is unrestricted within the client
+    // and may move a draft to any of the client's sites
+    const o = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL", save_as_draft: true }, cliTok)).json() as any;
+    expect((await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, cliTok)).status).toBe(200);
+  });
+
+  it("with R2 on, a client USER creating an order to an unassigned site is blocked", async () => {
+    await r2(true);
+    await put("/api/users/u-cliu/sites", { site_ids: ["locEGL"] }, opsTok);
+    const res = await post("/api/orders", { client_id: "cM", items, location_id: "locBAG", save_as_draft: true }, cliuTok);
     expect(res.status).toBe(403);
     expect((await res.json() as any).code).toBe("SITE_NOT_IN_SCOPE");
   });

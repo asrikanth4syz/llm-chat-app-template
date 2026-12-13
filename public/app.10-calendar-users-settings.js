@@ -736,11 +736,14 @@ async function editUserModal(id) {
   };
   // R2 site access: for a client user, a checklist of the sites they may use (order to /
   // see). Only meaningful while Multi-Site R2 is on; harmless to set beforehand.
-  const curSites = CLIENT_ROLES.includes(u.role) ? (((await api('/users/' + id + '/sites').catch(() => null)) || {}).site_ids || []) : [];
-  const clientSites = CLIENT_ROLES.includes(u.role) && u.client_id ? locations.filter(l => l.client_id === u.client_id) : [];
+  // Only site-restricted roles get a site-access list; a client_admin has an all-sites
+  // view of their client, so assigning sites wouldn't restrict them.
+  const SITE_RESTRICTED = ['client_user', 'site_admin'];
+  const curSites = SITE_RESTRICTED.includes(u.role) ? (((await api('/users/' + id + '/sites').catch(() => null)) || {}).site_ids || []) : [];
+  const clientSites = SITE_RESTRICTED.includes(u.role) && u.client_id ? locations.filter(l => l.client_id === u.client_id) : [];
   const siteAccessBlock = clientSites.length ? `
      <div class="form-group" style="border-top:1px solid var(--border);padding-top:12px">
-       <label>Site access <span style="font-weight:400;color:var(--text-muted);font-size:.76rem">(which sites this user may order to / see — applies when Multi-Site is on)</span></label>
+       <label>Site access <span style="font-weight:400;color:var(--text-muted);font-size:.76rem">(which sites this user may order to / see — applies when Multi-Site is on; client admins see all sites)</span></label>
        <div style="display:grid;gap:6px;max-height:180px;overflow:auto;padding:8px;border:1px solid var(--border);border-radius:6px">
          ${clientSites.map(s => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;font-size:.88rem">
            <input type="checkbox" class="eu-site" value="${h(s.id)}" ${curSites.includes(s.id) ? 'checked' : ''}>
@@ -800,7 +803,7 @@ async function saveUserEdit(id) {
   // R2 site access: sync the checklist independently of the other fields (so changing
   // only site access still saves). The block only renders for client users.
   const siteEls = [...document.querySelectorAll('.eu-site')];
-  const sitesTouched = siteEls.length > 0 && CLIENT_ROLES.includes(role);
+  const sitesTouched = siteEls.length > 0 && ['client_user', 'site_admin'].includes(role);
   const siteIds = siteEls.filter(c => c.checked).map(c => c.value);
 
   if (!Object.keys(body).length && !sitesTouched) { closeModal(); showToast('No changes made','info'); return; }

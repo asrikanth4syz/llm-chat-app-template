@@ -13936,10 +13936,17 @@ async function ensureUserSitesBackfill(env: Env): Promise<void> {
   } catch { /* location_id not visible in this session yet; a later request completes it */ }
 }
 
-// The site ids a user may act on. Internal/ops roles are unrestricted (null); a client
-// role is limited to its assigned sites. Reads the join table (+ backfill).
+// Roles whose access is limited to their assigned sites. A Client Admin (and a client
+// approver) has an all-sites view of their own client per the PRD ("an all-sites view for
+// Client Admins"), so they are NOT site-restricted — only a regular client user is, and
+// the future Site Admin will be. Internal/ops roles are unrestricted too.
+const SITE_RESTRICTED_ROLES = new Set(["client_user", "site_admin"]);
+
+// The site ids a user may act on, or null when unrestricted (internal/ops roles, and
+// client admins/approvers who see every site of their client). A site-restricted role is
+// limited to its assigned sites from the join table (+ backfill).
 async function userSiteIds(env: Env, user: JWTPayload): Promise<string[] | null> {
-  if (!isClientRole(user.role)) return null;
+  if (!SITE_RESTRICTED_ROLES.has(String(user.role))) return null;
   await ensureUserSitesBackfill(env);
   const { results } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(user.sub).all();
   return (results as Array<{ site_id: string }>).map(r => String(r.site_id));
