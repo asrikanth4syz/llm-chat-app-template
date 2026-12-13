@@ -193,6 +193,24 @@ describe("per-site access (R2)", () => {
     // ops (internal, unrestricted) can still move it
     expect((await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, opsTok)).status).toBe(200);
   });
+
+  it("with R2 on, the order-locations picker shows only the user's assigned sites", async () => {
+    await r2(true);
+    await put("/api/users/u-cli/sites", { site_ids: ["locEGL"] }, opsTok);
+    const mine = await (await get("/api/clients/cM/order-locations", cliTok)).json() as any;
+    expect(mine.locations.map((l: any) => l.id)).toEqual(["locEGL"]);
+    // ops (unrestricted) still sees both
+    const ops = await (await get("/api/clients/cM/order-locations", opsTok)).json() as any;
+    expect(ops.locations.length).toBe(2);
+  });
+
+  it("with R2 on, creating an order to an unassigned site is blocked", async () => {
+    await r2(true);
+    await put("/api/users/u-cli/sites", { site_ids: ["locEGL"] }, opsTok);
+    const res = await post("/api/orders", { client_id: "cM", items, location_id: "locBAG", save_as_draft: true }, cliTok);
+    expect(res.status).toBe(403);
+    expect((await res.json() as any).code).toBe("SITE_NOT_IN_SCOPE");
+  });
 });
 
 describe("orders list exposes the client display name", () => {

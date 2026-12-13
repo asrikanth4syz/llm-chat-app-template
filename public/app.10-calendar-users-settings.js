@@ -734,6 +734,19 @@ async function editUserModal(id) {
     clientId: u.client_id, org: u.org, locationId: u.location_id || '',
     locationLabel: u.location_name ? userLocLabel({ display_name: u.location_name, client_name: u.client_name || u.org }) : '',
   };
+  // R2 site access: for a client user, a checklist of the sites they may use (order to /
+  // see). Only meaningful while Multi-Site R2 is on; harmless to set beforehand.
+  const curSites = CLIENT_ROLES.includes(u.role) ? (((await api('/users/' + id + '/sites').catch(() => null)) || {}).site_ids || []) : [];
+  const clientSites = CLIENT_ROLES.includes(u.role) && u.client_id ? locations.filter(l => l.client_id === u.client_id) : [];
+  const siteAccessBlock = clientSites.length ? `
+     <div class="form-group" style="border-top:1px solid var(--border);padding-top:12px">
+       <label>Site access <span style="font-weight:400;color:var(--text-muted);font-size:.76rem">(which sites this user may order to / see — applies when Multi-Site is on)</span></label>
+       <div style="display:grid;gap:6px;max-height:180px;overflow:auto;padding:8px;border:1px solid var(--border);border-radius:6px">
+         ${clientSites.map(s => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;font-size:.88rem">
+           <input type="checkbox" class="eu-site" value="${h(s.id)}" ${curSites.includes(s.id) ? 'checked' : ''}>
+           ${h(s.display_name || s.id)}</label>`).join('')}
+       </div>
+     </div>` : '';
   openModal(`Edit User — ${u.name}`,
     `<div class="form-group"><label>Full Name</label><input type="text" id="eu-name" value="${h(u.name)}"></div>
      <div class="form-group"><label>Email</label><input type="email" id="eu-email" value="${h(u.email)}"></div>
@@ -748,7 +761,8 @@ async function editUserModal(id) {
      <div class="form-group">
        <label>Reset Password <span style="font-weight:400;color:var(--text-muted);font-size:.76rem">(leave blank to keep current)</span></label>
        <input type="password" id="eu-pw" placeholder="New password">
-     </div>`,
+     </div>
+     ${siteAccessBlock}`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
      <button class="btn btn-primary" ${dataAct('saveUserEdit', id)}>Save Changes</button>`);
   bindUserRoleToggle('eu', clients, vendors, locations, cur);
@@ -782,10 +796,23 @@ async function saveUserEdit(id) {
     if (u.client_id && role !== u.role) body.client_id = '';
   }
   if (pw) body.password = pw;
-  if (!Object.keys(body).length) { closeModal(); showToast('No changes made','info'); return; }
 
-  const res = await api(`/users/${id}`, { method:'PATCH', body: JSON.stringify(body) });
-  if (!res) return;
+  // R2 site access: sync the checklist independently of the other fields (so changing
+  // only site access still saves). The block only renders for client users.
+  const siteEls = [...document.querySelectorAll('.eu-site')];
+  const sitesTouched = siteEls.length > 0 && CLIENT_ROLES.includes(role);
+  const siteIds = siteEls.filter(c => c.checked).map(c => c.value);
+
+  if (!Object.keys(body).length && !sitesTouched) { closeModal(); showToast('No changes made','info'); return; }
+
+  if (Object.keys(body).length) {
+    const res = await api(`/users/${id}`, { method:'PATCH', body: JSON.stringify(body) });
+    if (!res) return;
+  }
+  if (sitesTouched) {
+    const sres = await api(`/users/${id}/sites`, { method:'PUT', body: JSON.stringify({ site_ids: siteIds }) });
+    if (!sres) return;
+  }
   closeModal();
   showToast(`${name} updated${body.role?' — role changed to '+(ROLES[role]?.label||role):''}`); navigate('users');
 }

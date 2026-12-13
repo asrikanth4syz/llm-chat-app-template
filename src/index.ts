@@ -9934,10 +9934,25 @@ async function handleCreateOrder(request: Request, env: Env): Promise<Response> 
   // explicit, valid location for this client; otherwise fall back to the client's
   // default location so every order is tagged. Defensive — never blocks an order.
   let locationId: string | null = null;
+  // R2 (H1): a client user may only order to a site they are assigned to. Reject an
+  // explicit out-of-scope site, and restrict the fallback to their sites. Inert unless
+  // multisite_r2 is on; internal/ops roles are unrestricted. Checked before the try so a
+  // scope rejection is not swallowed.
+  if (isClientRole && await multisiteR2Enabled(env)) {
+    const scope = await userSiteIds(env, user!);
+    const want = typeof body.location_id === "string" ? body.location_id.trim() : "";
+    if (scope !== null && want && !scope.includes(want)) {
+      return json({ error: "You don't have access to that site.", code: "SITE_NOT_IN_SCOPE" }, 403);
+    }
+  }
   try {
-    const locs = (await env.DB.prepare(
+    let locs = (await env.DB.prepare(
       "SELECT id, is_default FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, created_at ASC"
     ).bind(body.client_id).all()).results as Array<{ id: string; is_default: number }>;
+    if (isClientRole && await multisiteR2Enabled(env)) {
+      const scope = await userSiteIds(env, user!);
+      if (scope !== null) locs = locs.filter((l) => scope.includes(l.id));
+    }
     if (locs.length) {
       const want = typeof body.location_id === "string" ? body.location_id.trim() : "";
       const chosen = (want && locs.find((l) => l.id === want)) || locs.find((l) => l.is_default) || locs[0];
@@ -12418,6 +12433,16 @@ async function handleListDCs(request: Request, env: Env): Promise<Response> {
       const cl = await env.DB.prepare("SELECT id FROM clients WHERE contact_email LIKE ?").bind(`%${domain}%`).first() as Record<string,string>|null;
       if (cl) { query += " AND o.client_id=?"; params.push(cl.id); }
     }
+    // R2 (H1): a client user only sees DCs for the sites assigned to them. Inert unless
+    // multisite_r2 is on. An empty scope yields no rows (matches "no access").
+    if (await multisiteR2Enabled(env)) {
+      const scope = await userSiteIds(env, user!);
+      if (scope !== null) {
+        const ph = scope.length ? scope.map(() => "?").join(",") : "''";
+        query += ` AND o.location_id IN (${ph})`;
+        params.push(...scope);
+      }
+    }
   } else if (user!.role === "delivery_exec") {
     // Delivery executives see only deliveries assigned to them
     query += " AND (LOWER(dc.driver_name)=LOWER(?) OR dc.staff_id IN (SELECT id FROM staff WHERE LOWER(name)=LOWER(?)))";
@@ -14001,7 +14026,15 @@ async function handleOrderLocations(request: Request, env: Env, path: string): P
   const { results } = await env.DB.prepare(
     "SELECT id,display_name,site_code,city,shipping_address,is_default FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, created_at ASC"
   ).bind(id).all();
-  return json({ client_id: id, locations: results });
+  // R2 (H1): a client user only sees the sites they are assigned to, so the order
+  // "Deliver to" picker can't offer a site they may not use. Inert unless multisite_r2
+  // is on; internal/ops roles (null scope) see all.
+  let locs = results as Array<{ id: string }>;
+  if (await multisiteR2Enabled(env)) {
+    const scope = await userSiteIds(env, user!);
+    if (scope !== null) locs = locs.filter(l => scope.includes(String(l.id)));
+  }
+  return json({ client_id: id, locations: locs });
 }
 
 // GET /api/client-locations — every active location across active clients, each with

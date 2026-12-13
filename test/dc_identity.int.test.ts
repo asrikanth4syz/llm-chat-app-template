@@ -32,6 +32,11 @@ beforeAll(async () => {
   await d.prepare("INSERT OR IGNORE INTO orders (id,client_id,location_id,status,created_by,subtotal,gst,grand_total) VALUES ('O1','cD','loc1','IN_SHIPMENT','u-sa',1000,180,1180)").run();
   await d.prepare("INSERT OR IGNORE INTO delivery_challans (id,order_id,status,dc_number) VALUES ('dc1','O1','SCHEDULED','DCN-00090')").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active) VALUES ('u-sa','sa@sp.test','SEED:pw123','super_admin','Root','V','R',1)").run();
+  // R2 DC-read scope fixtures: a client user for cD + the user_sites table (pre-created so
+  // the worker never creates-then-queries it in one D1 session).
+  await d.prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
+  await d.prepare("CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT, updated_by TEXT)").run();
+  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cd','cd@sp.test','SEED:pw123','client_admin','CD','ServiceNow','CD',1,'cD')").run();
   saTok = await login("sa@sp.test", "pw123");
 });
 
@@ -52,5 +57,23 @@ describe("DC identity fields", () => {
     expect(dc.site_code).toBe("HYD");
     expect(dc.site_address).toBe("Plot 5, HITEC City");
     expect(dc.site_contact).toBe("Ravi");
+  });
+});
+
+// R2 (H1): a client user's DC list is scoped to their assigned sites when multisite_r2 is on.
+describe("DC read scope (R2)", () => {
+  const putSites = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "PUT", headers: hdr(t), body: JSON.stringify(b) });
+  async function r2(on: boolean) { await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('multisite_r2',?)").bind(on ? "1" : "0").run(); }
+
+  it("hides DCs for sites the client user is not assigned to, and shows them once assigned", async () => {
+    const tok = await login("cd@sp.test", "pw123");
+    await r2(true);
+    await db().prepare("DELETE FROM user_sites WHERE user_id='u-cd'").run();   // assigned to nothing
+    let rows = await (await get("/api/delivery-challans", tok)).json() as any[];
+    expect(rows.find((x) => x.id === "dc1")).toBeFalsy();
+    // assign loc1 (dc1's site) → now visible
+    await putSites("/api/users/u-cd/sites", { site_ids: ["loc1"] }, saTok);
+    rows = await (await get("/api/delivery-challans", tok)).json() as any[];
+    expect(rows.find((x) => x.id === "dc1")).toBeTruthy();
   });
 });
