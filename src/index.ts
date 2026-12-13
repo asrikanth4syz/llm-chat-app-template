@@ -13946,6 +13946,24 @@ export function normalizeSiteCode(raw: string | null | undefined): string | null
   return v || null;
 }
 
+// Auto-fill a site's city from its shipping address by recognizing a known city name,
+// so admins don't retype it. Returns a canonical name (Bangalore → Bengaluru) or null when
+// none is found (then the admin fills it in). Pure and exported for unit testing.
+const KNOWN_CITIES: Array<[string, string]> = [
+  ["bengaluru", "Bengaluru"], ["bangalore", "Bengaluru"], ["hyderabad", "Hyderabad"],
+  ["navi mumbai", "Navi Mumbai"], ["mumbai", "Mumbai"], ["new delhi", "New Delhi"], ["delhi", "Delhi"],
+  ["gurugram", "Gurugram"], ["gurgaon", "Gurugram"], ["noida", "Noida"], ["chennai", "Chennai"],
+  ["pune", "Pune"], ["kolkata", "Kolkata"], ["ahmedabad", "Ahmedabad"], ["jaipur", "Jaipur"],
+  ["chandigarh", "Chandigarh"], ["kochi", "Kochi"], ["coimbatore", "Coimbatore"],
+  ["thiruvananthapuram", "Thiruvananthapuram"], ["nagpur", "Nagpur"], ["indore", "Indore"],
+];
+export function deriveCity(address: string | null | undefined): string | null {
+  const a = String(address ?? "").toLowerCase();
+  if (!a) return null;
+  for (const [needle, canon] of KNOWN_CITIES) if (a.includes(needle)) return canon;
+  return null;
+}
+
 let _clientLocReady = false;
 async function ensureClientLocationSchema(env: Env): Promise<void> {
   if (_clientLocReady) return;
@@ -14151,9 +14169,10 @@ async function ensureDefaultLocation(env: Env, client: Record<string, unknown>):
   // Multi-Site R1: derive a site_code so even auto-seeded defaults carry one (the one-time
   // backfill may have already run in this isolate before this location existed).
   const seedCode = deriveSiteCode(seedName);
+  const seedCity = deriveCity(String(client.address || ""));
   await env.DB.prepare(
-    "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,site_code,is_default,active) VALUES (?,?,?,?,?,?,?,1,1)"
-  ).bind(uid(), String(client.id), seedName, String(client.address || ""), String(client.contact_name || ""), String(client.contact_phone || ""), seedCode).run().catch(() => {});
+    "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,site_code,city,is_default,active) VALUES (?,?,?,?,?,?,?,?,1,1)"
+  ).bind(uid(), String(client.id), seedName, String(client.address || ""), String(client.contact_name || ""), String(client.contact_phone || ""), seedCode, seedCity).run().catch(() => {});
 }
 
 // GET /api/clients/:id/locations — the account + its ship-to locations (seeds a default).
@@ -14302,7 +14321,10 @@ async function handleAddClientLocation(request: Request, env: Env, path: string)
   } else {
     siteCode = await uniqueSiteCode(env, id, deriveSiteCode(display));
   }
-  const city = String(body.city || "").trim().slice(0, SITE_CITY_MAX) || null;
+  // City: use what the admin typed, else auto-fill from the shipping address so it needn't be
+  // re-keyed (admin can still edit it afterward).
+  const shipAddr = String(body.shipping_address || "");
+  const city = (String(body.city || "").trim() || deriveCity(shipAddr) || "").slice(0, SITE_CITY_MAX) || null;
   await env.DB.prepare(
     "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,site_code,city,is_default,active) VALUES (?,?,?,?,?,?,?,?,?,?,1)"
   ).bind(locId, id, display, String(body.shipping_address || ""), String(body.contact_name || ""), String(body.contact_phone || ""), String(body.zoho_address_id || "") || null, siteCode, city, isDefault).run();

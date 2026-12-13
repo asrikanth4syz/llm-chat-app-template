@@ -743,12 +743,22 @@ async function editUserModal(id) {
   const clientSites = SITE_RESTRICTED.includes(u.role) && u.client_id ? locations.filter(l => l.client_id === u.client_id) : [];
   const siteAccessBlock = clientSites.length ? `
      <div class="form-group" style="border-top:1px solid var(--border);padding-top:12px">
-       <label>Site access <span style="font-weight:400;color:var(--text-muted);font-size:.76rem">(which sites this user may order to / see — applies when Multi-Site is on; client admins see all sites)</span></label>
-       <div style="display:grid;gap:6px;max-height:180px;overflow:auto;padding:8px;border:1px solid var(--border);border-radius:6px">
-         ${clientSites.map(s => `<label style="display:flex;gap:8px;align-items:center;font-weight:400;font-size:.88rem">
-           <input type="checkbox" class="eu-site" value="${h(s.id)}" ${curSites.includes(s.id) ? 'checked' : ''}>
-           ${h(s.display_name || s.id)}</label>`).join('')}
+       <label>Site access <span style="font-weight:400;color:var(--text-muted);font-size:.76rem">(which sites this user may order to / see — applies when Multi-Site is on)</span></label>
+       <div style="background:var(--bg-subtle,rgba(127,127,127,.08));border:1px solid var(--border);border-radius:6px;padding:7px 10px;margin-bottom:8px;font-size:.78rem;color:var(--text-muted);line-height:1.4">
+         Only <b>Client User</b> and <b>Site Admin</b> are restricted to the sites ticked here. Client Admins and Approvers always see every site of their company — no need to assign them.
        </div>
+       <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+         <input type="text" id="eu-site-filter" placeholder="Filter sites…" oninput="window.__euSiteFilter&&window.__euSiteFilter(this.value)"
+                style="flex:1;padding:5px 8px;font-size:.84rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text)">
+         <button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:.8rem" onclick="window.__euSiteAll&&window.__euSiteAll(true)">Select all</button>
+         <button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:.8rem" onclick="window.__euSiteAll&&window.__euSiteAll(false)">Clear</button>
+       </div>
+       <div id="eu-site-list" style="display:grid;gap:6px;max-height:180px;overflow:auto;padding:8px;border:1px solid var(--border);border-radius:6px">
+         ${clientSites.map(s => `<label class="eu-site-row" data-name="${h((s.display_name || s.id).toLowerCase())} ${h((s.site_code || '').toLowerCase())}" style="display:flex;gap:8px;align-items:center;font-weight:400;font-size:.88rem">
+           <input type="checkbox" class="eu-site" value="${h(s.id)}" ${curSites.includes(s.id) ? 'checked' : ''} onchange="window.__euSiteCount&&window.__euSiteCount()">
+           <span>${h(s.display_name || s.id)}${s.site_code ? ` <span style="color:var(--text-muted);font-size:.78rem">(${h(s.site_code)})</span>` : ''}</span></label>`).join('')}
+       </div>
+       <div id="eu-site-count" style="margin-top:6px;font-size:.78rem;color:var(--text-muted)"></div>
      </div>` : '';
   openModal(`Edit User — ${u.name}`,
     `<div class="form-group"><label>Full Name</label><input type="text" id="eu-name" value="${h(u.name)}"></div>
@@ -769,6 +779,27 @@ async function editUserModal(id) {
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
      <button class="btn btn-primary" ${dataAct('saveUserEdit', id)}>Save Changes</button>`);
   bindUserRoleToggle('eu', clients, vendors, locations, cur);
+  // Site-access helpers: quick add/remove (Select all / Clear), a type-ahead filter, and a
+  // live count so a client's many sites can be assigned without hunting through the list.
+  if (clientSites.length) {
+    const rows = () => [...document.querySelectorAll('#eu-site-list .eu-site-row')];
+    window.__euSiteCount = () => {
+      const boxes = [...document.querySelectorAll('.eu-site')];
+      const n = boxes.filter(b => b.checked).length;
+      const el = document.getElementById('eu-site-count');
+      if (el) el.textContent = n === 0 ? 'No sites selected — this user will see none while Multi-Site is on.' : `${n} of ${boxes.length} site${boxes.length === 1 ? '' : 's'} selected`;
+    };
+    window.__euSiteAll = (on) => {
+      // Only toggles rows currently visible (respects an active filter).
+      rows().forEach(r => { if (r.style.display !== 'none') { const b = r.querySelector('.eu-site'); if (b) b.checked = !!on; } });
+      window.__euSiteCount();
+    };
+    window.__euSiteFilter = (q) => {
+      const needle = String(q || '').trim().toLowerCase();
+      rows().forEach(r => { r.style.display = !needle || (r.getAttribute('data-name') || '').includes(needle) ? '' : 'none'; });
+    };
+    window.__euSiteCount();
+  }
 }
 
 async function saveUserEdit(id) {

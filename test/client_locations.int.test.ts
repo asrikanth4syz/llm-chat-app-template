@@ -109,6 +109,14 @@ describe("client locations — Site fields (R1)", () => {
     expect((await dup.json() as any).code).toBe("E_SITE_CODE_DUP");
   });
 
+  it("auto-fills city from the shipping address when none is given, but keeps an explicit one", async () => {
+    const auto = await (await post("/api/clients/cL/locations", { display_name: "Auto City", shipping_address: "Prestige Tech Park, Bangalore 560103" }, opsTok)).json() as any;
+    const explicit = await (await post("/api/clients/cL/locations", { display_name: "Explicit City", city: "Mysuru", shipping_address: "Somewhere, Bengaluru" }, opsTok)).json() as any;
+    const r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
+    expect(r.locations.find((l: any) => l.id === auto.id).city).toBe("Bengaluru");       // derived + canonicalized
+    expect(r.locations.find((l: any) => l.id === explicit.id).city).toBe("Mysuru");       // explicit wins over derivable
+  });
+
   it("lists each site's approver and the client's members (R2 Slice 2 picker)", async () => {
     const add = await (await post("/api/clients/cL/locations", { display_name: "Appr Site" }, opsTok)).json() as any;
     const put = (p: string, b: unknown) => SELF.fetch(`${BASE}${p}`, { method: "PUT", headers: hdr(saTok), body: JSON.stringify(b) });

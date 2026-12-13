@@ -4,7 +4,7 @@
 // a known workerd marshalling-crash threshold. The handler/column round-trip is covered
 // by a single light case in client_locations.int.test.ts.
 import { describe, it, expect } from "vitest";
-import { deriveSiteCode, normalizeSiteCode } from "../src/index";
+import { deriveSiteCode, normalizeSiteCode, deriveCity } from "../src/index";
 
 describe("deriveSiteCode", () => {
   it("a single word → its first three letters, upper-cased", () => {
@@ -45,5 +45,29 @@ describe("normalizeSiteCode (M1: server-side cap on an explicit code)", () => {
     expect(normalizeSiteCode("   ")).toBeNull();
     expect(normalizeSiteCode(null)).toBeNull();
     expect(normalizeSiteCode(undefined)).toBeNull();
+  });
+});
+
+describe("deriveCity (auto-fill a site's city from its shipping address)", () => {
+  it("recognizes a known city anywhere in the address", () => {
+    expect(deriveCity("Embassy Golf Links Business Park, Bengaluru, Karnataka 560071")).toBe("Bengaluru");
+    expect(deriveCity("Plot 5, HITEC City, Hyderabad 500081")).toBe("Hyderabad");
+  });
+  it("canonicalizes common spelling variants", () => {
+    expect(deriveCity("MG Road, Bangalore 560001")).toBe("Bengaluru");
+    expect(deriveCity("DLF Cyber City, Gurgaon, Haryana")).toBe("Gurugram");
+  });
+  it("prefers the more specific multi-word city over its substring", () => {
+    expect(deriveCity("Sector 15, Navi Mumbai 400703")).toBe("Navi Mumbai");
+    expect(deriveCity("Connaught Place, New Delhi 110001")).toBe("New Delhi");
+  });
+  it("is case-insensitive", () => {
+    expect(deriveCity("some road, PUNE 411001")).toBe("Pune");
+  });
+  it("returns null when no known city is present", () => {
+    expect(deriveCity("123 Main Street")).toBeNull();
+    expect(deriveCity("")).toBeNull();
+    expect(deriveCity(null)).toBeNull();
+    expect(deriveCity(undefined)).toBeNull();
   });
 });
