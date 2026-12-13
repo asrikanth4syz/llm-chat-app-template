@@ -30,6 +30,7 @@ beforeAll(async () => {
       }
     }
   }
+  await d.prepare("CREATE TABLE IF NOT EXISTS site_approvers ( site_id TEXT PRIMARY KEY, approver_user_id TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')), updated_by TEXT )").run();
   await d.prepare("INSERT OR IGNORE INTO clients (id,name,contact_email,active) VALUES ('cL','Loco Foods','l@y.z',1)").run();
   await d.prepare("ALTER TABLE clients ADD COLUMN address TEXT").run().catch(() => {});
   await d.prepare("UPDATE clients SET address='12 Main Rd, Bengaluru' WHERE id='cL'").run();
@@ -96,6 +97,15 @@ describe("client locations — Site fields (R1)", () => {
     expect(add.site_code.length).toBe(16);
     const r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
     expect(r.locations.find((l: any) => l.id === add.id).site_code.length).toBe(16);
+  });
+
+  it("lists each site's approver and the client's members (R2 Slice 2 picker)", async () => {
+    const add = await (await post("/api/clients/cL/locations", { display_name: "Appr Site" }, opsTok)).json() as any;
+    const put = (p: string, b: unknown) => SELF.fetch(`${BASE}${p}`, { method: "PUT", headers: hdr(saTok), body: JSON.stringify(b) });
+    await put(`/api/sites/${add.id}/approver`, { approver_user_id: "u-cli3" });
+    const r = await (await get("/api/clients/cL/locations", opsTok)).json() as any;
+    expect(r.locations.find((l: any) => l.id === add.id).approver_user_id).toBe("u-cli3");
+    expect((r.members || []).some((m: any) => m.id === "u-cli3")).toBe(true);
   });
 });
 

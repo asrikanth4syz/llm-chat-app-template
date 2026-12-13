@@ -14136,17 +14136,26 @@ async function handleListClientLocations(request: Request, env: Env, path: strin
   if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
   await ensureClientLocationSchema(env);
   await ensureSiteCodeBackfill(env);
+  await ensureSiteApproversSchema(env);
   const id = path.split("/").slice(-2)[0];
   const client = await env.DB.prepare("SELECT id,name,display_name,legal_name,address,contact_name,contact_phone,gstin FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!client) return json({ error: "Client not found" }, 404);
   await ensureDefaultLocation(env, client);
+  // R2 Slice 2: include each site's designated approver (LEFT JOIN) so the Sites UI can
+  // show + edit it, plus the client's members to populate the approver picker.
   const { results } = await env.DB.prepare(
-    "SELECT id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,site_code,city,is_default,active FROM client_locations WHERE client_id=? ORDER BY is_default DESC, created_at ASC"
+    `SELECT cl.id, cl.display_name, cl.shipping_address, cl.contact_name, cl.contact_phone, cl.zoho_address_id,
+            cl.site_code, cl.city, cl.is_default, cl.active, sa.approver_user_id
+       FROM client_locations cl LEFT JOIN site_approvers sa ON sa.site_id = cl.id
+      WHERE cl.client_id=? ORDER BY cl.is_default DESC, cl.created_at ASC`
+  ).bind(id).all();
+  const { results: members } = await env.DB.prepare(
+    "SELECT id, name, role FROM users WHERE client_id=? AND active=1 ORDER BY name COLLATE NOCASE"
   ).bind(id).all();
   return json({
     client_id: id, account_label: accountLabel(client),
     name: client.name || null, display_name: client.display_name || null, legal_name: client.legal_name || null,
-    billing_address: client.address || null, gstin: client.gstin || null, locations: results,
+    billing_address: client.address || null, gstin: client.gstin || null, locations: results, members,
   });
 }
 

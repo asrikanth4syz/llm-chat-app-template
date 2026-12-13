@@ -241,11 +241,15 @@ async function clientLocations(id) {
   const d = await api('/clients/' + id + '/locations').catch(() => null);
   if (!d || d.error) { openModal('Sites', `<div class="u-muted">${h((d && d.error) || 'Could not load sites.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
   APP._clLoc = { id, data: d };
+  // R2 Slice 2: approver <select> options from the client's members (blank = none).
+  const apOpts = (sel) => '<option value="">— none —</option>' + (d.members || []).map(m =>
+    `<option value="${h(m.id)}" ${m.id === sel ? 'selected' : ''}>${h(m.name || m.id)}${m.role ? ' · ' + h((typeof ROLES !== 'undefined' && ROLES[m.role] && ROLES[m.role].label) || m.role) : ''}</option>`).join('');
   const rows = (d.locations || []).map(l => `<tr>
     <td><input type="text" id="cl-nm-${l.id}" value="${h(l.display_name || '')}" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td><input type="text" id="cl-sc-${l.id}" value="${h(l.site_code || '')}" maxlength="12" placeholder="e.g. HYD" style="width:74px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;text-transform:uppercase"></td>
     <td><input type="text" id="cl-ct-${l.id}" value="${h(l.city || '')}" placeholder="City" style="width:110px;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td><input type="text" id="cl-ad-${l.id}" value="${h(l.shipping_address || '')}" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
+    <td><select id="cl-ap-${l.id}" style="min-width:140px;padding:6px 8px;border:1px solid var(--border);border-radius:6px">${apOpts(l.approver_user_id || '')}</select></td>
     <td style="text-align:center"><input type="radio" name="cl-def" ${Number(l.is_default) === 1 ? 'checked' : ''} ${dataAct('clientLocDefault', id, l.id)}></td>
     <td><button class="btn btn-secondary btn-sm" ${dataAct('clientLocSave', id, l.id)}>Save</button></td>
   </tr>`).join('');
@@ -261,7 +265,7 @@ async function clientLocations(id) {
       </div>
     </div>
     <div style="overflow-x:auto"><table class="table" style="font-size:.84rem;margin:0">
-      <thead><tr><th>Site</th><th>Code</th><th>City</th><th>Shipping address</th><th style="text-align:center">Default</th><th></th></tr></thead>
+      <thead><tr><th>Site</th><th>Code</th><th>City</th><th>Shipping address</th><th>Approver</th><th style="text-align:center">Default</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div>
     <div style="border:1px dashed var(--border);border-radius:8px;padding:10px 12px;margin-top:12px">
       <div style="font-weight:700;font-size:.82rem;margin-bottom:6px">Add site</div>
@@ -287,7 +291,15 @@ async function clientLocSave(id, locId) {
   const site_code = ((document.getElementById('cl-sc-' + locId) || {}).value || '').trim().toUpperCase();
   const city = ((document.getElementById('cl-ct-' + locId) || {}).value || '').trim();
   const r = await api('/clients/' + id + '/locations/' + locId, { method: 'PATCH', body: JSON.stringify({ display_name, shipping_address, site_code, city }) }).catch(() => null);
-  showToast(r && !r.error ? 'Site saved' : (r && r.error) || 'Save failed', r && !r.error ? 'success' : 'error');
+  // R2 Slice 2: sync this site's approver too (the picker lives on the same row).
+  const apEl = document.getElementById('cl-ap-' + locId);
+  let apOk = true;
+  if (apEl) {
+    const ar = await api('/sites/' + locId + '/approver', { method: 'PUT', body: JSON.stringify({ approver_user_id: apEl.value || '' }) }).catch(() => null);
+    apOk = !!(ar && !ar.error);
+  }
+  const ok = r && !r.error && apOk;
+  showToast(ok ? 'Site saved' : (r && r.error) || 'Save failed', ok ? 'success' : 'error');
 }
 async function clientLocDefault(id, locId) {
   const r = await api('/clients/' + id + '/locations/' + locId, { method: 'PATCH', body: JSON.stringify({ is_default: true }) }).catch(() => null);
