@@ -13905,8 +13905,35 @@ async function handlePatchClient(request: Request, env: Env, path: string): Prom
 // empty/space-only name. Pure and exported so it is unit-tested without the Workers
 // HTTP pool (the SQL backfill mirrors this rule in UPPER(SUBSTR(REPLACE(...)))).
 export function deriveSiteCode(name: string | null | undefined): string | null {
-  const code = String(name || "").replace(/\s+/g, "").slice(0, 3).toUpperCase();
+  const raw = String(name || "").trim();
+  if (!raw) return null;
+  // Use the DISTINCTIVE part of the name — the last segment after a separator or space —
+  // so sites that share a company prefix don't all collapse to the same code
+  // ("ServiceNow-PV" → PV, "ServiceNow-MoveWorks" → MW, "Manyata EGL" → EGL).
+  const segs = raw.split(/[\s\-/·|,]+/).filter(Boolean);
+  const last = segs.length ? segs[segs.length - 1] : raw;
+  // Split the distinctive part into words, including CamelCase boundaries (MoveWorks → Move Works).
+  const words = last.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(/\s+/).filter(Boolean);
+  let code: string;
+  if (words.length >= 2) code = words.map(w => w[0]).join("").slice(0, 4);  // initials
+  else code = last.replace(/[^A-Za-z0-9]/g, "").slice(0, 3);                 // single word → first 3
+  code = code.toUpperCase();
   return code || null;
+}
+
+// Ensure a site code is unique within the client — append 2, 3, … on a collision. Used
+// for auto-derived codes so three similarly-named sites never share one. `excludeLocId`
+// skips the row being edited.
+async function uniqueSiteCode(env: Env, clientId: string, candidate: string | null, excludeLocId?: string): Promise<string | null> {
+  if (!candidate) return null;
+  const sql = "SELECT UPPER(site_code) AS c FROM client_locations WHERE client_id=? AND site_code IS NOT NULL AND site_code<>''" + (excludeLocId ? " AND id<>?" : "");
+  const binds = excludeLocId ? [clientId, excludeLocId] : [clientId];
+  const { results } = await env.DB.prepare(sql).bind(...binds).all();
+  const taken = new Set((results as Array<{ c: string }>).map(r => String(r.c)));
+  if (!taken.has(candidate)) return candidate;
+  const base = candidate.slice(0, 14);
+  for (let n = 2; n < 100; n++) { const c = (base + n).toUpperCase(); if (!taken.has(c)) return c; }
+  return (base + Date.now().toString().slice(-3)).slice(0, 16).toUpperCase();
 }
 
 // Normalize an explicitly-supplied site code: trim, upper-case and cap length so a crafted
@@ -14263,9 +14290,18 @@ async function handleAddClientLocation(request: Request, env: Env, path: string)
   const isDefault = (body.is_default === true || Number(body.is_default) === 1 || (existing?.n || 0) === 0) ? 1 : 0;
   if (isDefault) await env.DB.prepare("UPDATE client_locations SET is_default=0 WHERE client_id=?").bind(id).run();
   const locId = uid();
-  // Multi-Site R1: optional Site fields. site_code falls back to a derived 3-letter code
-  // (same rule as the backfill) so every site has a code even when the caller omits one.
-  const siteCode = normalizeSiteCode(body.site_code as string) || deriveSiteCode(display);
+  // Multi-Site R1/R2: optional Site fields. An explicit code must be unique within the
+  // client (reject a duplicate); an omitted code is derived from the name and auto-
+  // disambiguated so similarly-named sites never collide.
+  const explicitCode = normalizeSiteCode(body.site_code as string);
+  let siteCode: string | null;
+  if (explicitCode) {
+    const dupCode = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND UPPER(site_code)=?").bind(id, explicitCode).first() as { id?: string } | null;
+    if (dupCode?.id) return json({ error: `Another site of this client already uses the code ${explicitCode}.`, code: "E_SITE_CODE_DUP" }, 409);
+    siteCode = explicitCode;
+  } else {
+    siteCode = await uniqueSiteCode(env, id, deriveSiteCode(display));
+  }
   const city = String(body.city || "").trim().slice(0, SITE_CITY_MAX) || null;
   await env.DB.prepare(
     "INSERT INTO client_locations (id,client_id,display_name,shipping_address,contact_name,contact_phone,zoho_address_id,site_code,city,is_default,active) VALUES (?,?,?,?,?,?,?,?,?,?,1)"
@@ -14319,7 +14355,14 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   if (body.contact_name !== undefined) { fields.push("contact_name=?"); vals.push(String(body.contact_name || "")); }
   if (body.contact_phone !== undefined) { fields.push("contact_phone=?"); vals.push(String(body.contact_phone || "")); }
   // Multi-Site R1: editable Site fields, length-capped server-side. Blank keeps NULL.
-  if (body.site_code !== undefined) { fields.push("site_code=?"); vals.push(normalizeSiteCode(body.site_code as string)); }
+  if (body.site_code !== undefined) {
+    const nc = normalizeSiteCode(body.site_code as string);
+    if (nc) {
+      const dupCode = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND UPPER(site_code)=? AND id<>?").bind(id, nc, locId).first() as { id?: string } | null;
+      if (dupCode?.id) return json({ error: `Another site of this client already uses the code ${nc}.`, code: "E_SITE_CODE_DUP" }, 409);
+    }
+    fields.push("site_code=?"); vals.push(nc);
+  }
   if (body.city !== undefined) { fields.push("city=?"); vals.push(String(body.city || "").trim().slice(0, SITE_CITY_MAX) || null); }
   if (body.active !== undefined) { fields.push("active=?"); vals.push(body.active ? 1 : 0); }
   if (fields.length) { vals.push(locId); await env.DB.prepare(`UPDATE client_locations SET ${fields.join(",")} WHERE id=?`).bind(...vals).run(); }

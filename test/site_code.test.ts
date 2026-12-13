@@ -7,17 +7,19 @@ import { describe, it, expect } from "vitest";
 import { deriveSiteCode, normalizeSiteCode } from "../src/index";
 
 describe("deriveSiteCode", () => {
-  it("takes the first three letters, upper-cased", () => {
+  it("a single word → its first three letters, upper-cased", () => {
     expect(deriveSiteCode("Hyderabad")).toBe("HYD");
     expect(deriveSiteCode("chennai")).toBe("CHE");
   });
 
-  it("drops spaces before taking three characters", () => {
-    expect(deriveSiteCode("Bengaluru West")).toBe("BEN");
-    expect(deriveSiteCode("  a b c  ")).toBe("ABC");
+  it("uses the DISTINCTIVE last segment so shared prefixes don't collide", () => {
+    expect(deriveSiteCode("ServiceNow-PV")).toBe("PV");
+    expect(deriveSiteCode("ServiceNow-FW")).toBe("FW");
+    expect(deriveSiteCode("Servicenow-MoveWorks")).toBe("MW"); // CamelCase initials of the last segment
+    expect(deriveSiteCode("Manyata EGL")).toBe("EGL");          // last word wins
   });
 
-  it("pads short names with whatever letters exist", () => {
+  it("short names keep whatever letters exist", () => {
     expect(deriveSiteCode("Jo")).toBe("JO");
     expect(deriveSiteCode("X")).toBe("X");
   });

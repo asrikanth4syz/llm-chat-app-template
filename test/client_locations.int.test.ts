@@ -99,6 +99,16 @@ describe("client locations — Site fields (R1)", () => {
     expect(r.locations.find((l: any) => l.id === add.id).site_code.length).toBe(16);
   });
 
+  it("auto-dedups a derived code and rejects a duplicate explicit code (collision fix)", async () => {
+    const a = await (await post("/api/clients/cL/locations", { display_name: "Alpha One" }, opsTok)).json() as any;
+    expect(a.site_code).toBe("ONE");
+    const b = await (await post("/api/clients/cL/locations", { display_name: "Beta One" }, opsTok)).json() as any;
+    expect(b.site_code).toBe("ONE2");                         // de-duplicated, not a second "ONE"
+    const dup = await post("/api/clients/cL/locations", { display_name: "Gamma", site_code: "ONE" }, opsTok);
+    expect(dup.status).toBe(409);
+    expect((await dup.json() as any).code).toBe("E_SITE_CODE_DUP");
+  });
+
   it("lists each site's approver and the client's members (R2 Slice 2 picker)", async () => {
     const add = await (await post("/api/clients/cL/locations", { display_name: "Appr Site" }, opsTok)).json() as any;
     const put = (p: string, b: unknown) => SELF.fetch(`${BASE}${p}`, { method: "PUT", headers: hdr(saTok), body: JSON.stringify(b) });
