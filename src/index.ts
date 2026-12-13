@@ -246,21 +246,42 @@ async function audit(env: Env, actor: JWTPayload | null, action: string,
 }
 
 // ── Email via MailChannels (Gap 3) ────────────────────────────────────
-async function sendEmail(env: Env, to: string, subject: string, text: string, html?: string): Promise<void> {
-  if (env.MAILCHANNELS_ENABLED !== "true") {
-    console.log(`[Email] To: ${to} | Subject: ${subject}`);
-    return;
+// Which transport sendEmail will use, given the configured env. Pure/exported for a
+// unit test and reused by the test-email endpoint's status read.
+export function emailProvider(env: { GOOGLE_SA_EMAIL?: string; GOOGLE_SA_PRIVATE_KEY?: string; GMAIL_SENDER?: string; MAILCHANNELS_ENABLED?: string }): "gmail" | "mailchannels" | "none" {
+  if (env.GOOGLE_SA_EMAIL && env.GOOGLE_SA_PRIVATE_KEY && env.GMAIL_SENDER) return "gmail";
+  if (env.MAILCHANNELS_ENABLED === "true") return "mailchannels";
+  return "none";
+}
+
+// Send one email. Prefers the proven Gmail API transport (the same one finance
+// statements use — service account with domain-wide delegation); falls back to
+// MailChannels if configured, else logs in dev. Returns true only when the transport
+// accepted the message, so callers (e.g. the test-email verifier) can report delivery.
+// NOTE: MailChannels' free Workers endpoint was retired in 2024 — "mailchannels" now
+// needs a paid account; Gmail is the supported path.
+async function sendEmail(env: Env, to: string, subject: string, text: string, html?: string): Promise<boolean> {
+  const provider = emailProvider(env);
+  if (provider === "gmail") {
+    const r = await gmailSend(env, { to, subject, text, ...(html ? { html } : {}) });
+    if (!r.ok) console.error("Email (gmail) error:", r.error);
+    return r.ok;
   }
-  await fetch("https://api.mailchannels.net/tx/v1/send", {
-    method: "POST",
-    headers: {"content-type":"application/json"},
-    body: JSON.stringify({
-      personalizations: [{to:[{email:to}]}],
-      from: {email: env.EMAIL_FROM, name: "VistarOne"},
-      subject,
-      content: [{type:"text/plain",value:text}, ...(html?[{type:"text/html",value:html}]:[])],
-    }),
-  }).catch(e => console.error("Email error:", e));
+  if (provider === "mailchannels") {
+    const res = await fetch("https://api.mailchannels.net/tx/v1/send", {
+      method: "POST",
+      headers: {"content-type":"application/json"},
+      body: JSON.stringify({
+        personalizations: [{to:[{email:to}]}],
+        from: {email: env.EMAIL_FROM, name: "VistarOne"},
+        subject,
+        content: [{type:"text/plain",value:text}, ...(html?[{type:"text/html",value:html}]:[])],
+      }),
+    }).catch(e => { console.error("Email error:", e); return null as Response | null; });
+    return !!(res && res.ok);
+  }
+  console.log(`[Email] To: ${to} | Subject: ${subject}`);
+  return false;
 }
 
 // ── SMS via MSG91 (Gap 3) ─────────────────────────────────────────────
@@ -3924,6 +3945,24 @@ async function handleMfaFlag(request: Request, env: Env): Promise<Response> {
     await audit(env, user, "UPDATE", "feature_flag", "mfa_required", undefined, body.enabled ? "on" : "off");
   }
   return json({ enabled: await mfaEnforced(env) });
+}
+
+// POST /api/admin/test-email — a super admin sends a test message to their OWN address to
+// verify delivery before enabling MFA. Self-only (no arbitrary recipient), so it can't be
+// used to send mail to others.
+async function handleTestEmail(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  const provider = emailProvider(env);
+  if (provider === "none") {
+    return json({ sent: false, provider, detail: "No email provider is configured. Set the Gmail service-account secrets (GOOGLE_SA_EMAIL, GOOGLE_SA_PRIVATE_KEY, GMAIL_SENDER) on the Worker, then try again." });
+  }
+  const to = user!.email;
+  const sent = await sendEmail(env, to, "VistarOne email delivery test",
+    `This is a test from VistarOne SmartPantry sent at ${new Date().toISOString()}.\n\nIf you received it, email delivery works and you can safely enable Admin MFA.`);
+  await audit(env, user, "TEST_EMAIL", "integration", "email", undefined, `${provider}:${sent ? "ok" : "fail"}`);
+  return json({ sent, provider, to });
 }
 
 // POST /api/auth/step-up — re-confirm the signed-in user's password to unlock sensitive
@@ -7793,6 +7832,7 @@ export default {
       if (path==="/api/quotes/calc"            && method==="POST") return handleQuoteCalc(request,env);
       if (path==="/api/admin/multisite"        && (method==="GET"||method==="PUT")) return handleMultisiteFlag(request,env);
       if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
+      if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/quote-access"     && method==="GET")  return handleAdminQuoteAccessGet(request,env);
       if (path==="/api/admin/quote-access"     && method==="PUT")  return handleAdminQuoteAccessPut(request,env);
       if (path==="/api/admin/quote-settings"   && method==="GET")  return handleAdminQuoteSettingsGet(request,env);

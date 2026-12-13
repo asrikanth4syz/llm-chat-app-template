@@ -1406,9 +1406,18 @@ async function renderMfaTab(el) {
         <div><b>Off</b> — login works with password only (current behaviour).</div>
       </div>
       <div class="alert alert-warning" style="font-size:.82rem;margin:0">
-        ⚠️ Turn this on <b>only after</b> confirming the login code actually arrives by email for a test admin — otherwise admins can't receive their code and are locked out. Send a test from the Auth &amp; OTP tab first.
+        ⚠️ Turn this on <b>only after</b> confirming the login code actually arrives by email for a test admin — otherwise admins can't receive their code and are locked out.
+      </div>
+      <div style="display:grid;gap:8px;padding:14px;background:var(--bg);border-radius:10px;border:1px solid var(--border)">
+        <div style="font-weight:600;font-size:.86rem">Step 1 — verify email delivery</div>
+        <div style="font-size:.82rem;color:var(--text-muted)">Send a test email to yourself (${h(APP.user?.email || 'your address')}) and confirm it arrives.</div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-secondary btn-sm" ${dataAct('sendTestEmail')}>✉️ Send test email to me</button>
+          <span id="mfa-test-result" style="font-size:.8rem;color:var(--text-muted)"></span>
+        </div>
       </div>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <span style="font-weight:600;font-size:.86rem">Step 2 —</span>
         ${on
           ? `<button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('toggleMfa', 'off')}>Turn MFA off</button>`
           : `<button class="btn btn-primary" ${dataAct('toggleMfa', 'on')}>Turn MFA on</button>`}
@@ -1416,6 +1425,17 @@ async function renderMfaTab(el) {
       </div>
     </div>
   </div>`;
+}
+
+async function sendTestEmail() {
+  const out = document.getElementById('mfa-test-result');
+  if (out) { out.textContent = 'Sending…'; out.style.color = 'var(--text-muted)'; }
+  const res = await api('/admin/test-email', { method: 'POST', body: '{}' }).catch(() => null);
+  if (!out) return;
+  if (res && res.sent) { out.textContent = `✓ Sent via ${res.provider}. Check your inbox (and spam).`; out.style.color = 'var(--success, #1f7a53)'; }
+  else if (res && res.provider === 'none') { out.textContent = '✕ No email provider configured — see the note below.'; out.style.color = 'var(--danger)'; }
+  else if (res) { out.textContent = `✕ The ${res.provider} provider rejected the message. Check the Worker email secrets.`; out.style.color = 'var(--danger)'; }
+  else { out.textContent = '✕ Could not send (request failed).'; out.style.color = 'var(--danger)'; }
 }
 
 async function toggleMfa(dir) {

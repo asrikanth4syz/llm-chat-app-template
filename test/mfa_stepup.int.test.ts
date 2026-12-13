@@ -68,6 +68,15 @@ describe("sensitive action gate (kill switch) under enforcement", () => {
   });
 });
 
+describe("test-email verifier", () => {
+  it("reports provider 'none' in a test env with no email configured, and is super-admin only", async () => {
+    const r = await (await post("/api/admin/test-email", {}, saTok)).json() as any;
+    expect(r.provider).toBe("none");
+    expect(r.sent).toBe(false);
+    expect((await post("/api/admin/test-email", {}, cliTok)).status).toBe(403);
+  });
+});
+
 describe("mandatory MFA at login under enforcement", () => {
   it("forces OTP for a privileged role but not for a plain user", async () => {
     await enforce(true);
