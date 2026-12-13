@@ -3914,6 +3914,22 @@ async function multisiteR1Enabled(env: Env): Promise<boolean> {
   return multisiteFlagOn(await getConfig(env, "multisite_r1", "1"));
 }
 
+// Multi-Site R2: per-site user access (PRD §6/§10, closes audit finding H1). A separate
+// flag that defaults OFF — until it is on, access stays client-level (R1 behaviour) and
+// the user_sites table is only populated. Turning it on enforces that a user may act only
+// on the sites assigned to them.
+async function multisiteR2Enabled(env: Env): Promise<boolean> {
+  return (await getConfig(env, "multisite_r2", "")) === "1";
+}
+// Pure scope decision. `siteIds` is the caller's allowed site ids, or null for an
+// unrestricted (internal/ops) caller. When R2 is off, everything is in scope (no change).
+// Exported for unit testing.
+export function siteInScope(r2On: boolean, siteIds: string[] | null, siteId: string): boolean {
+  if (!r2On) return true;
+  if (siteIds === null) return true;
+  return siteIds.includes(siteId);
+}
+
 // GET/PUT /api/admin/multisite — read or flip the Multi-Site R1 kill switch (super admin).
 // PUT { enabled: false } reverts the server-side R1 enforcement to pre-R1 behaviour.
 async function handleMultisiteFlag(request: Request, env: Env): Promise<Response> {
@@ -4416,6 +4432,10 @@ async function fixCategoryNames(env: Env): Promise<void> {
   // H2 step-up re-auth: timestamp until which a recent re-authentication is still valid
   // for sensitive actions. Only consulted while the "mfa_required" flag is on.
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN step_up_until TEXT").run(); } catch { /* column already exists */ }
+  // R2 per-site access: create the user→site table at startup so no request has to
+  // create-then-query it within one D1 session (not reliably visible). Backfill is a
+  // separate runtime step (ensureUserSitesBackfill).
+  try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run(); } catch { /* exists */ }
   // Rebrand: the internal platform org is now shown as "VistarOne Platform" (4SYZ
   // stays the legal entity on documents only). Rename existing rows; idempotent.
   try { await env.DB.prepare("UPDATE users SET org='VistarOne Platform' WHERE org='4SYZ Platform'").run(); } catch { /* ignore */ }
@@ -8056,6 +8076,7 @@ export default {
       if (path==="/api/users"                   && method==="GET")   return handleListUsers(request,env);
       if (path==="/api/users"                   && method==="POST")  return handleCreateUser(request,env);
       if (path.match(/^\/api\/users\/[^/]+\/revoke-sessions$/) && method==="POST") return handleRevokeUserSessions(request,env,path);
+      if (path.match(/^\/api\/users\/[^/]+\/sites$/)           && (method==="GET"||method==="PUT")) return handleUserSites(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+$/)   && method==="PATCH") return handlePatchUser(request,env,path);
 
       // Profile (self)
@@ -11282,6 +11303,11 @@ async function handlePatchOrder(request: Request, env: Env, path: string): Promi
     const site = await env.DB.prepare("SELECT id FROM client_locations WHERE id=? AND client_id=? AND active=1")
       .bind(wantLoc, cur.client_id).first() as { id?: string } | null;
     if (!site?.id) return json({ error: "That site does not belong to this client or is not active.", code: "E_SITE_INVALID" }, 400);
+    // R2 (H1): the user may only move an order to a site they are assigned to. Inert
+    // unless multisite_r2 is on; internal/ops roles are unrestricted.
+    if (await multisiteR2Enabled(env) && !siteInScope(true, await userSiteIds(env, user!), wantLoc)) {
+      return json({ error: "You don't have access to that site.", code: "SITE_NOT_IN_SCOPE" }, 403);
+    }
     if (wantLoc !== String(cur.location_id || "")) {
       // Re-resolve every line through the one resolver (same rule as order creation:
       // an agreed client price wins; otherwise the stored price stands).
@@ -13854,6 +13880,73 @@ async function ensureUserLocationBackfill(env: Env): Promise<void> {
     ).run();
   } catch { /* best-effort; new users get a location at creation */ }
   _userLocBackfilled = true;
+}
+
+// Multi-Site R2: the user→site join table (a user may belong to many sites). Created at
+// runtime for existing DBs; mirrors migration 0073.
+let _userSitesReady = false;
+async function ensureUserSitesSchema(env: Env): Promise<void> {
+  if (_userSitesReady) return;
+  // The composite PK (user_id, site_id) covers the WHERE user_id=? lookups, so no extra
+  // index is needed (and a separate CREATE INDEX on a just-created table is not reliably
+  // visible in the same D1 session anyway).
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run().catch(() => {});
+  _userSitesReady = true;
+}
+
+// One-time, idempotent backfill: every existing client user keeps access to the site they
+// are already bound to (users.location_id), so enabling R2 never strips a current site.
+// Guard flips only on success (the INSERT ... SELECT reads location_id, added earlier in
+// a possibly-different session).
+let _userSitesBackfilled = false;
+async function ensureUserSitesBackfill(env: Env): Promise<void> {
+  if (_userSitesBackfilled) return;
+  await ensureUserSitesSchema(env);
+  try {
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO user_sites (user_id, site_id)
+         SELECT id, location_id FROM users WHERE location_id IS NOT NULL AND location_id <> ''`
+    ).run();
+    _userSitesBackfilled = true;
+  } catch { /* location_id not visible in this session yet; a later request completes it */ }
+}
+
+// The site ids a user may act on. Internal/ops roles are unrestricted (null); a client
+// role is limited to its assigned sites. Reads the join table (+ backfill).
+async function userSiteIds(env: Env, user: JWTPayload): Promise<string[] | null> {
+  if (!isClientRole(user.role)) return null;
+  await ensureUserSitesBackfill(env);
+  const { results } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(user.sub).all();
+  return (results as Array<{ site_id: string }>).map(r => String(r.site_id));
+}
+
+// GET/PUT /api/users/:id/sites — read or set the sites a user may access (R2). Internal
+// admins only. A PUT is a bulk user action, so it is step-up-gated (H2 §11). Each site
+// must belong to the target user's client and be active; others are dropped.
+async function handleUserSites(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureUserSitesSchema(env); await ensureClientLocationSchema(env);
+  const targetId = path.split("/")[3]; // /api/users/:id/sites
+  const target = await env.DB.prepare("SELECT id, client_id FROM users WHERE id=?").bind(targetId).first() as { id?: string; client_id?: string } | null;
+  if (!target?.id) return json({ error: "User not found" }, 404);
+  if (request.method === "PUT") {
+    const su = await requireStepUp(env, user!); if (su) return su;
+    const body = await request.json().catch(() => ({})) as { site_ids?: string[] };
+    const ids = Array.isArray(body.site_ids) ? [...new Set(body.site_ids.map(String))] : [];
+    let valid: string[] = [];
+    if (target.client_id && ids.length) {
+      const ph = ids.map(() => "?").join(",");
+      const { results } = await env.DB.prepare(`SELECT id FROM client_locations WHERE client_id=? AND active=1 AND id IN (${ph})`).bind(target.client_id, ...ids).all();
+      valid = (results as Array<{ id: string }>).map(r => String(r.id));
+    }
+    await env.DB.prepare("DELETE FROM user_sites WHERE user_id=?").bind(targetId).run();
+    for (const sid of valid) await env.DB.prepare("INSERT OR IGNORE INTO user_sites (user_id, site_id) VALUES (?,?)").bind(targetId, sid).run();
+    await audit(env, user, "SET_USER_SITES", "user", targetId, undefined, valid.join(",") || "(none)");
+  }
+  const { results } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(targetId).all();
+  return json({ user_id: targetId, site_ids: (results as Array<{ site_id: string }>).map(r => String(r.site_id)) });
 }
 
 // Non-destructive migration: seed a default ship-to location from the client's current

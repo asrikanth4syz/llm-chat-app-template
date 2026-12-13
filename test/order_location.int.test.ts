@@ -36,6 +36,9 @@ beforeAll(async () => {
   }
   for (const sql of ["ALTER TABLE orders ADD COLUMN location_id TEXT"]) await d.prepare(sql).run().catch(() => {});
   await d.prepare("CREATE TABLE IF NOT EXISTS client_locations ( id TEXT PRIMARY KEY, client_id TEXT NOT NULL, display_name TEXT NOT NULL, shipping_address TEXT, contact_name TEXT, contact_phone TEXT, zoho_address_id TEXT, is_default INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT (datetime('now')) )").run();
+  // Pre-create user_sites in the shared DB so the worker never has to create-then-query it
+  // in one D1 session (not reliably visible), matching how app_config/client_locations are seeded.
+  await d.prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
 
   await d.prepare("INSERT OR IGNORE INTO inventory (sku,name,category,unit_price,stock,reserved,gst_rate) VALUES ('LOC-WIDGET','Widget','Misc',100,1000,0,18)").run();
   // Multi-location client cM (EGL default + Bagmane); single-location client is seeded by the server default.
@@ -158,6 +161,37 @@ describe("multisite_r1 kill switch (R1)", () => {
     expect(res.status).toBe(200);                       // not 409 — the block is skipped
     const o = await db().prepare("SELECT location_id FROM orders WHERE id=?").bind(r.id).first() as any;
     expect(o.location_id).toBe("locEGL");               // unchanged — flag off
+  });
+});
+
+// Multi-Site R2 (H1): per-site access. The assignment API + the order site-change gate,
+// behind multisite_r2 (default off). cli is a client_admin for cM.
+describe("per-site access (R2)", () => {
+  async function r2(on: boolean) { await db().prepare("CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT, updated_by TEXT)").run(); await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('multisite_r2',?)").bind(on ? "1" : "0").run(); }
+
+  it("assigns sites to a user (dropping sites of another client) and reads them back", async () => {
+    const r = await (await put("/api/users/u-cli/sites", { site_ids: ["locEGL", "locBAG", "locELSEWHERE"] }, opsTok)).json() as any;
+    expect(new Set(r.site_ids)).toEqual(new Set(["locEGL", "locBAG"])); // locELSEWHERE (not cM's) dropped
+    const g = await (await get("/api/users/u-cli/sites", opsTok)).json() as any;
+    expect(new Set(g.site_ids)).toEqual(new Set(["locEGL", "locBAG"]));
+  });
+
+  it("with R2 off, a client user may move a draft to any of the client's sites", async () => {
+    await r2(false);
+    await put("/api/users/u-cli/sites", { site_ids: ["locEGL"] }, opsTok); // only EGL assigned
+    const o = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL", save_as_draft: true }, cliTok)).json() as any;
+    expect((await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, cliTok)).status).toBe(200); // not restricted
+  });
+
+  it("with R2 on, a client user is limited to assigned sites; ops is unrestricted", async () => {
+    await r2(true);
+    await put("/api/users/u-cli/sites", { site_ids: ["locEGL"] }, opsTok);
+    const o = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL", save_as_draft: true }, cliTok)).json() as any;
+    const blocked = await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, cliTok);
+    expect(blocked.status).toBe(403);
+    expect((await blocked.json() as any).code).toBe("SITE_NOT_IN_SCOPE");
+    // ops (internal, unrestricted) can still move it
+    expect((await patch(`/api/orders/${o.id}`, { location_id: "locBAG" }, opsTok)).status).toBe(200);
   });
 });
 
