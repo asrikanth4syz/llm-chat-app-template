@@ -4003,13 +4003,25 @@ async function handleGroupingFlag(request: Request, env: Env): Promise<Response>
   const denied = requireUser(user); if (denied) return denied;
   if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
   if (request.method === "PUT") {
-    const body = await request.json().catch(() => ({})) as { enabled?: boolean };
-    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
-    if (body.enabled === false) { const su = await requireStepUp(env, user!); if (su) return su; }
-    await setConfig(env, "multisite_grouping", body.enabled ? "1" : "0", user!.sub);
-    await audit(env, user, "UPDATE", "feature_flag", "multisite_grouping", undefined, body.enabled ? "on" : "off");
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean; allow_self_approve?: boolean };
+    // The grouping on/off flag.
+    if (typeof body.enabled === "boolean") {
+      if (body.enabled === false) { const su = await requireStepUp(env, user!); if (su) return su; }
+      await setConfig(env, "multisite_grouping", body.enabled ? "1" : "0", user!.sub);
+      await audit(env, user, "UPDATE", "feature_flag", "multisite_grouping", undefined, body.enabled ? "on" : "off");
+    }
+    // The single-admin override. Turning it ON weakens segregation of duties, so that
+    // direction needs a step-up; it is always audited.
+    if (typeof body.allow_self_approve === "boolean") {
+      if (body.allow_self_approve === true) { const su = await requireStepUp(env, user!); if (su) return su; }
+      await setConfig(env, "grouping_allow_self_approve", body.allow_self_approve ? "1" : "0", user!.sub);
+      await audit(env, user, "UPDATE", "feature_flag", "grouping_allow_self_approve", undefined, body.allow_self_approve ? "on (single-admin)" : "off");
+    }
+    if (typeof body.enabled !== "boolean" && typeof body.allow_self_approve !== "boolean") {
+      return json({ error: "enabled and/or allow_self_approve (boolean) is required" }, 400);
+    }
   }
-  return json({ enabled: await multisiteGroupingOn(env) });
+  return json({ enabled: await multisiteGroupingOn(env), allow_self_approve: (await getConfig(env, "grouping_allow_self_approve", "")) === "1" });
 }
 
 // GET /api/admin/audit-verify — recompute the privileged-action hash chain (L1) and report
@@ -4267,9 +4279,11 @@ async function handleGroupingApprove(request: Request, env: Env, gid: string): P
   const group = await env.DB.prepare("SELECT id, state, prepared_by FROM client_groups WHERE id=?").bind(gid).first() as { id?: string; state?: string; prepared_by?: string } | null;
   if (!group?.id) return json({ error: "Group not found" }, 404);
   if (!groupingStateCanTransition(group.state, "approved")) return json({ error: `A ${group.state} group cannot be approved.`, code: "E_BAD_STATE" }, 409);
-  if (!canApproveGrouping(group.prepared_by, user!.sub)) return json({ error: "The person who prepared a grouping cannot approve it — a second super admin must.", code: "E_SAME_APPROVER" }, 409);
+  const allowSelf = (await getConfig(env, "grouping_allow_self_approve", "")) === "1";
+  if (!canApproveGrouping(group.prepared_by, user!.sub, allowSelf)) return json({ error: "The person who prepared a grouping cannot approve it — a second super admin must. (A super admin can enable single-admin approval under Group Records settings.)", code: "E_SAME_APPROVER" }, 409);
+  const selfApproved = String(group.prepared_by || "") === user!.sub;
   await env.DB.prepare("UPDATE client_groups SET state='approved', approved_by=?, approved_at=datetime('now') WHERE id=?").bind(user!.sub, gid).run();
-  await audit(env, user, "GROUPING_APPROVE", "client_group", gid, "proposed", "approved");
+  await audit(env, user, "GROUPING_APPROVE", "client_group", gid, "proposed", selfApproved ? "approved:self (single-admin override)" : "approved");
   return json({ id: gid, state: "approved" });
 }
 
@@ -14352,9 +14366,13 @@ export function multisiteGroupingEnabled(flag: string | null | undefined): boole
 }
 
 // Maker ≠ checker (PRD §13): the super-admin who prepared a grouping can never approve it.
-export function canApproveGrouping(preparedBy: string | null | undefined, approverId: string | null | undefined): boolean {
+// `allowSelf` is the single-admin override (grouping_allow_self_approve): when a deployment
+// runs with one super admin, it permits the preparer to approve their own grouping. It is
+// default-off and audited distinctly, because it drops the two-person segregation of duties.
+export function canApproveGrouping(preparedBy: string | null | undefined, approverId: string | null | undefined, allowSelf = false): boolean {
   const p = String(preparedBy ?? ""), a = String(approverId ?? "");
-  return !!a && a !== p;
+  if (!a) return false;
+  return allowSelf ? true : a !== p;
 }
 
 // The grouping state machine. Linear and one-way except undo, which only an executed group

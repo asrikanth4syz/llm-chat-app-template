@@ -108,6 +108,11 @@ describe("canApproveGrouping (maker ≠ checker)", () => {
     expect(canApproveGrouping("u1", "")).toBe(false);
     expect(canApproveGrouping("u1", null)).toBe(false);
   });
+  it("single-admin override lets the preparer approve, but still never a blank approver", () => {
+    expect(canApproveGrouping("u1", "u1", true)).toBe(true);   // self-approve allowed when override on
+    expect(canApproveGrouping("u1", "u2", true)).toBe(true);
+    expect(canApproveGrouping("u1", "", true)).toBe(false);    // no identity → still rejected
+  });
 });
 
 describe("groupingStateCanTransition", () => {

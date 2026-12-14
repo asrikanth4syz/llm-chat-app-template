@@ -122,6 +122,30 @@ describe("R1b grouping — list is resilient to a missing table (cold-start regr
   });
 });
 
+describe("R1b grouping — single-admin self-approval override", () => {
+  async function setSelf(on: boolean) { await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('grouping_allow_self_approve',?)").bind(on ? "1" : "0").run(); }
+  it("blocks self-approval by default, allows it once the override is on", async () => {
+    await setFlag(true);
+    await setSelf(false);
+    const prop = await (await post("/api/admin/grouping", { legal_group_name: "Solo Group", members: [{ client_id: "cg-l1" }, { client_id: "cg-l2" }] }, saTok)).json() as any;
+    const gid = prop.id;
+    // Same admin cannot approve while the override is off.
+    const blocked = await post(`/api/admin/grouping/${gid}/approve`, {}, saTok);
+    expect(blocked.status).toBe(409);
+    expect((await blocked.json() as any).code).toBe("E_SAME_APPROVER");
+    // Turn the override on → the preparer may now approve their own grouping.
+    await setSelf(true);
+    expect((await post(`/api/admin/grouping/${gid}/approve`, {}, saTok)).status).toBe(200);
+    const g = await (await get(`/api/admin/grouping/${gid}`, saTok)).json() as any;
+    expect(g.group.state).toBe("approved");
+  });
+  it("the flag endpoint reports and flips allow_self_approve", async () => {
+    await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('grouping_allow_self_approve','0')").run();
+    const put = await (await SELF.fetch(`${BASE}/api/admin/grouping-flag`, { method: "PUT", headers: hdr(saTok), body: JSON.stringify({ allow_self_approve: true }) }).then(r => r.json())) as any;
+    expect(put.allow_self_approve).toBe(true);
+  });
+});
+
 describe("R1b grouping — propose → approve → execute → undo (maker-checker)", () => {
   // One test: per-test storage isolation rolls back writes between `it`s, so the whole
   // lifecycle (flag, the created group, the links) must live in a single test.

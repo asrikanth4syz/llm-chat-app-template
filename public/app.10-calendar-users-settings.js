@@ -1462,6 +1462,7 @@ async function renderGroupingTab(el) {
     api('/admin/grouping').catch(() => null),
   ]);
   const on = !!(flag && flag.enabled);
+  const selfOk = !!(flag && flag.allow_self_approve);
   const groups = (list && list.groups) || [];
   const stateBadge = (s) => {
     const m = { proposed:'badge-warning', approved:'badge-info', executed:'badge-success', undone:'badge-muted' };
@@ -1485,6 +1486,15 @@ async function renderGroupingTab(el) {
           : `<button class="btn btn-primary" ${dataAct('grpFlag','on')}>Turn grouping on</button>`}
         <span style="font-size:.78rem;color:var(--text-muted)">Every step is audited and needs a password re-confirm when Admin MFA is on.</span>
       </div>
+      ${on ? `<div style="display:flex;gap:10px;align-items:flex-start;padding:12px;background:${selfOk?'rgba(220,38,38,.06)':'var(--bg)'};border:1px solid ${selfOk?'#fca5a5':'var(--border)'};border-radius:10px">
+        <div style="flex:1;font-size:.82rem;line-height:1.5">
+          <div style="font-weight:600">Single-admin approval ${selfOk ? '<span class="badge badge-warning">On</span>' : '<span class="badge badge-muted">Off</span>'}</div>
+          <div style="color:var(--text-muted)">Normally a <b>different</b> super admin must approve a grouping than the one who proposed it. If you run with only one super-admin account, turn this on to let the same person approve. ${selfOk ? '<b style="color:var(--danger)">This drops the two-person control — every self-approval is audited.</b>' : ''}</div>
+        </div>
+        ${selfOk
+          ? `<button class="btn btn-secondary btn-sm" ${dataAct('grpSelfApprove','off')}>Turn off</button>`
+          : `<button class="btn btn-secondary btn-sm" ${dataAct('grpSelfApprove','on')}>Allow single-admin</button>`}
+      </div>` : ''}
       ${groups.length ? `<div style="border-top:1px solid var(--border);padding-top:14px">
         <div style="font-weight:600;font-size:.86rem;margin-bottom:8px">Organisations</div>
         <div style="display:grid;gap:6px">
@@ -1510,6 +1520,14 @@ async function grpFlag(dir) {
   const res = await api('/admin/grouping-flag', { method:'PUT', body: JSON.stringify({ enabled: enable }) }).catch(() => null);
   if (res && !res.error) { showToast(res.enabled ? 'Grouping is on' : 'Grouping turned off', res.enabled ? 'success' : 'info'); renderGroupingTab(document.getElementById('settings-content')); }
   else showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+async function grpSelfApprove(dir) {
+  const on = dir === 'on';
+  if (on && !confirm('Allow the SAME super admin to approve their own grouping?\n\nThis removes the two-person control that normally requires a different super admin to approve. Every self-approval is audited. Use only if you operate with a single super-admin account.')) return;
+  const res = await api('/admin/grouping-flag', { method:'PUT', body: JSON.stringify({ allow_self_approve: on }) }).catch(() => null);
+  if (res && !res.error) { showToast(on ? 'Single-admin approval is on' : 'Single-admin approval turned off', on ? 'info' : 'success'); renderGroupingTab(document.getElementById('settings-content')); }
+  else showToast((res && res.error) || 'Could not change the setting', 'error');
 }
 
 // Step 1 — pick a seed record; we then suggest its siblings.
@@ -1599,8 +1617,12 @@ async function grpPropose() {
 
 // Open an existing group — show members + reconciliation and the maker-checker actions.
 async function grpOpen(gid) {
-  const r = await api('/admin/grouping/' + encodeURIComponent(gid)).catch(() => null);
+  const [r, flag] = await Promise.all([
+    api('/admin/grouping/' + encodeURIComponent(gid)).catch(() => null),
+    api('/admin/grouping-flag').catch(() => null),
+  ]);
   if (!r || r.error) { showToast((r && r.error) || 'Could not open the group', 'error'); return; }
+  const selfOk = !!(flag && flag.allow_self_approve);
   const g = r.group || {}, members = r.members || [];
   const recon = g.reconciliation;
   const reconLine = g.state === 'executed'
@@ -1613,12 +1635,13 @@ async function grpOpen(gid) {
       <td style="padding:4px 6px;font-size:.74rem;color:var(--text-muted)">${h(m.billing_entity_key || '')}</td>
     </tr>`).join('');
   const me = APP.user?.id;
-  const canApprove = g.state === 'proposed' && g.prepared_by !== me;
+  const isPreparer = g.prepared_by === me;
+  const canApprove = g.state === 'proposed' && (!isPreparer || selfOk);
   const actions = [];
   if (g.state === 'proposed') {
     actions.push(canApprove
-      ? `<button class="btn btn-primary" ${dataAct('grpAct', gid, 'approve')}>Approve (as second super admin)</button>`
-      : `<span style="font-size:.78rem;color:var(--text-muted)">You prepared this — a different super admin must approve it.</span>`);
+      ? `<button class="btn btn-primary" ${dataAct('grpAct', gid, 'approve')}>Approve${isPreparer ? ' (single-admin)' : ' (as second super admin)'}</button>`
+      : `<span style="font-size:.78rem;color:var(--text-muted)">You prepared this — a different super admin must approve it, or enable single-admin approval in Group Records settings.</span>`);
   } else if (g.state === 'approved') {
     actions.push(`<button class="btn btn-primary" ${dataAct('grpAct', gid, 'execute')}>Execute grouping</button>`);
   } else if (g.state === 'executed') {
