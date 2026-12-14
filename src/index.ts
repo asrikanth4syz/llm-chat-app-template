@@ -3996,6 +3996,22 @@ async function handleMfaFlag(request: Request, env: Env): Promise<Response> {
   return json({ enabled: await mfaEnforced(env) });
 }
 
+// GET/PUT /api/admin/grouping-flag — read or flip the R1b grouping-wizard flag (super admin,
+// default off). Turning it OFF is sensitive once on, so that needs a recent step-up.
+async function handleGroupingFlag(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean };
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    if (body.enabled === false) { const su = await requireStepUp(env, user!); if (su) return su; }
+    await setConfig(env, "multisite_grouping", body.enabled ? "1" : "0", user!.sub);
+    await audit(env, user, "UPDATE", "feature_flag", "multisite_grouping", undefined, body.enabled ? "on" : "off");
+  }
+  return json({ enabled: await multisiteGroupingOn(env) });
+}
+
 // GET /api/admin/audit-verify — recompute the privileged-action hash chain (L1) and report
 // any row whose content was altered (self-hash mismatch) or whose predecessor is missing
 // (a deletion). Super admin only.
@@ -8177,6 +8193,7 @@ export default {
       if (path==="/api/quotes/calc"            && method==="POST") return handleQuoteCalc(request,env);
       if (path==="/api/admin/multisite"        && (method==="GET"||method==="PUT")) return handleMultisiteFlag(request,env);
       if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
+      if (path==="/api/admin/grouping-flag"    && (method==="GET"||method==="PUT")) return handleGroupingFlag(request,env);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);

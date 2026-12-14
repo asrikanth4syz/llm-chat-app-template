@@ -886,6 +886,7 @@ const SETTINGS_NAV = [
   { id:'zones',         icon:'📍', label:'Location Zones',    desc:'Delivery / client zones' },
   { id:'branding',      icon:'🏢', label:'Company Profile',    desc:'Legal identity & letterhead', superOnly:true },
   { id:'multisite',     icon:'📍', label:'Multi-Site',        desc:'Site model kill switch', superOnly:true },
+  { id:'grouping',      icon:'🔗', label:'Group Records',     desc:'Consolidate client records into one org', superOnly:true },
   { id:'mfa',           icon:'🔒', label:'Admin MFA',         desc:'Mandatory 2-step for admins', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
@@ -1386,6 +1387,10 @@ async function settingsTab(tab, btn) {
     await renderMultisiteTab(el);
   }
 
+  else if (tab === 'grouping') {
+    await renderGroupingTab(el);
+  }
+
   else if (tab === 'mfa') {
     await renderMfaTab(el);
   }
@@ -1439,6 +1444,204 @@ async function toggleMultisite(dir) {
     showToast(res.enabled ? 'Multi-Site is on' : 'Multi-Site turned off', res.enabled ? 'success' : 'info');
     renderMultisiteTab(document.getElementById('settings-content'));
   } else showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+// ── R1b grouping wizard (super-admin) ─────────────────────────────────────
+// Consolidate separate client records (ServiceNow-FW, -PV, …) into one organisation,
+// linking each record as a site. "Link, never merge" — no orders/DCs/invoices change.
+// Maker-checker: one super admin proposes, a different one approves, then execute. Undo
+// is available until the first new order under the group. All gated by multisite_grouping.
+async function renderGroupingTab(el) {
+  if (APP.user?.role !== 'super_admin') {
+    el.innerHTML = `<div class="alert alert-warning">Record grouping is restricted to super admins.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div></div>`;
+  const [flag, list] = await Promise.all([
+    api('/admin/grouping-flag').catch(() => null),
+    api('/admin/grouping').catch(() => null),
+  ]);
+  const on = !!(flag && flag.enabled);
+  const groups = (list && list.groups) || [];
+  const stateBadge = (s) => {
+    const m = { proposed:'badge-warning', approved:'badge-info', executed:'badge-success', undone:'badge-muted' };
+    return `<span class="badge ${m[s] || 'badge-muted'}">${h(s)}</span>`;
+  };
+  el.innerHTML = `<div class="card">
+    <div class="card-header"><span>Group client records into an organisation</span>
+      ${on ? `<span class="badge badge-success">On</span>` : `<span class="badge badge-warning">Off</span>`}
+    </div>
+    <div class="card-body" style="display:grid;gap:16px;padding:20px">
+      <div style="font-size:.88rem;line-height:1.55;color:var(--text)">
+        Turn several existing client records (for example <b>ServiceNow … - FW</b>, <b>- PV</b>, <b>- MoveWorks</b>) into one
+        organisation with a site per record. Every record keeps its own orders, DCs, invoices and Zoho mapping — nothing is
+        merged or re-numbered. A second super admin must approve before it takes effect, and it can be undone until the first
+        new order is placed under the organisation.
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        ${on
+          ? `<button class="btn btn-primary" ${dataAct('grpStart')}>➕ New grouping</button>
+             <button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('grpFlag','off')}>Turn off</button>`
+          : `<button class="btn btn-primary" ${dataAct('grpFlag','on')}>Turn grouping on</button>`}
+        <span style="font-size:.78rem;color:var(--text-muted)">Every step is audited and needs a password re-confirm when Admin MFA is on.</span>
+      </div>
+      ${groups.length ? `<div style="border-top:1px solid var(--border);padding-top:14px">
+        <div style="font-weight:600;font-size:.86rem;margin-bottom:8px">Organisations</div>
+        <div style="display:grid;gap:6px">
+          ${groups.map(g => `<div style="display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px">
+            <div style="min-width:0">
+              <div style="font-weight:600;font-size:.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h(g.display_name || g.legal_group_name)}</div>
+              <div style="font-size:.72rem;color:var(--text-muted)">${h(g.legal_group_name)}${g.code ? ' · ' + h(g.code) : ''}</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-shrink:0">
+              ${stateBadge(g.state)}
+              <button class="btn btn-secondary btn-sm" ${dataAct('grpOpen', g.id)} style="font-size:.74rem;padding:3px 8px">Open</button>
+            </div>
+          </div>`).join('')}
+        </div>
+      </div>` : `<div style="font-size:.8rem;color:var(--text-muted)">No organisations yet.</div>`}
+    </div>
+  </div>`;
+}
+
+async function grpFlag(dir) {
+  const enable = dir === 'on';
+  if (!enable && !confirm('Turn record grouping OFF? Pending wizards will be blocked until it is turned back on.')) return;
+  const res = await api('/admin/grouping-flag', { method:'PUT', body: JSON.stringify({ enabled: enable }) }).catch(() => null);
+  if (res && !res.error) { showToast(res.enabled ? 'Grouping is on' : 'Grouping turned off', res.enabled ? 'success' : 'info'); renderGroupingTab(document.getElementById('settings-content')); }
+  else showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+// Step 1 — pick a seed record; we then suggest its siblings.
+async function grpStart() {
+  const clients = (await api('/clients').catch(() => [])) || [];
+  const opts = clients.filter(c => c.active !== false && c.active !== 0)
+    .map(c => `<option value="${h(c.id)}">${h(c.display_name || c.name || c.id)}</option>`).join('');
+  openModal('New grouping — pick a starting record',
+    `<div class="form-group"><label>Start from this client record</label>
+       <select id="grp-seed" style="width:100%">${opts}</select>
+       <div style="font-size:.76rem;color:var(--text-muted);margin-top:6px">We'll suggest other records that look like the same organisation (shared PAN, email domain, Zoho customer or legal-name stem). You choose which to include.</div>
+     </div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     <button class="btn btn-primary" ${dataAct('grpFindCandidates')}>Find matches →</button>`);
+}
+
+// Step 2 — show the seed + suggested candidates (pre-ticked), let the user adjust the set.
+async function grpFindCandidates() {
+  const seed = document.getElementById('grp-seed')?.value;
+  if (!seed) return;
+  const r = await api('/admin/grouping/candidates?seed=' + encodeURIComponent(seed)).catch(() => null);
+  if (!r || r.error) { showToast((r && r.error) || 'Could not load matches', 'error'); return; }
+  APP._grp = { seed: r.seed };
+  const sigLabel = { pan:'same PAN', email_domain:'same email domain', zoho_customer:'same Zoho customer', legal_name_stem:'same name' };
+  const rows = (r.candidates || []).map(c => `<label style="display:flex;gap:9px;align-items:flex-start;padding:8px;border:1px solid var(--border);border-radius:8px">
+      <input type="checkbox" class="grp-cand" value="${h(c.id)}" checked style="margin-top:3px">
+      <div style="min-width:0">
+        <div style="font-weight:600;font-size:.86rem">${h(c.legal_name || c.name || c.id)}</div>
+        <div style="font-size:.72rem;color:var(--text-muted)">${(c.signals || []).map(s => sigLabel[s] || s).join(' · ')}</div>
+      </div></label>`).join('');
+  openModal('New grouping — choose the records',
+    `<div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">Organisation will start from
+       <b>${h(r.seed.legal_name || r.seed.name)}</b>${r.seed.pan ? ` (PAN ${h(r.seed.pan)})` : ''}. Tick the records to include:</div>
+     <div style="display:grid;gap:7px;max-height:300px;overflow:auto">
+       ${rows || '<div style="font-size:.82rem;color:var(--text-muted)">No similar records found. You can still group manually by picking a different starting record.</div>'}
+     </div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     <button class="btn btn-primary" ${dataAct('grpPreviewImpact')}>Preview impact →</button>`);
+}
+
+// Step 3 — read-only impact preview + org details + per-site names, then propose.
+async function grpPreviewImpact() {
+  const seedId = APP._grp?.seed?.id;
+  const picked = [...document.querySelectorAll('.grp-cand:checked')].map(c => c.value);
+  const ids = [...new Set([seedId, ...picked].filter(Boolean))];
+  if (ids.length < 2) { showToast('Pick at least one more record to group with the starting record', 'error'); return; }
+  const r = await api('/admin/grouping/impact', { method:'POST', body: JSON.stringify({ client_ids: ids }) }).catch(() => null);
+  if (!r || r.error) { showToast((r && r.error) || 'Could not preview impact', 'error'); return; }
+  APP._grp.records = r.records;
+  const flagLabel = { MULTIPLE_PANS:'⚠ Records have different PANs (different legal entities)', MISSING_OR_INVALID_GSTIN:'⚠ A record has no valid GSTIN', SEPARATE_BILLING_PROPOSED:'Separate billing entities (distinct GSTIN/Zoho)', CENTRAL_BILLING_PROPOSED:'One central billing entity' };
+  const flags = (r.flags || []).map(f => `<div style="font-size:.76rem;color:${f.startsWith('MULTIPLE')||f.startsWith('MISSING')?'var(--danger)':'var(--text-muted)'}">${h(flagLabel[f] || f)}</div>`).join('');
+  const siteRows = r.records.map(rec => `<tr>
+      <td style="padding:5px 6px">${h(rec.legal_name || rec.name || rec.client_id)}</td>
+      <td style="padding:5px 6px"><input type="text" class="grp-site-name" data-cid="${h(rec.client_id)}" value="${h(rec.name || '')}" style="width:150px;padding:3px 6px;font-size:.8rem"></td>
+      <td style="padding:5px 6px;text-align:center">${rec.users}</td>
+      <td style="padding:5px 6px;text-align:center">${rec.open_orders}</td>
+      <td style="padding:5px 6px;text-align:center">${rec.total_orders}</td>
+      <td style="padding:5px 6px;font-size:.74rem;color:var(--text-muted)">${h(rec.pan || '—')}</td>
+    </tr>`).join('');
+  openModal('New grouping — review & name the organisation',
+    `<div class="form-group"><label>Organisation legal name</label><input type="text" id="grp-legal" value="${h(APP._grp.seed.legal_name || APP._grp.seed.name || '')}"></div>
+     <div class="form-group" style="display:flex;gap:10px">
+       <div style="flex:1"><label>Display name</label><input type="text" id="grp-disp" value=""></div>
+       <div style="width:120px"><label>Code</label><input type="text" id="grp-code" maxlength="16" value=""></div>
+     </div>
+     ${flags ? `<div style="display:grid;gap:3px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;margin-bottom:10px">${flags}</div>` : ''}
+     <div style="font-size:.8rem;font-weight:600;margin-bottom:4px">Sites (one per record) — counts shown must not change after grouping</div>
+     <div style="overflow:auto;max-height:260px"><table style="width:100%;border-collapse:collapse;font-size:.82rem">
+       <thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem">
+         <th style="padding:5px 6px">Record</th><th style="padding:5px 6px">Site name</th><th style="padding:5px 6px">Users</th><th style="padding:5px 6px">Open</th><th style="padding:5px 6px">Total</th><th style="padding:5px 6px">PAN</th></tr></thead>
+       <tbody>${siteRows}</tbody></table></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     <button class="btn btn-primary" ${dataAct('grpPropose')}>Propose grouping</button>`);
+}
+
+async function grpPropose() {
+  const legal = document.getElementById('grp-legal')?.value?.trim();
+  if (!legal) { showToast('An organisation legal name is required', 'error'); return; }
+  const members = [...document.querySelectorAll('.grp-site-name')].map(i => ({ client_id: i.getAttribute('data-cid'), site_name: i.value.trim() }));
+  const body = { legal_group_name: legal, display_name: document.getElementById('grp-disp')?.value?.trim() || legal, code: document.getElementById('grp-code')?.value?.trim(), members };
+  const r = await api('/admin/grouping', { method:'POST', body: JSON.stringify(body) }).catch(() => null);
+  if (!r || r.error) { showToast((r && r.error) || 'Could not propose the grouping', 'error'); return; }
+  closeModal();
+  showToast('Grouping proposed — a different super admin must now approve it', 'success');
+  renderGroupingTab(document.getElementById('settings-content'));
+}
+
+// Open an existing group — show members + reconciliation and the maker-checker actions.
+async function grpOpen(gid) {
+  const r = await api('/admin/grouping/' + encodeURIComponent(gid)).catch(() => null);
+  if (!r || r.error) { showToast((r && r.error) || 'Could not open the group', 'error'); return; }
+  const g = r.group || {}, members = r.members || [];
+  const recon = g.reconciliation;
+  const reconLine = g.state === 'executed'
+    ? (recon && recon.matched ? `<div style="color:var(--success);font-size:.8rem">✓ Reconciled — every record's counts are unchanged</div>`
+       : `<div style="color:var(--danger);font-size:.8rem">⚠ Reconciliation mismatch — review before relying on this group</div>`)
+    : '';
+  const memRows = members.map(m => `<tr>
+      <td style="padding:4px 6px">${h(m.site_name || m.client_id)}</td>
+      <td style="padding:4px 6px">${h(m.site_code || '—')}</td>
+      <td style="padding:4px 6px;font-size:.74rem;color:var(--text-muted)">${h(m.billing_entity_key || '')}</td>
+    </tr>`).join('');
+  const me = APP.user?.id;
+  const canApprove = g.state === 'proposed' && g.prepared_by !== me;
+  const actions = [];
+  if (g.state === 'proposed') {
+    actions.push(canApprove
+      ? `<button class="btn btn-primary" ${dataAct('grpAct', gid, 'approve')}>Approve (as second super admin)</button>`
+      : `<span style="font-size:.78rem;color:var(--text-muted)">You prepared this — a different super admin must approve it.</span>`);
+  } else if (g.state === 'approved') {
+    actions.push(`<button class="btn btn-primary" ${dataAct('grpAct', gid, 'execute')}>Execute grouping</button>`);
+  } else if (g.state === 'executed') {
+    actions.push(`<button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('grpAct', gid, 'undo')}>Undo</button>`);
+  }
+  openModal(`Organisation — ${h(g.display_name || g.legal_group_name || '')}`,
+    `<div style="font-size:.8rem;color:var(--text-muted);margin-bottom:8px">State: <b>${h(g.state)}</b>${g.prepared_by ? ` · prepared by ${h(g.prepared_by)}` : ''}${g.approved_by ? ` · approved by ${h(g.approved_by)}` : ''}</div>
+     ${reconLine}
+     <div style="overflow:auto;max-height:260px;margin-top:8px"><table style="width:100%;border-collapse:collapse;font-size:.82rem">
+       <thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:4px 6px">Site</th><th style="padding:4px 6px">Code</th><th style="padding:4px 6px">Billing key</th></tr></thead>
+       <tbody>${memRows}</tbody></table></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>${actions.join('')}`);
+}
+
+async function grpAct(gid, action) {
+  const labels = { approve:'approve', execute:'execute', undo:'undo' };
+  if (action === 'undo' && !confirm('Undo this grouping and restore the standalone records? Allowed only until the first new order under the organisation.')) return;
+  const r = await api(`/admin/grouping/${encodeURIComponent(gid)}/${action}`, { method:'POST', body: JSON.stringify({}) }).catch(() => null);
+  if (!r || r.error) { showToast((r && r.error) || `Could not ${labels[action]} the grouping`, 'error'); return; }
+  closeModal();
+  const msg = action === 'approve' ? 'Approved — you can now execute it' : action === 'execute' ? (r.reconciliation && r.reconciliation.matched ? 'Grouped and reconciled' : 'Grouped — review reconciliation') : 'Grouping undone';
+  showToast(msg, action === 'undo' ? 'info' : 'success');
+  renderGroupingTab(document.getElementById('settings-content'));
 }
 
 // ── Admin MFA enforcement (super-admin) ───────────────────────────────────

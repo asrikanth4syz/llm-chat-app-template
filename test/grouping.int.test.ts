@@ -103,6 +103,16 @@ describe("R1b grouping — impact preview (read-only)", () => {
   });
 });
 
+describe("R1b grouping — flag endpoint", () => {
+  it("GET reports the flag; PUT flips it; client role is forbidden", async () => {
+    expect((await get("/api/admin/grouping-flag", cliTok)).status).toBe(403);
+    await db().prepare("CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT, updated_by TEXT)").run();
+    expect((await (await get("/api/admin/grouping-flag", saTok)).json() as any)).toHaveProperty("enabled");
+    const put = await (await SELF.fetch(`${BASE}/api/admin/grouping-flag`, { method: "PUT", headers: hdr(saTok), body: JSON.stringify({ enabled: true }) }).then(r => r.json())) as any;
+    expect(put.enabled).toBe(true);
+  });
+});
+
 describe("R1b grouping — propose → approve → execute → undo (maker-checker)", () => {
   // One test: per-test storage isolation rolls back writes between `it`s, so the whole
   // lifecycle (flag, the created group, the links) must live in a single test.
