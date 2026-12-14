@@ -113,6 +113,15 @@ describe("R1b grouping — flag endpoint", () => {
   });
 });
 
+describe("R1b grouping — list is resilient to a missing table (cold-start regression)", () => {
+  it("returns 200 with an empty list rather than 500 when client_groups is absent", async () => {
+    await db().prepare("DROP TABLE IF EXISTS client_groups").run();
+    const r = await get("/api/admin/grouping", saTok);
+    expect(r.status).toBe(200);
+    expect(Array.isArray((await r.json() as any).groups)).toBe(true);
+  });
+});
+
 describe("R1b grouping — propose → approve → execute → undo (maker-checker)", () => {
   // One test: per-test storage isolation rolls back writes between `it`s, so the whole
   // lifecycle (flag, the created group, the links) must live in a single test.

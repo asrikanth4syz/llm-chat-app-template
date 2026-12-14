@@ -4066,6 +4066,7 @@ async function handleGroupingCandidates(request: Request, env: Env, url: URL): P
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  await ensureGroupingSchema(env);
   const seedId = url.searchParams.get("seed") || "";
   if (!seedId) return json({ error: "seed (a client id) is required" }, 400);
   const seed = await env.DB.prepare(
@@ -4099,6 +4100,7 @@ async function handleGroupingImpact(request: Request, env: Env): Promise<Respons
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  await ensureGroupingSchema(env);
   const body = await request.json().catch(() => ({})) as { client_ids?: unknown };
   const ids = Array.isArray(body.client_ids) ? [...new Set(body.client_ids.map(String))].filter(Boolean) : [];
   if (ids.length < 2) return json({ error: "Select at least two client records to group.", code: "E_TOO_FEW" }, 400);
@@ -4156,6 +4158,18 @@ async function multisiteGroupingOn(env: Env): Promise<boolean> {
   return multisiteGroupingEnabled(await getConfig(env, "multisite_grouping", ""));
 }
 
+// Per-handler schema guard (same pattern as ensureSiteApproversSchema): make sure the group
+// tables + the clients.group_id link exist before any grouping query, so a cold isolate that
+// hasn't yet run the startup ensure block doesn't 500 on "no such table". Idempotent.
+let _groupingReady = false;
+async function ensureGroupingSchema(env: Env): Promise<void> {
+  if (_groupingReady) return;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS client_groups ( id TEXT PRIMARY KEY, legal_group_name TEXT NOT NULL, display_name TEXT, code TEXT, state TEXT NOT NULL DEFAULT 'proposed', prepared_by TEXT, prepared_at TEXT DEFAULT (datetime('now')), approved_by TEXT, approved_at TEXT, executed_at TEXT, undone_at TEXT, first_txn_after TEXT, reconciliation TEXT )").run().catch(() => {});
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS client_group_members ( group_id TEXT NOT NULL, client_id TEXT NOT NULL, site_name TEXT, site_code TEXT, delivery_address TEXT, billing_entity_key TEXT, before_snapshot TEXT, PRIMARY KEY (group_id, client_id) )").run().catch(() => {});
+  await env.DB.prepare("ALTER TABLE clients ADD COLUMN group_id TEXT").run().catch(() => {});
+  _groupingReady = true;
+}
+
 // The counted figures per record that reconciliation protects. Grouping must never change any
 // of them. Pure DB reads; reused at propose (before) and execute (after).
 async function groupingSnapshot(env: Env, clientIds: string[]): Promise<GroupingSnapshot> {
@@ -4179,6 +4193,7 @@ async function handleGroupingPropose(request: Request, env: Env): Promise<Respon
   if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
   if (!(await multisiteGroupingOn(env))) return json({ error: "The grouping wizard is turned off.", code: "E_FLAG_OFF" }, 403);
   const su = await requireStepUp(env, user!); if (su) return su;
+  await ensureGroupingSchema(env);
   const body = await request.json().catch(() => ({})) as { legal_group_name?: string; display_name?: string; code?: string; members?: Array<{ client_id?: string; site_name?: string; site_code?: string }> };
   const legal = String(body.legal_group_name || "").trim();
   if (!legal) return json({ error: "A legal group name is required.", code: "E_VALIDATION" }, 400);
@@ -4214,6 +4229,7 @@ async function handleGroupingPropose(request: Request, env: Env): Promise<Respon
 
 // Read a group with its members, snapshots and reconciliation (super-admin).
 async function readGroup(env: Env, gid: string): Promise<{ group: Record<string, unknown>; members: Array<Record<string, unknown>> } | null> {
+  await ensureGroupingSchema(env);
   const group = await env.DB.prepare("SELECT * FROM client_groups WHERE id=?").bind(gid).first() as Record<string, unknown> | null;
   if (!group) return null;
   const { results } = await env.DB.prepare("SELECT * FROM client_group_members WHERE group_id=?").bind(gid).all();
@@ -4224,7 +4240,8 @@ async function handleGroupingList(request: Request, env: Env): Promise<Response>
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
-  const { results } = await env.DB.prepare("SELECT id, legal_group_name, display_name, code, state, prepared_by, prepared_at, approved_by, approved_at, executed_at, undone_at FROM client_groups ORDER BY prepared_at DESC").all();
+  await ensureGroupingSchema(env);
+  const { results } = await env.DB.prepare("SELECT id, legal_group_name, display_name, code, state, prepared_by, prepared_at, approved_by, approved_at, executed_at, undone_at FROM client_groups ORDER BY prepared_at DESC").all().catch(() => ({ results: [] as unknown[] }));
   return json({ groups: results });
 }
 
@@ -4246,6 +4263,7 @@ async function handleGroupingApprove(request: Request, env: Env, gid: string): P
   if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
   if (!(await multisiteGroupingOn(env))) return json({ error: "The grouping wizard is turned off.", code: "E_FLAG_OFF" }, 403);
   const su = await requireStepUp(env, user!); if (su) return su;
+  await ensureGroupingSchema(env);
   const group = await env.DB.prepare("SELECT id, state, prepared_by FROM client_groups WHERE id=?").bind(gid).first() as { id?: string; state?: string; prepared_by?: string } | null;
   if (!group?.id) return json({ error: "Group not found" }, 404);
   if (!groupingStateCanTransition(group.state, "approved")) return json({ error: `A ${group.state} group cannot be approved.`, code: "E_BAD_STATE" }, 409);
@@ -4287,6 +4305,7 @@ async function handleGroupingUndo(request: Request, env: Env, gid: string): Prom
   if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
   if (!(await multisiteGroupingOn(env))) return json({ error: "The grouping wizard is turned off.", code: "E_FLAG_OFF" }, 403);
   const su = await requireStepUp(env, user!); if (su) return su;
+  await ensureGroupingSchema(env);
   const group = await env.DB.prepare("SELECT id, state, executed_at FROM client_groups WHERE id=?").bind(gid).first() as { id?: string; state?: string; executed_at?: string } | null;
   if (!group?.id) return json({ error: "Group not found" }, 404);
   if (!groupingStateCanTransition(group.state, "undone")) return json({ error: `A ${group.state} group cannot be undone.`, code: "E_BAD_STATE" }, 409);
