@@ -269,6 +269,38 @@ describe("per-site approvers (R2 Slice 2)", () => {
   });
 });
 
+// R3: all-sites overview + the site→users assignment inverse.
+describe("R3 all-sites overview and per-site user assignment", () => {
+  it("returns a per-site overview with metrics and org totals (internal admin only)", async () => {
+    expect((await get("/api/clients/cM/sites-overview", cliuTok)).status).toBe(403); // client user cannot
+    const r = await (await get("/api/clients/cM/sites-overview", opsTok)).json() as any;
+    expect(r.client.id).toBe("cM");
+    expect(Array.isArray(r.sites)).toBe(true);
+    const egl = r.sites.find((s: any) => s.id === "locEGL");
+    expect(egl).toBeTruthy();
+    for (const k of ["open_orders", "awaiting_approval", "total_orders", "spend_mtd", "users"]) expect(typeof egl[k]).toBe("number");
+    expect(typeof r.totals.spend_mtd).toBe("number");
+    expect(r.totals.sites).toBeGreaterThanOrEqual(2);
+  });
+
+  it("assigns users to a site (site→users inverse) and reads them back; only client members stick", async () => {
+    const putRes = await (await put("/api/sites/locEGL/users", { user_ids: ["u-cliu", "u-cli2"] }, opsTok)).json() as any;
+    // u-cli2 belongs to cOther, not cM → dropped; only the assignable cM user remains.
+    expect(putRes.assigned_user_ids).toContain("u-cliu");
+    expect(putRes.assigned_user_ids).not.toContain("u-cli2");
+    const g = await (await get("/api/sites/locEGL/users", opsTok)).json() as any;
+    expect(g.assigned_user_ids).toContain("u-cliu");
+    expect(Array.isArray(g.members)).toBe(true);     // the picker list of assignable members
+    // The overview now reflects the assigned user count.
+    const ov = await (await get("/api/clients/cM/sites-overview", opsTok)).json() as any;
+    expect(ov.sites.find((s: any) => s.id === "locEGL").users).toBeGreaterThanOrEqual(1);
+  });
+
+  it("the site→users endpoint is internal-admin only", async () => {
+    expect((await get("/api/sites/locEGL/users", cliuTok)).status).toBe(403);
+  });
+});
+
 describe("orders list exposes the client display name", () => {
   it("returns client_display_name alongside the legal client_name", async () => {
     await db().prepare("UPDATE clients SET display_name='ServiceNow' WHERE id='cM'").run();

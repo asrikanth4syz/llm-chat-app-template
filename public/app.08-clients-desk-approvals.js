@@ -238,21 +238,36 @@ async function confirmExecDelivery(dcId) {
 const _clSuper = () => APP.user?.role === 'super_admin';
 async function clientLocations(id) {
   openModal('Sites', `<div class="loading-state"><div class="spinner"></div><p>Loading sites…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
-  const d = await api('/clients/' + id + '/locations').catch(() => null);
+  const [d, ov] = await Promise.all([
+    api('/clients/' + id + '/locations').catch(() => null),
+    api('/clients/' + id + '/sites-overview').catch(() => null),
+  ]);
   if (!d || d.error) { openModal('Sites', `<div class="u-muted">${h((d && d.error) || 'Could not load sites.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
   APP._clLoc = { id, data: d };
+  // R3: per-site live metrics keyed by site id (open orders, awaiting approval, spend MTD, # users).
+  const ovBy = {}; (ov && ov.sites || []).forEach(s => { ovBy[s.id] = s; });
+  const money = (n) => '₹' + Math.round(Number(n || 0)).toLocaleString('en-IN');
   // R2 Slice 2: approver <select> options from the client's members (blank = none).
   const apOpts = (sel) => '<option value="">— none —</option>' + (d.members || []).map(m =>
     `<option value="${h(m.id)}" ${m.id === sel ? 'selected' : ''}>${h(m.name || m.id)}${m.role ? ' · ' + h((typeof ROLES !== 'undefined' && ROLES[m.role] && ROLES[m.role].label) || m.role) : ''}</option>`).join('');
-  const rows = (d.locations || []).map(l => `<tr>
+  const rows = (d.locations || []).map(l => { const m = ovBy[l.id] || {}; return `<tr>
     <td><input type="text" id="cl-nm-${l.id}" value="${h(l.display_name || '')}" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td><input type="text" id="cl-sc-${l.id}" value="${h(l.site_code || '')}" maxlength="12" placeholder="e.g. HYD" style="width:74px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;text-transform:uppercase"></td>
     <td><input type="text" id="cl-ct-${l.id}" value="${h(l.city || '')}" placeholder="City" style="width:110px;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td><input type="text" id="cl-ad-${l.id}" value="${h(l.shipping_address || '')}" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td><select id="cl-ap-${l.id}" style="min-width:140px;padding:6px 8px;border:1px solid var(--border);border-radius:6px">${apOpts(l.approver_user_id || '')}</select></td>
+    <td style="text-align:center;white-space:nowrap"><button class="btn btn-secondary btn-sm" ${dataAct('siteUsers', l.id, (l.display_name||''))} title="Assign which users may order to / see this site">${Number(m.users||0)} 👤</button></td>
     <td style="text-align:center"><input type="radio" name="cl-def" ${Number(l.is_default) === 1 ? 'checked' : ''} ${dataAct('clientLocDefault', id, l.id)}></td>
     <td><button class="btn btn-secondary btn-sm" ${dataAct('clientLocSave', id, l.id)}>Save</button></td>
-  </tr>`).join('');
+  </tr>`; }).join('');
+  const t = (ov && ov.totals) || {};
+  const overviewStrip = ov && !ov.error ? `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-bottom:12px">
+      <div style="padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px"><div style="font-size:.7rem;color:var(--text-muted)">Sites</div><div style="font-weight:800;font-size:1.1rem">${Number(t.sites||0)}</div></div>
+      <div style="padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px"><div style="font-size:.7rem;color:var(--text-muted)">Open orders</div><div style="font-weight:800;font-size:1.1rem">${Number(t.open_orders||0)}</div></div>
+      <div style="padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px"><div style="font-size:.7rem;color:var(--text-muted)">Awaiting approval</div><div style="font-weight:800;font-size:1.1rem">${Number(t.awaiting_approval||0)}</div></div>
+      <div style="padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px"><div style="font-size:.7rem;color:var(--text-muted)">Spend this month</div><div style="font-weight:800;font-size:1.1rem">${money(t.spend_mtd)}</div></div>
+    </div>` : '';
   const body = `
     <div style="background:var(--surface-2,#f5f8fb);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px">
       <div style="font-weight:800;color:var(--navy)">${h(d.name || d.account_label || '')}</div>
@@ -264,9 +279,11 @@ async function clientLocations(id) {
         ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id)}>✎ Rename (legal)</button>` : ''}
       </div>
     </div>
+    ${overviewStrip}
     <div style="overflow-x:auto"><table class="table" style="font-size:.84rem;margin:0">
-      <thead><tr><th>Site</th><th>Code</th><th>City</th><th>Shipping address</th><th>Approver</th><th style="text-align:center">Default</th><th></th></tr></thead>
+      <thead><tr><th>Site</th><th>Code</th><th>City</th><th>Shipping address</th><th>Approver</th><th style="text-align:center">Users</th><th style="text-align:center">Default</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div>
+    <div style="font-size:.72rem;color:var(--text-muted);margin-top:8px">Set each site's <b>Approver</b> in its row (then Save). Click a site's <b>Users</b> button to choose which client users may order to / see that site. These limits take effect when Multi-Site R2 is on.</div>
     <div style="border:1px dashed var(--border);border-radius:8px;padding:10px 12px;margin-top:12px">
       <div style="font-weight:700;font-size:.82rem;margin-bottom:6px">Add site</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -313,6 +330,34 @@ async function clientLocAdd(id) {
   if (!display_name.trim()) { showToast('Site name required', 'error'); return; }
   const r = await api('/clients/' + id + '/locations', { method: 'POST', body: JSON.stringify({ display_name, shipping_address, site_code, city }) }).catch(() => null);
   if (r && !r.error) { showToast('Site added'); clientLocations(id); } else showToast((r && r.error) || 'Add failed', 'error');
+}
+
+// R3: assign which client users may order to / see one site (the site→users inverse of the
+// per-user Site access list). Only client users and site admins are assignable; admins/
+// approvers always see all sites. Takes effect when Multi-Site R2 is on.
+async function siteUsers(siteId, siteName) {
+  const clientId = (APP._clLoc || {}).id;
+  openModal('Site users — ' + h(siteName || ''), `<div class="loading-state"><div class="spinner"></div><p>Loading users…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  const r = await api('/sites/' + siteId + '/users').catch(() => null);
+  if (!r || r.error) { openModal('Site users', `<div class="u-muted">${h((r && r.error) || 'Could not load users.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  const assigned = new Set(r.assigned_user_ids || []);
+  const members = r.members || [];
+  const list = members.length ? members.map(m => `<label style="display:flex;gap:9px;align-items:center;padding:7px 9px;border:1px solid var(--border);border-radius:8px;font-size:.86rem">
+      <input type="checkbox" class="su-pick" value="${h(m.id)}" ${assigned.has(m.id) ? 'checked' : ''}>
+      <span>${h(m.name || m.id)}<span style="color:var(--text-muted);font-size:.76rem"> · ${h(m.email || '')}${m.role ? ' · ' + h((typeof ROLES !== 'undefined' && ROLES[m.role] && ROLES[m.role].label) || m.role) : ''}</span></span>
+    </label>`).join('')
+    : `<div class="u-muted" style="font-size:.84rem">This client has no client-user or site-admin accounts to assign yet. Create them in Settings → Users (admins and approvers always see all sites).</div>`;
+  openModal('Site users — ' + h(siteName || ''),
+    `<div style="font-size:.78rem;color:var(--text-muted);margin-bottom:10px">Tick the client users who may order to / see this site. (Client Admins and Approvers always see every site.)</div>
+     <div style="display:grid;gap:7px;max-height:320px;overflow:auto">${list}</div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     ${members.length ? `<button class="btn btn-primary" ${dataAct('siteUsersSave', siteId, clientId)}>Save</button>` : ''}`);
+}
+async function siteUsersSave(siteId, clientId) {
+  const user_ids = [...document.querySelectorAll('.su-pick:checked')].map(c => c.value);
+  const r = await api('/sites/' + siteId + '/users', { method: 'PUT', body: JSON.stringify({ user_ids }) }).catch(() => null);
+  if (r && !r.error) { showToast('Site users updated'); if (clientId) clientLocations(clientId); else closeModal(); }
+  else showToast((r && r.error) || 'Save failed', 'error');
 }
 function clientRenameModal(id) {
   openModal('Rename client (legal name)', `

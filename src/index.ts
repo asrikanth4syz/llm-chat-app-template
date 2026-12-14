@@ -8387,6 +8387,7 @@ export default {
       if (path.match(/^\/api\/clients\/[^/]+\/budget$/) && method==="GET") return handleClientBudget(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/catalog$/) && method==="GET")    return handleGetClientCatalog(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/locations$/) && method==="GET")  return handleListClientLocations(request,env,path);
+      if (path.match(/^\/api\/clients\/[^/]+\/sites-overview$/) && method==="GET")  return handleSitesOverview(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/order-locations$/) && method==="GET") return handleOrderLocations(request,env,path);
       // Budget & PO (per client-location)
       if (path.match(/^\/api\/locations\/[^/]+\/budget$/)         && method==="GET")  return handleGetLocationBudget(request,env,path);
@@ -8466,6 +8467,7 @@ export default {
       if (path.match(/^\/api\/users\/[^/]+\/revoke-sessions$/) && method==="POST") return handleRevokeUserSessions(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+\/sites$/)           && (method==="GET"||method==="PUT")) return handleUserSites(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/approver$/)        && (method==="GET"||method==="PUT")) return handleSiteApprover(request,env,path);
+      if (path.match(/^\/api\/sites\/[^/]+\/users$/)           && (method==="GET"||method==="PUT")) return handleSiteUsers(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+$/)   && method==="PATCH") return handlePatchUser(request,env,path);
 
       // Profile (self)
@@ -14609,6 +14611,87 @@ async function handleUserSites(request: Request, env: Env, path: string): Promis
   }
   const { results } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(targetId).all();
   return json({ user_id: targetId, site_ids: (results as Array<{ site_id: string }>).map(r => String(r.site_id)) });
+}
+
+// GET /api/clients/:id/sites-overview — R3 all-sites overview. One row per active site of the
+// client with live counts (open orders, awaiting approval, total, spend this month), the number
+// of users assigned and the designated approver. This is the payoff that surfaces the multi-site
+// structure: a Client Admin (operated today by super/ops) sees every site at a glance and the
+// entry points to manage each one. Read-only; internal admins.
+async function handleSitesOverview(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env); await ensureSiteApproversSchema(env); await ensureUserSitesSchema(env);
+  const id = path.split("/").slice(-2)[0]; // /api/clients/:id/sites-overview
+  const client = await env.DB.prepare("SELECT id, name, display_name, legal_name FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!client) return json({ error: "Client not found" }, 404);
+  await ensureDefaultLocation(env, client);
+  const { results: locs } = await env.DB.prepare(
+    "SELECT id, display_name, site_code, city, is_default FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, display_name"
+  ).bind(id).all();
+  const term = ORDER_TERMINAL.map(() => "?").join(",");
+  const sites = [] as Array<Record<string, unknown>>;
+  let totOpen = 0, totAwait = 0, totSpend = 0;
+  for (const l of locs as Array<Record<string, unknown>>) {
+    const sid = String(l.id);
+    const open = await env.DB.prepare(`SELECT COUNT(*) AS n FROM orders WHERE location_id=? AND status NOT IN (${term})`).bind(sid, ...ORDER_TERMINAL).first() as { n?: number } | null;
+    const awaiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE location_id=? AND status='PENDING_APPROVAL'").bind(sid).first() as { n?: number } | null;
+    const total = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE location_id=?").bind(sid).first() as { n?: number } | null;
+    const spend = await env.DB.prepare("SELECT COALESCE(SUM(grand_total),0) AS s FROM orders WHERE location_id=? AND status NOT IN ('CANCELLED') AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now')").bind(sid).first() as { s?: number } | null;
+    const users = await env.DB.prepare("SELECT COUNT(*) AS n FROM user_sites WHERE site_id=?").bind(sid).first() as { n?: number } | null;
+    const ap = await env.DB.prepare("SELECT sa.approver_user_id, u.name FROM site_approvers sa LEFT JOIN users u ON u.id=sa.approver_user_id WHERE sa.site_id=?").bind(sid).first() as { approver_user_id?: string; name?: string } | null;
+    const openN = open?.n || 0, awaitN = awaiting?.n || 0, spendN = Number(spend?.s || 0);
+    totOpen += openN; totAwait += awaitN; totSpend += spendN;
+    sites.push({
+      id: sid, display_name: l.display_name, site_code: l.site_code, city: l.city, is_default: l.is_default,
+      open_orders: openN, awaiting_approval: awaitN, total_orders: total?.n || 0, spend_mtd: spendN,
+      users: users?.n || 0, approver_user_id: ap?.approver_user_id || null, approver_name: ap?.name || null,
+    });
+  }
+  return json({
+    client: { id: client.id, name: client.name, display_name: client.display_name, legal_name: client.legal_name },
+    sites,
+    totals: { sites: sites.length, open_orders: totOpen, awaiting_approval: totAwait, spend_mtd: totSpend },
+  });
+}
+
+// GET/PUT /api/sites/:id/users — R3: the site→users assignment (the inverse of
+// /api/users/:id/sites), so an admin can assign a whole site's users in one place. GET returns
+// the users currently assigned to the site plus the client's assignable members for the picker.
+// PUT replaces the site's membership. Internal admins; PUT is a bulk user action → step-up (§11).
+async function handleSiteUsers(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureUserSitesSchema(env); await ensureClientLocationSchema(env);
+  const siteId = path.split("/")[3]; // /api/sites/:id/users
+  const site = await env.DB.prepare("SELECT id, client_id FROM client_locations WHERE id=?").bind(siteId).first() as { id?: string; client_id?: string } | null;
+  if (!site?.id) return json({ error: "Site not found" }, 404);
+  const assignableRoles = [...SITE_RESTRICTED_ROLES];
+  if (request.method === "PUT") {
+    const su = await requireStepUp(env, user!); if (su) return su;
+    const body = await request.json().catch(() => ({})) as { user_ids?: string[] };
+    const ids = Array.isArray(body.user_ids) ? [...new Set(body.user_ids.map(String))] : [];
+    let valid: string[] = [];
+    if (site.client_id && ids.length) {
+      const ph = ids.map(() => "?").join(",");
+      const rolePh = assignableRoles.map(() => "?").join(",");
+      const { results } = await env.DB.prepare(`SELECT id FROM users WHERE client_id=? AND active=1 AND role IN (${rolePh}) AND id IN (${ph})`).bind(site.client_id, ...assignableRoles, ...ids).all();
+      valid = (results as Array<{ id: string }>).map(r => String(r.id));
+    }
+    // Replace this site's membership only (other sites' assignments for these users untouched).
+    await env.DB.prepare("DELETE FROM user_sites WHERE site_id=?").bind(siteId).run();
+    for (const uidv of valid) await env.DB.prepare("INSERT OR IGNORE INTO user_sites (user_id, site_id) VALUES (?,?)").bind(uidv, siteId).run();
+    await audit(env, user, "SET_SITE_USERS", "site", siteId, undefined, valid.join(",") || "(none)");
+  }
+  const { results: assigned } = await env.DB.prepare("SELECT user_id FROM user_sites WHERE site_id=?").bind(siteId).all();
+  const assignedIds = (assigned as Array<{ user_id: string }>).map(r => String(r.user_id));
+  const rolePh = assignableRoles.map(() => "?").join(",");
+  const { results: members } = site.client_id
+    ? await env.DB.prepare(`SELECT id, name, email, role FROM users WHERE client_id=? AND active=1 AND role IN (${rolePh}) ORDER BY name`).bind(site.client_id, ...assignableRoles).all()
+    : { results: [] as unknown[] };
+  return json({ site_id: siteId, assigned_user_ids: assignedIds, members });
 }
 
 // Non-destructive migration: seed a default ship-to location from the client's current
