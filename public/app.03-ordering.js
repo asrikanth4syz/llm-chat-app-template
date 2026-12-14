@@ -1420,6 +1420,48 @@ async function saveDraft() {
    ============================================================ */
 function h(v) { return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
+// R3: read-only all-sites overview for a Client Admin / Site Admin's own organisation.
+// Self-serve, no edit controls — the server scopes it to the caller's own client (and, for a
+// Site Admin, to their assigned sites).
+async function renderMySites(el) {
+  el.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;padding:40px"><span class="u-muted">Loading sites…</span></div>`;
+  const cid = APP.user && APP.user.client_id;
+  if (!cid) { el.innerHTML = `<div style="padding:32px;text-align:center;color:var(--text-muted)">Your account isn't linked to a client yet.</div>`; return; }
+  const r = await api('/clients/' + cid + '/sites-overview').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div style="padding:32px;text-align:center;color:var(--text-muted)">${h((r && r.error) || 'Could not load your sites.')}</div>`; return; }
+  const money = (n) => '₹' + Math.round(Number(n || 0)).toLocaleString('en-IN');
+  const t = r.totals || {};
+  const siteAdmin = APP.user.role === 'site_admin';
+  const header = (typeof pageHeader === 'function')
+    ? pageHeader('My Sites', (siteAdmin ? 'Your assigned sites' : 'All sites for ' + (r.client.display_name || r.client.name || 'your organisation')) + ' — read-only')
+    : `<h2 style="margin:0 0 4px">My Sites</h2>`;
+  const tiles = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0">
+    <div class="card" style="padding:12px"><div style="font-size:.72rem;color:var(--text-muted)">Sites</div><div style="font-weight:800;font-size:1.3rem">${Number(t.sites || 0)}</div></div>
+    <div class="card" style="padding:12px"><div style="font-size:.72rem;color:var(--text-muted)">Open orders</div><div style="font-weight:800;font-size:1.3rem">${Number(t.open_orders || 0)}</div></div>
+    <div class="card" style="padding:12px"><div style="font-size:.72rem;color:var(--text-muted)">Awaiting approval</div><div style="font-weight:800;font-size:1.3rem">${Number(t.awaiting_approval || 0)}</div></div>
+    <div class="card" style="padding:12px"><div style="font-size:.72rem;color:var(--text-muted)">Spend this month</div><div style="font-weight:800;font-size:1.3rem">${money(t.spend_mtd)}</div></div>
+  </div>`;
+  const cards = (r.sites || []).length ? (r.sites || []).map(s => `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+        <div style="min-width:0">
+          <div style="font-weight:700">${h(s.display_name || s.id)}${s.site_code ? ` <span style="color:var(--text-muted);font-weight:600;font-size:.8rem">(${h(s.site_code)})</span>` : ''}${Number(s.is_default) === 1 ? ` <span class="badge badge-muted" style="font-size:.66rem">default</span>` : ''}</div>
+          <div style="font-size:.76rem;color:var(--text-muted)">${h(s.city || '')}</div>
+        </div>
+        <div style="text-align:right;font-size:.74rem;color:var(--text-muted);white-space:nowrap">${s.approver_name ? 'Approver: ' + h(s.approver_name) : 'No approver set'}</div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;font-size:.8rem">
+        <div><div style="color:var(--text-muted);font-size:.68rem">Open</div><b>${Number(s.open_orders || 0)}</b></div>
+        <div><div style="color:var(--text-muted);font-size:.68rem">Awaiting</div><b>${Number(s.awaiting_approval || 0)}</b></div>
+        <div><div style="color:var(--text-muted);font-size:.68rem">Spend MTD</div><b>${money(s.spend_mtd)}</b></div>
+        <div><div style="color:var(--text-muted);font-size:.68rem">Users</div><b>${Number(s.users || 0)}</b></div>
+      </div>
+    </div>`).join('')
+    : `<div class="card" style="padding:24px;text-align:center;color:var(--text-muted)">No sites to show.</div>`;
+  el.innerHTML = `${header}${tiles}
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px">${cards}</div>
+    <div style="font-size:.74rem;color:var(--text-muted);margin-top:12px">This view is read-only. To change a site, its approver or who's assigned to it, contact your VistarOne account team.</div>`;
+}
+
 async function renderMyInventory(el) {
   el.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;padding:40px"><span class="u-muted">Loading inventory…</span></div>`;
   const [items, consumption] = await Promise.all([

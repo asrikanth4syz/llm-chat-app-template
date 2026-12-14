@@ -299,6 +299,30 @@ describe("R3 all-sites overview and per-site user assignment", () => {
   it("the site→users endpoint is internal-admin only", async () => {
     expect((await get("/api/sites/locEGL/users", cliuTok)).status).toBe(403);
   });
+
+  it("a Client Admin may read their OWN client's overview (read-only self-serve) but not another's", async () => {
+    const mine = await get("/api/clients/cM/sites-overview", cliTok); // u-cli is client_admin of cM
+    expect(mine.status).toBe(200);
+    expect((await mine.json() as any).client.id).toBe("cM");
+    const other = await get("/api/clients/cOther/sites-overview", cliTok); // tampered id → blocked
+    expect(other.status).toBe(403);
+  });
+
+  it("a plain client user cannot read the overview", async () => {
+    expect((await get("/api/clients/cM/sites-overview", cliuTok)).status).toBe(403);
+  });
+
+  it("a Site Admin sees only their assigned sites in the overview", async () => {
+    await db().prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sadm','sadm@sp.test','SEED:pw123','site_admin','SAdm','ServiceNow India','SA',1,'cM')").run();
+    await db().prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
+    await db().prepare("DELETE FROM user_sites WHERE user_id='u-sadm'").run();
+    await db().prepare("INSERT OR IGNORE INTO user_sites (user_id, site_id) VALUES ('u-sadm','locEGL')").run();
+    const tok = await login("sadm@sp.test", "pw123");
+    const r = await (await get("/api/clients/cM/sites-overview", tok)).json() as any;
+    const ids = r.sites.map((s: any) => s.id);
+    expect(ids).toContain("locEGL");
+    expect(ids).not.toContain("locBAG");   // not assigned → not shown
+  });
 });
 
 describe("orders list exposes the client display name", () => {

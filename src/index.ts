@@ -14621,15 +14621,28 @@ async function handleUserSites(request: Request, env: Env, path: string): Promis
 async function handleSitesOverview(request: Request, env: Env, path: string): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
-  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
-  await ensureClientLocationSchema(env); await ensureSiteApproversSchema(env); await ensureUserSitesSchema(env);
   const id = path.split("/").slice(-2)[0]; // /api/clients/:id/sites-overview
+  // Access (read-only): internal admins see any client; a client-side admin/approver sees ONLY
+  // their own client (object-level scope — a tampered id can't reach another client, §6). A
+  // Site Admin additionally sees only the sites they are assigned to.
+  const internal = CLIENT_ADMIN_ROLES.includes(user!.role);
+  const CLIENT_SELF_ROLES = ["client_admin", "client_approver", "site_admin"];
+  const clientSelf = CLIENT_SELF_ROLES.includes(user!.role) && !!user!.client_id && String(user!.client_id) === id;
+  if (!internal && !clientSelf) return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env); await ensureSiteApproversSchema(env); await ensureUserSitesSchema(env);
   const client = await env.DB.prepare("SELECT id, name, display_name, legal_name FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!client) return json({ error: "Client not found" }, 404);
   await ensureDefaultLocation(env, client);
-  const { results: locs } = await env.DB.prepare(
+  // A Site Admin's "all sites" is only the sites assigned to them.
+  let siteFilter: Set<string> | null = null;
+  if (user!.role === "site_admin") {
+    const { results: mine } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(user!.sub).all();
+    siteFilter = new Set((mine as Array<{ site_id: string }>).map(r => String(r.site_id)));
+  }
+  const { results: locsAll } = await env.DB.prepare(
     "SELECT id, display_name, site_code, city, is_default FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, display_name"
   ).bind(id).all();
+  const locs = siteFilter ? (locsAll as Array<Record<string, unknown>>).filter(l => siteFilter!.has(String(l.id))) : locsAll;
   const term = ORDER_TERMINAL.map(() => "?").join(",");
   const sites = [] as Array<Record<string, unknown>>;
   let totOpen = 0, totAwait = 0, totSpend = 0;

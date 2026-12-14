@@ -300,6 +300,7 @@ const NAV = {
   client: [
     { section:'Home' },
     { id:'dashboard',        label:'Home',               icon:iconDashboard, badge:null },
+    { id:'my_sites',         label:'My Sites',           icon:iconLayers,    badge:null },
     { section:'Ordering' },
     { id:'catalog',        label:'Catalogue',      icon:iconLayers,   badge:null },
     { id:'place_order',    label:'Place Order',    icon:iconCart,      badge:null },
@@ -1313,6 +1314,8 @@ const PAGE_MAP = {
   // Quotations (006): the entitlement-gated workspace + the role-gated admin surface.
   quotations: 'renderQuotations',
   quote_admin: 'renderQuoteAdmin',
+  // R3: a Client Admin / Site Admin read-only all-sites overview (self-serve).
+  my_sites: 'renderMySites',
 };
 
 // Phase 2: pages folded into a hub redirect to the hub on their tab, so every
