@@ -4039,6 +4039,98 @@ async function handleTestEmail(request: Request, env: Env): Promise<Response> {
   return json({ sent, provider, to });
 }
 
+// ── R1b grouping wizard, Slice 1 (read-only: suggest + preview, no mutation) ──────────────
+// All endpoints are Super-Admin only (PRD §13: "Super Admin or authorised 4syz only"). They
+// never write, so no step-up is required here; the execute/undo calls (Slice 2) are gated.
+
+// GET /api/admin/grouping/candidates?seed=<clientId> — suggest client records that likely
+// belong with the seed (shared PAN / Zoho customer / email domain / legal-name stem). Never
+// groups anything; a person selects. Returns each candidate with the matched signals + score.
+async function handleGroupingCandidates(request: Request, env: Env, url: URL): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  const seedId = url.searchParams.get("seed") || "";
+  if (!seedId) return json({ error: "seed (a client id) is required" }, 400);
+  const seed = await env.DB.prepare(
+    "SELECT id, name, legal_name, gstin, contact_email, zoho_contact_id FROM clients WHERE id=?"
+  ).bind(seedId).first() as GroupingRecord | null;
+  if (!seed?.id) return json({ error: "Seed client not found" }, 404);
+  // Only ungrouped, active records are eligible candidates (a record already linked into an
+  // executed group is off-limits).
+  const { results } = await env.DB.prepare(
+    `SELECT c.id, c.name, c.legal_name, c.gstin, c.contact_email, c.zoho_contact_id
+       FROM clients c
+       WHERE c.id<>? AND COALESCE(c.active,1)=1
+         AND c.id NOT IN (SELECT m.client_id FROM client_group_members m JOIN client_groups g ON g.id=m.group_id WHERE g.state='executed')`
+  ).bind(seedId).all();
+  const candidates = (results as GroupingRecord[])
+    .map(c => ({ ...c, ...groupingSignals(seed, c) }))
+    .filter(c => c.signals.length > 0)
+    .sort((a, b) => b.score - a.score);
+  return json({
+    seed: { id: seed.id, name: seed.name, legal_name: seed.legal_name, gstin: seed.gstin, pan: panFromGstin(seed.gstin), email_domain: emailDomain(seed.contact_email) },
+    candidates,
+    note: "Suggestions only — nothing is grouped until a Super Admin selects records and a second Super Admin approves.",
+  });
+}
+
+// POST /api/admin/grouping/impact { client_ids: [...] } — for the selected records, a
+// read-only before-picture: per record its users / open orders / total orders / DCs, plus the
+// proposed billing mode (central vs separate) and conflict flags. This is what a preparer
+// reviews before proposing the group. No mutation.
+async function handleGroupingImpact(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  const body = await request.json().catch(() => ({})) as { client_ids?: unknown };
+  const ids = Array.isArray(body.client_ids) ? [...new Set(body.client_ids.map(String))].filter(Boolean) : [];
+  if (ids.length < 2) return json({ error: "Select at least two client records to group.", code: "E_TOO_FEW" }, 400);
+  if (ids.length > 50) return json({ error: "Group at most 50 records at once.", code: "E_TOO_MANY" }, 400);
+  const ph = ids.map(() => "?").join(",");
+  const { results: rows } = await env.DB.prepare(
+    `SELECT id, name, legal_name, display_name, gstin, zoho_contact_id, address, contact_email FROM clients WHERE id IN (${ph})`
+  ).bind(...ids).all();
+  const recs = rows as Array<Record<string, string | null>>;
+  const foundIds = new Set(recs.map(r => String(r.id)));
+  const missing = ids.filter(i => !foundIds.has(i));
+  if (missing.length) return json({ error: "Some selected records were not found.", missing }, 404);
+  // Already-grouped guard: none of the selected records may already sit in an executed group.
+  const { results: already } = await env.DB.prepare(
+    `SELECT m.client_id FROM client_group_members m JOIN client_groups g ON g.id=m.group_id WHERE g.state='executed' AND m.client_id IN (${ph})`
+  ).bind(...ids).all();
+  if ((already as Array<{ client_id: string }>).length) {
+    return json({ error: "One or more records are already part of an organisation.", code: "E_ALREADY_GROUPED", client_ids: (already as Array<{ client_id: string }>).map(r => r.client_id) }, 409);
+  }
+  const term = ORDER_TERMINAL.map(() => "?").join(",");
+  const per = [] as Array<Record<string, unknown>>;
+  for (const r of recs) {
+    const cid = String(r.id);
+    const users = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE client_id=? AND COALESCE(active,1)=1").bind(cid).first() as { n?: number } | null;
+    const openO = await env.DB.prepare(`SELECT COUNT(*) AS n FROM orders WHERE client_id=? AND status NOT IN (${term})`).bind(cid, ...ORDER_TERMINAL).first() as { n?: number } | null;
+    const allO = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE client_id=?").bind(cid).first() as { n?: number } | null;
+    per.push({
+      client_id: cid, name: r.name, legal_name: r.legal_name, display_name: r.display_name,
+      gstin: r.gstin, pan: panFromGstin(r.gstin), zoho_contact_id: r.zoho_contact_id, address: r.address,
+      users: users?.n || 0, open_orders: openO?.n || 0, total_orders: allO?.n || 0,
+    });
+  }
+  const billing = proposeBillingMode(recs.map(r => ({ id: String(r.id), gstin: r.gstin, zoho_contact_id: r.zoho_contact_id })));
+  // Conflict flags the preparer should see before proposing.
+  const distinctPans = new Set(recs.map(r => panFromGstin(r.gstin) || "?").filter(p => p !== "?"));
+  const flags: string[] = [];
+  if (distinctPans.size > 1) flags.push("MULTIPLE_PANS");                       // different legal entities grouped together
+  if (recs.some(r => !panFromGstin(r.gstin))) flags.push("MISSING_OR_INVALID_GSTIN");
+  if (billing.mode === "separate") flags.push("SEPARATE_BILLING_PROPOSED");
+  if (billing.mode === "central") flags.push("CENTRAL_BILLING_PROPOSED");
+  return json({
+    records: per,
+    billing: { mode: billing.mode, entities: billing.entities, by_record: billing.byRecord },
+    flags,
+    note: "Read-only preview. Each record keeps its own orders, DCs, invoices and Zoho mapping; grouping links records as sites, it does not merge or re-number anything.",
+  });
+}
+
 // POST /api/auth/step-up — re-confirm the signed-in user's password to unlock sensitive
 // actions for the next STEP_UP_WINDOW_MIN minutes (H2). Works whether or not enforcement
 // is on, so a client can pre-emptively step up.
@@ -4501,6 +4593,13 @@ async function fixCategoryNames(env: Env): Promise<void> {
   // R2 Slice 2: per-site approver designation (created at startup so no request creates-
   // then-queries it in one D1 session).
   try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_approvers ( site_id TEXT PRIMARY KEY, approver_user_id TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')), updated_by TEXT )").run(); } catch { /* exists */ }
+  // R1b grouping wizard (PRD §13): an organisation parent (client_groups) and the member
+  // client records it links as sites (client_group_members). "link, never merge" — no client
+  // row is rewritten; the member row records the proposed site name/code/billing-entity key
+  // and a before snapshot for reconciliation + undo. State machine: proposed → approved →
+  // executed → undone. Created at startup so no request creates-then-queries in one D1 session.
+  try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS client_groups ( id TEXT PRIMARY KEY, legal_group_name TEXT NOT NULL, display_name TEXT, code TEXT, state TEXT NOT NULL DEFAULT 'proposed', prepared_by TEXT, prepared_at TEXT DEFAULT (datetime('now')), approved_by TEXT, approved_at TEXT, executed_at TEXT, undone_at TEXT, first_txn_after TEXT, reconciliation TEXT )").run(); } catch { /* exists */ }
+  try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS client_group_members ( group_id TEXT NOT NULL, client_id TEXT NOT NULL, site_name TEXT, site_code TEXT, delivery_address TEXT, billing_entity_key TEXT, before_snapshot TEXT, PRIMARY KEY (group_id, client_id) )").run(); } catch { /* exists */ }
   // Rebrand: the internal platform org is now shown as "VistarOne Platform" (4SYZ
   // stays the legal entity on documents only). Rename existing rows; idempotent.
   try { await env.DB.prepare("UPDATE users SET org='VistarOne Platform' WHERE org='4SYZ Platform'").run(); } catch { /* ignore */ }
@@ -7919,6 +8018,8 @@ export default {
       if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
+      if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);
+      if (path==="/api/admin/grouping/impact"     && method==="POST") return handleGroupingImpact(request,env);
       if (path==="/api/admin/quote-access"     && method==="GET")  return handleAdminQuoteAccessGet(request,env);
       if (path==="/api/admin/quote-access"     && method==="PUT")  return handleAdminQuoteAccessPut(request,env);
       if (path==="/api/admin/quote-settings"   && method==="GET")  return handleAdminQuoteSettingsGet(request,env);
@@ -13962,6 +14063,85 @@ export function deriveCity(address: string | null | undefined): string | null {
   if (!a) return null;
   for (const [needle, canon] of KNOWN_CITIES) if (a.includes(needle)) return canon;
   return null;
+}
+
+// ── Multi-Site R1b: consolidating separate client records into one organisation (PRD §13).
+// These are PURE helpers for the "prepare the grouping" (candidate suggestion + billing-mode
+// proposal) step. They never mutate; grouping is a maker-checker flow (Slice 2). Exported so
+// the signal logic is unit-tested without the Workers HTTP pool.
+
+// A 15-char GSTIN embeds the 10-char PAN at positions 3–12 (1-based): 2-digit state code,
+// then PAN, then entity/check chars. Records sharing a PAN are the same legal entity, so this
+// is the strongest grouping signal. Returns the upper-cased PAN or null if it doesn't look like one.
+export function panFromGstin(gstin: string | null | undefined): string | null {
+  const g = String(gstin ?? "").trim().toUpperCase().replace(/\s+/g, "");
+  if (g.length < 12) return null;
+  const pan = g.slice(2, 12);
+  return /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan) ? pan : null;
+}
+
+export function emailDomain(email: string | null | undefined): string | null {
+  const e = String(email ?? "").trim().toLowerCase();
+  const at = e.lastIndexOf("@");
+  if (at < 0) return null;
+  const d = e.slice(at + 1);
+  return d.includes(".") ? d : null;
+}
+
+// The distinctive "stem" of a legal/company name: drop the location/office tail and common
+// corporate suffixes so "ServiceNow Software Development India Pvt Ltd - FW" and "… - PV"
+// share a stem. Used only to SUGGEST candidates; a person always confirms the selection.
+const NAME_NOISE = new Set([
+  "pvt", "private", "ltd", "limited", "llp", "inc", "incorporated", "corp", "corporation",
+  "co", "company", "india", "indian", "intl", "international", "the", "and",
+]);
+export function legalNameStem(name: string | null | undefined): string {
+  const raw = String(name ?? "").toLowerCase();
+  // Cut a trailing site/branch tag after a dash/slash/pipe ("… - FW", "…/PV").
+  const head = raw.split(/[\-/|·,]/)[0] || raw;
+  const words = head.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean).filter(w => !NAME_NOISE.has(w));
+  return words.join(" ").trim();
+}
+
+// Which signals tie two client records together. Returns the matched signals and a score so
+// the UI can rank candidates; it never decides to group — a person selects records.
+export interface GroupingRecord { id?: string; name?: string | null; legal_name?: string | null; gstin?: string | null; contact_email?: string | null; zoho_contact_id?: string | null; }
+export function groupingSignals(seed: GroupingRecord, other: GroupingRecord): { signals: string[]; score: number } {
+  const signals: string[] = [];
+  const sPan = panFromGstin(seed.gstin), oPan = panFromGstin(other.gstin);
+  if (sPan && oPan && sPan === oPan) signals.push("pan");
+  const sDom = emailDomain(seed.contact_email), oDom = emailDomain(other.contact_email);
+  if (sDom && oDom && sDom === oDom) signals.push("email_domain");
+  const sStem = legalNameStem(seed.legal_name || seed.name), oStem = legalNameStem(other.legal_name || other.name);
+  if (sStem && oStem && sStem === oStem) signals.push("legal_name_stem");
+  if (seed.zoho_contact_id && other.zoho_contact_id && seed.zoho_contact_id === other.zoho_contact_id) signals.push("zoho_customer");
+  // Weight PAN highest (same legal entity), then domain, then name stem (weakest).
+  const w: Record<string, number> = { pan: 5, zoho_customer: 4, email_domain: 2, legal_name_stem: 1 };
+  const score = signals.reduce((n, s) => n + (w[s] || 0), 0);
+  return { signals, score };
+}
+
+// Propose central vs separate billing for the selected records (PRD §13): records that share
+// BOTH a GSTIN and a Zoho customer roll up to one central billing entity; any distinct
+// (GSTIN, Zoho customer) pair is its own separate entity. Returns a map of record id → a
+// stable billing-entity key, plus the distinct entity count ("central" when exactly one).
+export function proposeBillingMode(records: Array<{ id: string; gstin?: string | null; zoho_contact_id?: string | null }>): { byRecord: Record<string, string>; entities: number; mode: "central" | "separate" | "mixed" } {
+  const byRecord: Record<string, string> = {};
+  const keys = new Set<string>();
+  for (const r of records) {
+    const pan = panFromGstin(r.gstin);
+    const key = `${(pan || String(r.gstin || "").trim().toUpperCase() || "NOGST")}|${String(r.zoho_contact_id || "NOZOHO")}`;
+    byRecord[r.id] = key;
+    keys.add(key);
+  }
+  const entities = keys.size;
+  const mode = entities <= 1 ? "central" : (entities === records.length ? "separate" : "mixed");
+  return { byRecord, entities, mode };
+}
+
+// Multi-Site R1b flag — the grouping wizard is gated separately from R1/R2 and defaults OFF.
+export function multisiteGroupingEnabled(flag: string | null | undefined): boolean {
+  return flag === "1";
 }
 
 let _clientLocReady = false;
