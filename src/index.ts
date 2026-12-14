@@ -11421,10 +11421,14 @@ async function handleTransitionOrder(request: Request, env: Env, path: string): 
         return json({ error: "This change must be approved by the client — ops/admin cannot approve an amendment to a client's order." }, 403);
       }
     } else if (await multisiteR2Enabled(env) && isClientRole(user!.role)) {
-      // R2 Slice 2: a client-side approver may approve a normal order only if they are in
-      // the site's approver chain (site approver → site admins → client admins). Internal
+      // R2 Slice 2 + §11/§14 eligibility: a client-side approver may approve a normal order
+      // only if they are in the site's approver chain (site approver → site admins → client
+      // admins) AND are not the requester — self-approval is always prohibited. Internal
       // ops/super are never gated here. Inert unless multisite_r2 is on.
-      const approvers = await resolveOrderApproverIds(env, String(order.client_id), String(order.location_id || ""));
+      if (String(order.created_by || "") === user!.sub) {
+        return json({ error: "You placed this order, so you can't approve it — another approver must.", code: "E_SELF_APPROVAL" }, 403);
+      }
+      const approvers = await resolveOrderApproverIds(env, String(order.client_id), String(order.location_id || ""), order.created_by);
       if (!approvers.includes(user!.sub)) {
         return json({ error: "Only this site's approver, a site admin, or a client admin may approve this order.", code: "E_NOT_SITE_APPROVER" }, 403);
       }
@@ -14525,7 +14529,12 @@ async function ensureSiteApproversSchema(env: Env): Promise<void> {
 // The client-side user ids allowed to approve an order under R2, as the PRD fallback
 // chain: the site's designated approver, the site's Site Admins, and the client's Client
 // Admins (any of them may approve — the chain "falls through" leniently). Empty when none.
-async function resolveOrderApproverIds(env: Env, clientId: string, locationId: string): Promise<string[]> {
+// Eligible approvers for an order's site (PRD §11/§14): the site approver, then the site's
+// active Site Admins, then the client's active Client Admins. `excludeUserId` drops the
+// requester so no one is ever offered their own order to approve (self-approval is always
+// prohibited). Approvers are admin roles already subject to mandatory MFA when enforcement is
+// on, which satisfies the "MFA-enrolled" eligibility rule structurally.
+async function resolveOrderApproverIds(env: Env, clientId: string, locationId: string, excludeUserId?: string | null): Promise<string[]> {
   await ensureSiteApproversSchema(env);
   const ids = new Set<string>();
   if (locationId) {
@@ -14540,6 +14549,7 @@ async function resolveOrderApproverIds(env: Env, clientId: string, locationId: s
     const { results: ca } = await env.DB.prepare("SELECT id FROM users WHERE role='client_admin' AND active=1 AND client_id=?").bind(clientId).all();
     for (const c of ca as Array<{ id: string }>) ids.add(String(c.id));
   }
+  if (excludeUserId) ids.delete(String(excludeUserId));   // the requester can never approve their own order
   return [...ids];
 }
 

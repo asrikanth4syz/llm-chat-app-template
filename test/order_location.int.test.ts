@@ -254,6 +254,19 @@ describe("per-site approvers (R2 Slice 2)", () => {
     const res = await put("/api/sites/locEGL/approver", { approver_user_id: "u-cli2" }, opsTok); // cli2 belongs to cOther
     expect(res.status).toBe(400);
   });
+
+  it("blocks the requester from approving their own order, even a client admin in the chain (§11/§14)", async () => {
+    await r2on();
+    // The client_admin u-cli is in the approver chain, but here they are also the requester.
+    await db().prepare("INSERT INTO orders (id,client_id,created_by,status,location_id,revision) VALUES ('ord-self','cM','u-cli','PENDING_APPROVAL','locEGL',1)").run();
+    const self = await post("/api/orders/ord-self/transition", { to: "APPROVED" }, cliTok);
+    expect(self.status).toBe(403);
+    expect((await self.json() as any).code).toBe("E_SELF_APPROVAL");
+    // A different client admin (not the requester) can still approve it.
+    await db().prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-cli3','cli3b@sp.test','SEED:pw123','client_admin','Cli3','ServiceNow India','C3',1,'cM')").run();
+    const other = await post("/api/orders/ord-self/transition", { to: "APPROVED" }, await login("cli3b@sp.test", "pw123"));
+    expect(other.status).toBe(200);
+  });
 });
 
 describe("orders list exposes the client display name", () => {
