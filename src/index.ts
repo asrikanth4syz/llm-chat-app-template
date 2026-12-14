@@ -4131,6 +4131,163 @@ async function handleGroupingImpact(request: Request, env: Env): Promise<Respons
   });
 }
 
+// ── R1b grouping wizard, Slice 2 (maker-checker execute, reconciliation, undo) ────────────
+function safeJson(s: string | null | undefined): unknown {
+  if (!s) return null;
+  try { return JSON.parse(s); } catch { return null; }
+}
+async function multisiteGroupingOn(env: Env): Promise<boolean> {
+  return multisiteGroupingEnabled(await getConfig(env, "multisite_grouping", ""));
+}
+
+// The counted figures per record that reconciliation protects. Grouping must never change any
+// of them. Pure DB reads; reused at propose (before) and execute (after).
+async function groupingSnapshot(env: Env, clientIds: string[]): Promise<GroupingSnapshot> {
+  const snap: GroupingSnapshot = {};
+  const term = ORDER_TERMINAL.map(() => "?").join(",");
+  for (const cid of clientIds) {
+    const users = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE client_id=?").bind(cid).first() as { n?: number } | null;
+    const total = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE client_id=?").bind(cid).first() as { n?: number } | null;
+    const open = await env.DB.prepare(`SELECT COUNT(*) AS n FROM orders WHERE client_id=? AND status NOT IN (${term})`).bind(cid, ...ORDER_TERMINAL).first() as { n?: number } | null;
+    snap[cid] = { users: users?.n || 0, total_orders: total?.n || 0, open_orders: open?.n || 0 };
+  }
+  return snap;
+}
+
+// POST /api/admin/grouping — PREPARE a grouping (maker). Validates the selection, captures the
+// before-snapshot per record, proposes a billing-entity key per record, and stores it as
+// state='proposed'. No client row is touched yet. Super-admin + flag + step-up.
+async function handleGroupingPropose(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (!(await multisiteGroupingOn(env))) return json({ error: "The grouping wizard is turned off.", code: "E_FLAG_OFF" }, 403);
+  const su = await requireStepUp(env, user!); if (su) return su;
+  const body = await request.json().catch(() => ({})) as { legal_group_name?: string; display_name?: string; code?: string; members?: Array<{ client_id?: string; site_name?: string; site_code?: string }> };
+  const legal = String(body.legal_group_name || "").trim();
+  if (!legal) return json({ error: "A legal group name is required.", code: "E_VALIDATION" }, 400);
+  const members = Array.isArray(body.members) ? body.members.filter(m => m && m.client_id) : [];
+  const ids = [...new Set(members.map(m => String(m.client_id)))];
+  if (ids.length < 2) return json({ error: "Select at least two client records to group.", code: "E_TOO_FEW" }, 400);
+  if (ids.length > 50) return json({ error: "Group at most 50 records at once.", code: "E_TOO_MANY" }, 400);
+  const ph = ids.map(() => "?").join(",");
+  const { results: rows } = await env.DB.prepare(`SELECT id, name, legal_name, gstin, zoho_contact_id, address FROM clients WHERE id IN (${ph})`).bind(...ids).all();
+  const recs = rows as Array<Record<string, string | null>>;
+  if (recs.length !== ids.length) return json({ error: "Some selected records were not found.", code: "E_NOT_FOUND" }, 404);
+  // None may already be grouped (linked to any non-undone group).
+  const { results: already } = await env.DB.prepare(
+    `SELECT m.client_id FROM client_group_members m JOIN client_groups g ON g.id=m.group_id WHERE g.state IN ('proposed','approved','executed') AND m.client_id IN (${ph})`
+  ).bind(...ids).all();
+  if ((already as Array<{ client_id: string }>).length) return json({ error: "One or more records are already in a pending or executed group.", code: "E_ALREADY_GROUPED", client_ids: (already as Array<{ client_id: string }>).map(r => r.client_id) }, 409);
+  const billing = proposeBillingMode(recs.map(r => ({ id: String(r.id), gstin: r.gstin, zoho_contact_id: r.zoho_contact_id })));
+  const before = await groupingSnapshot(env, ids);
+  const gid = `grp_${uid().slice(0, 10)}`;
+  await env.DB.prepare("INSERT INTO client_groups (id,legal_group_name,display_name,code,state,prepared_by,prepared_at) VALUES (?,?,?,?,'proposed',?,datetime('now'))")
+    .bind(gid, legal, String(body.display_name || legal), String(body.code || "").trim().toUpperCase().slice(0, SITE_CODE_MAX) || null, user!.sub).run();
+  for (const r of recs) {
+    const cid = String(r.id);
+    const m = members.find(x => String(x.client_id) === cid);
+    const siteName = String(m?.site_name || r.name || cid).slice(0, 120);
+    const siteCode = normalizeSiteCode(m?.site_code) || deriveSiteCode(siteName);
+    await env.DB.prepare("INSERT INTO client_group_members (group_id,client_id,site_name,site_code,delivery_address,billing_entity_key,before_snapshot) VALUES (?,?,?,?,?,?,?)")
+      .bind(gid, cid, siteName, siteCode, String(r.address || ""), billing.byRecord[cid], JSON.stringify(before[cid] || {})).run();
+  }
+  await audit(env, user, "GROUPING_PROPOSE", "client_group", gid, undefined, `${legal} (${ids.length} records)`);
+  return json({ id: gid, state: "proposed", members: ids.length, billing_mode: billing.mode }, 201);
+}
+
+// Read a group with its members, snapshots and reconciliation (super-admin).
+async function readGroup(env: Env, gid: string): Promise<{ group: Record<string, unknown>; members: Array<Record<string, unknown>> } | null> {
+  const group = await env.DB.prepare("SELECT * FROM client_groups WHERE id=?").bind(gid).first() as Record<string, unknown> | null;
+  if (!group) return null;
+  const { results } = await env.DB.prepare("SELECT * FROM client_group_members WHERE group_id=?").bind(gid).all();
+  return { group, members: results as Array<Record<string, unknown>> };
+}
+
+async function handleGroupingList(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  const { results } = await env.DB.prepare("SELECT id, legal_group_name, display_name, code, state, prepared_by, prepared_at, approved_by, approved_at, executed_at, undone_at FROM client_groups ORDER BY prepared_at DESC").all();
+  return json({ groups: results });
+}
+
+async function handleGroupingGet(request: Request, env: Env, gid: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  const g = await readGroup(env, gid);
+  if (!g) return json({ error: "Group not found" }, 404);
+  const members = g.members.map(m => ({ ...m, before_snapshot: safeJson(m.before_snapshot as string) }));
+  return json({ group: { ...g.group, reconciliation: safeJson(g.group.reconciliation as string) }, members });
+}
+
+// POST /api/admin/grouping/:id/approve — the CHECKER (a different super-admin) approves a
+// proposed group. Maker ≠ checker is enforced server-side. Super-admin + flag + step-up.
+async function handleGroupingApprove(request: Request, env: Env, gid: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (!(await multisiteGroupingOn(env))) return json({ error: "The grouping wizard is turned off.", code: "E_FLAG_OFF" }, 403);
+  const su = await requireStepUp(env, user!); if (su) return su;
+  const group = await env.DB.prepare("SELECT id, state, prepared_by FROM client_groups WHERE id=?").bind(gid).first() as { id?: string; state?: string; prepared_by?: string } | null;
+  if (!group?.id) return json({ error: "Group not found" }, 404);
+  if (!groupingStateCanTransition(group.state, "approved")) return json({ error: `A ${group.state} group cannot be approved.`, code: "E_BAD_STATE" }, 409);
+  if (!canApproveGrouping(group.prepared_by, user!.sub)) return json({ error: "The person who prepared a grouping cannot approve it — a second super admin must.", code: "E_SAME_APPROVER" }, 409);
+  await env.DB.prepare("UPDATE client_groups SET state='approved', approved_by=?, approved_at=datetime('now') WHERE id=?").bind(user!.sub, gid).run();
+  await audit(env, user, "GROUPING_APPROVE", "client_group", gid, "proposed", "approved");
+  return json({ id: gid, state: "approved" });
+}
+
+// POST /api/admin/grouping/:id/execute — link each member record as a site of the organisation
+// (clients.group_id). "Link, never merge": no order/DC/invoice is touched, so the after-snapshot
+// must equal the before-snapshot; the reconciliation is stored. Super-admin + flag + step-up.
+async function handleGroupingExecute(request: Request, env: Env, gid: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (!(await multisiteGroupingOn(env))) return json({ error: "The grouping wizard is turned off.", code: "E_FLAG_OFF" }, 403);
+  const su = await requireStepUp(env, user!); if (su) return su;
+  const g = await readGroup(env, gid);
+  if (!g) return json({ error: "Group not found" }, 404);
+  if (!groupingStateCanTransition(String(g.group.state), "executed")) return json({ error: `A ${g.group.state} group cannot be executed.`, code: "E_BAD_STATE" }, 409);
+  const ids = g.members.map(m => String(m.client_id));
+  const before: GroupingSnapshot = {};
+  for (const m of g.members) before[String(m.client_id)] = safeJson(m.before_snapshot as string) as Record<string, number>;
+  // Link each record to the organisation. The only write grouping makes.
+  for (const cid of ids) await env.DB.prepare("UPDATE clients SET group_id=? WHERE id=?").bind(gid, cid).run();
+  const after = await groupingSnapshot(env, ids);
+  const recon = reconcileSnapshots(before, after);
+  await env.DB.prepare("UPDATE client_groups SET state='executed', executed_at=datetime('now'), reconciliation=? WHERE id=?").bind(JSON.stringify(recon), gid).run();
+  await audit(env, user, "GROUPING_EXECUTE", "client_group", gid, "approved", recon.matched ? "executed:reconciled" : "executed:MISMATCH");
+  return json({ id: gid, state: "executed", reconciliation: recon });
+}
+
+// POST /api/admin/grouping/:id/undo — restore the standalone records, allowed only until the
+// first new transaction under the group (PRD §13). Clears clients.group_id. Super-admin + flag + step-up.
+async function handleGroupingUndo(request: Request, env: Env, gid: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (!(await multisiteGroupingOn(env))) return json({ error: "The grouping wizard is turned off.", code: "E_FLAG_OFF" }, 403);
+  const su = await requireStepUp(env, user!); if (su) return su;
+  const group = await env.DB.prepare("SELECT id, state, executed_at FROM client_groups WHERE id=?").bind(gid).first() as { id?: string; state?: string; executed_at?: string } | null;
+  if (!group?.id) return json({ error: "Group not found" }, 404);
+  if (!groupingStateCanTransition(group.state, "undone")) return json({ error: `A ${group.state} group cannot be undone.`, code: "E_BAD_STATE" }, 409);
+  const { results: memRows } = await env.DB.prepare("SELECT client_id FROM client_group_members WHERE group_id=?").bind(gid).all();
+  const ids = (memRows as Array<{ client_id: string }>).map(r => String(r.client_id));
+  // "Until the first new transaction": block undo if any member got a NEW order after execution.
+  if (ids.length && group.executed_at) {
+    const ph = ids.map(() => "?").join(",");
+    const newTxn = await env.DB.prepare(`SELECT COUNT(*) AS n FROM orders WHERE client_id IN (${ph}) AND created_at > ?`).bind(...ids, group.executed_at).first().catch(() => null) as { n?: number } | null;
+    if ((newTxn?.n || 0) > 0) return json({ error: "A new order has been placed under this organisation, so it can no longer be undone automatically. Ungrouping now needs approval and a reconciliation.", code: "E_HAS_NEW_TXN", new_orders: newTxn?.n || 0 }, 409);
+  }
+  for (const cid of ids) await env.DB.prepare("UPDATE clients SET group_id=NULL WHERE id=?").bind(cid).run();
+  await env.DB.prepare("UPDATE client_groups SET state='undone', undone_at=datetime('now') WHERE id=?").bind(gid).run();
+  await audit(env, user, "GROUPING_UNDO", "client_group", gid, "executed", "undone");
+  return json({ id: gid, state: "undone" });
+}
+
 // POST /api/auth/step-up — re-confirm the signed-in user's password to unlock sensitive
 // actions for the next STEP_UP_WINDOW_MIN minutes (H2). Works whether or not enforcement
 // is on, so a client can pre-emptively step up.
@@ -4600,6 +4757,10 @@ async function fixCategoryNames(env: Env): Promise<void> {
   // executed → undone. Created at startup so no request creates-then-queries in one D1 session.
   try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS client_groups ( id TEXT PRIMARY KEY, legal_group_name TEXT NOT NULL, display_name TEXT, code TEXT, state TEXT NOT NULL DEFAULT 'proposed', prepared_by TEXT, prepared_at TEXT DEFAULT (datetime('now')), approved_by TEXT, approved_at TEXT, executed_at TEXT, undone_at TEXT, first_txn_after TEXT, reconciliation TEXT )").run(); } catch { /* exists */ }
   try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS client_group_members ( group_id TEXT NOT NULL, client_id TEXT NOT NULL, site_name TEXT, site_code TEXT, delivery_address TEXT, billing_entity_key TEXT, before_snapshot TEXT, PRIMARY KEY (group_id, client_id) )").run(); } catch { /* exists */ }
+  // The "link" itself: a client record that has been grouped points at its parent organisation.
+  // Nullable and additive — an ungrouped client stays exactly as it was. This is how reports
+  // (R3) will later roll sites up to the organisation without merging or re-numbering anything.
+  try { await env.DB.prepare("ALTER TABLE clients ADD COLUMN group_id TEXT").run(); } catch { /* exists */ }
   // Rebrand: the internal platform org is now shown as "VistarOne Platform" (4SYZ
   // stays the legal entity on documents only). Rename existing rows; idempotent.
   try { await env.DB.prepare("UPDATE users SET org='VistarOne Platform' WHERE org='4SYZ Platform'").run(); } catch { /* ignore */ }
@@ -8020,6 +8181,16 @@ export default {
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);
       if (path==="/api/admin/grouping/impact"     && method==="POST") return handleGroupingImpact(request,env);
+      if (path==="/api/admin/grouping"            && method==="GET")  return handleGroupingList(request,env);
+      if (path==="/api/admin/grouping"            && method==="POST") return handleGroupingPropose(request,env);
+      { const mg = path.match(/^\/api\/admin\/grouping\/([^/]+)(\/(approve|execute|undo))?$/);
+        if (mg && mg[1] !== "candidates" && mg[1] !== "impact") {
+          const gid = mg[1], sub = mg[3];
+          if (!sub && method==="GET")       return handleGroupingGet(request,env,gid);
+          if (sub==="approve" && method==="POST") return handleGroupingApprove(request,env,gid);
+          if (sub==="execute" && method==="POST") return handleGroupingExecute(request,env,gid);
+          if (sub==="undo"    && method==="POST") return handleGroupingUndo(request,env,gid);
+        } }
       if (path==="/api/admin/quote-access"     && method==="GET")  return handleAdminQuoteAccessGet(request,env);
       if (path==="/api/admin/quote-access"     && method==="PUT")  return handleAdminQuoteAccessPut(request,env);
       if (path==="/api/admin/quote-settings"   && method==="GET")  return handleAdminQuoteSettingsGet(request,env);
@@ -14142,6 +14313,42 @@ export function proposeBillingMode(records: Array<{ id: string; gstin?: string |
 // Multi-Site R1b flag — the grouping wizard is gated separately from R1/R2 and defaults OFF.
 export function multisiteGroupingEnabled(flag: string | null | undefined): boolean {
   return flag === "1";
+}
+
+// Maker ≠ checker (PRD §13): the super-admin who prepared a grouping can never approve it.
+export function canApproveGrouping(preparedBy: string | null | undefined, approverId: string | null | undefined): boolean {
+  const p = String(preparedBy ?? ""), a = String(approverId ?? "");
+  return !!a && a !== p;
+}
+
+// The grouping state machine. Linear and one-way except undo, which only an executed group
+// allows. Rejects any other transition so a double-approve/execute/undo can't slip through.
+const GROUPING_TRANSITIONS: Record<string, string[]> = {
+  proposed: ["approved"],
+  approved: ["executed"],
+  executed: ["undone"],
+  undone: [],
+};
+export function groupingStateCanTransition(from: string | null | undefined, to: string): boolean {
+  return (GROUPING_TRANSITIONS[String(from ?? "")] || []).includes(to);
+}
+
+// Reconciliation (PRD §13): every counted figure per record must be identical before and
+// after grouping — grouping only links records, it never touches orders, DCs or invoices.
+// Returns whether all records reconcile and the specific mismatches if any.
+export interface GroupingSnapshot { [clientId: string]: Record<string, number>; }
+export function reconcileSnapshots(before: GroupingSnapshot, after: GroupingSnapshot): { matched: boolean; diffs: Array<{ client_id: string; field: string; before: number; after: number }> } {
+  const diffs: Array<{ client_id: string; field: string; before: number; after: number }> = [];
+  const clientIds = new Set([...Object.keys(before || {}), ...Object.keys(after || {})]);
+  for (const cid of clientIds) {
+    const b = before[cid] || {}, a = after[cid] || {};
+    const fields = new Set([...Object.keys(b), ...Object.keys(a)]);
+    for (const f of fields) {
+      const bv = Number(b[f] ?? 0), av = Number(a[f] ?? 0);
+      if (bv !== av) diffs.push({ client_id: cid, field: f, before: bv, after: av });
+    }
+  }
+  return { matched: diffs.length === 0, diffs };
 }
 
 let _clientLocReady = false;

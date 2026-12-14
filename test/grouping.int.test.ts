@@ -16,7 +16,7 @@ async function login(email: string, password: string): Promise<string> {
   return (await (await post("/api/auth/login", { email, password })).json() as { token: string }).token;
 }
 const db = () => env.DB as D1Database;
-let saTok: string, cliTok: string;
+let saTok: string, sa2Tok: string, cliTok: string;
 
 beforeAll(async () => {
   const d = db();
@@ -51,11 +51,18 @@ beforeAll(async () => {
   }
   // An unrelated client that must NOT be suggested.
   await d.prepare("INSERT OR IGNORE INTO clients (id,name,legal_name,gstin,contact_email,zoho_contact_id,active) VALUES ('cg-x','Service Masters','Service Masters Ltd','27ZZZZZ9999Z1Z0','hi@servicemasters.in','ZC-X',1)").run();
+  // Dedicated records for the execute/undo lifecycle (kept apart from the candidate fixture).
+  await d.prepare("INSERT OR IGNORE INTO clients (id,name,legal_name,gstin,contact_email,zoho_contact_id,address,active) VALUES ('cg-l1','Acme HQ','Acme India Pvt Ltd - HQ','29AAACA1111A1Z5','ops@acme.in','ZA-HQ','MG Road, Bengaluru',1)").run();
+  await d.prepare("INSERT OR IGNORE INTO clients (id,name,legal_name,gstin,contact_email,zoho_contact_id,address,active) VALUES ('cg-l2','Acme Depot','Acme India Pvt Ltd - Depot','29AAACA1111A1Z5','ap@acme.in','ZA-DP','HITEC City, Hyderabad',1)").run();
+
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sag','sag@sp.test','SEED:pw123','super_admin','SA','SP','SA',1,NULL)").run();
+  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sag2','sag2@sp.test','SEED:pw123','super_admin','S2','SP','S2',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-clig','clig@sp.test','SEED:pw123','client_admin','CL','SP','CL',1,'cg-fw')").run();
   saTok = await login("sag@sp.test", "pw123");
+  sa2Tok = await login("sag2@sp.test", "pw123");
   cliTok = await login("clig@sp.test", "pw123");
 });
+async function setFlag(on: boolean) { await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('multisite_grouping',?)").bind(on ? "1" : "0").run(); }
 
 describe("R1b grouping — candidates (read-only suggestion)", () => {
   it("is Super-Admin only", async () => {
@@ -93,5 +100,47 @@ describe("R1b grouping — impact preview (read-only)", () => {
     expect(r.billing.mode).toBe("separate");
     expect(r.billing.entities).toBe(3);
     expect(r.flags).toContain("SEPARATE_BILLING_PROPOSED");
+  });
+});
+
+describe("R1b grouping — propose → approve → execute → undo (maker-checker)", () => {
+  // One test: per-test storage isolation rolls back writes between `it`s, so the whole
+  // lifecycle (flag, the created group, the links) must live in a single test.
+  it("drives the full maker-checker lifecycle and reconciles", async () => {
+    // Flag gate first.
+    await setFlag(false);
+    const off = await post("/api/admin/grouping", { legal_group_name: "Acme Group", members: [{ client_id: "cg-l1" }, { client_id: "cg-l2" }] }, saTok);
+    expect(off.status).toBe(403);
+    expect((await off.json() as any).code).toBe("E_FLAG_OFF");
+
+    // Maker proposes — nothing linked yet.
+    await setFlag(true);
+    const prop = await (await post("/api/admin/grouping", { legal_group_name: "Acme Group", display_name: "Acme", members: [{ client_id: "cg-l1", site_name: "Acme HQ" }, { client_id: "cg-l2", site_name: "Acme Depot" }] }, saTok)).json() as any;
+    expect(prop.state).toBe("proposed");
+    const gid = prop.id;
+    expect(((await db().prepare("SELECT COUNT(*) AS n FROM clients WHERE group_id=?").bind(gid).first()) as any).n).toBe(0);
+
+    // Maker cannot approve their own grouping.
+    const self = await post(`/api/admin/grouping/${gid}/approve`, {}, saTok);
+    expect(self.status).toBe(409);
+    expect((await self.json() as any).code).toBe("E_SAME_APPROVER");
+
+    // A different super admin approves; execute links the records and reconciles.
+    expect((await post(`/api/admin/grouping/${gid}/approve`, {}, sa2Tok)).status).toBe(200);
+    const ex = await (await post(`/api/admin/grouping/${gid}/execute`, {}, sa2Tok)).json() as any;
+    expect(ex.state).toBe("executed");
+    expect(ex.reconciliation.matched).toBe(true);       // grouping changed no counts
+    expect(((await db().prepare("SELECT COUNT(*) AS n FROM clients WHERE group_id=?").bind(gid).first()) as any).n).toBe(2);
+
+    // Execute cannot be repeated.
+    const again = await post(`/api/admin/grouping/${gid}/execute`, {}, sa2Tok);
+    expect(again.status).toBe(409);
+    expect((await again.json() as any).code).toBe("E_BAD_STATE");
+
+    // Undo restores the standalone records (no new transaction exists yet).
+    expect((await post(`/api/admin/grouping/${gid}/undo`, {}, saTok)).status).toBe(200);
+    expect(((await db().prepare("SELECT COUNT(*) AS n FROM clients WHERE group_id=?").bind(gid).first()) as any).n).toBe(0);
+    const g = await (await get(`/api/admin/grouping/${gid}`, saTok)).json() as any;
+    expect(g.group.state).toBe("undone");
   });
 });

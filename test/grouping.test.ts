@@ -2,7 +2,7 @@
 // Kept pure so the candidate/billing logic — the part that can actually be wrong — is tested
 // without the Workers HTTP pool. The endpoint round-trip is covered lightly in grouping.int.test.ts.
 import { describe, it, expect } from "vitest";
-import { panFromGstin, emailDomain, legalNameStem, groupingSignals, proposeBillingMode, multisiteGroupingEnabled } from "../src/index";
+import { panFromGstin, emailDomain, legalNameStem, groupingSignals, proposeBillingMode, multisiteGroupingEnabled, canApproveGrouping, groupingStateCanTransition, reconcileSnapshots } from "../src/index";
 
 describe("panFromGstin", () => {
   it("extracts the 10-char PAN embedded at positions 3–12 of a GSTIN", () => {
@@ -94,5 +94,49 @@ describe("multisiteGroupingEnabled", () => {
     expect(multisiteGroupingEnabled("")).toBe(false);
     expect(multisiteGroupingEnabled("0")).toBe(false);
     expect(multisiteGroupingEnabled(null)).toBe(false);
+  });
+});
+
+describe("canApproveGrouping (maker ≠ checker)", () => {
+  it("rejects the preparer approving their own grouping", () => {
+    expect(canApproveGrouping("u1", "u1")).toBe(false);
+  });
+  it("allows a different super admin", () => {
+    expect(canApproveGrouping("u1", "u2")).toBe(true);
+  });
+  it("rejects a blank approver", () => {
+    expect(canApproveGrouping("u1", "")).toBe(false);
+    expect(canApproveGrouping("u1", null)).toBe(false);
+  });
+});
+
+describe("groupingStateCanTransition", () => {
+  it("permits only the linear path + undo-from-executed", () => {
+    expect(groupingStateCanTransition("proposed", "approved")).toBe(true);
+    expect(groupingStateCanTransition("approved", "executed")).toBe(true);
+    expect(groupingStateCanTransition("executed", "undone")).toBe(true);
+  });
+  it("rejects skips, repeats and dead-ends", () => {
+    expect(groupingStateCanTransition("proposed", "executed")).toBe(false);  // can't skip approval
+    expect(groupingStateCanTransition("approved", "approved")).toBe(false);  // no double-approve
+    expect(groupingStateCanTransition("executed", "executed")).toBe(false);  // no double-execute
+    expect(groupingStateCanTransition("undone", "approved")).toBe(false);    // terminal
+    expect(groupingStateCanTransition(null, "approved")).toBe(false);
+  });
+});
+
+describe("reconcileSnapshots", () => {
+  it("matches when every counted figure is identical (grouping changed nothing)", () => {
+    const b = { a: { users: 3, total_orders: 10, open_orders: 2 }, c: { users: 1, total_orders: 4, open_orders: 0 } };
+    const r = reconcileSnapshots(b, JSON.parse(JSON.stringify(b)));
+    expect(r.matched).toBe(true);
+    expect(r.diffs).toEqual([]);
+  });
+  it("reports the exact field that drifted", () => {
+    const b = { a: { users: 3, total_orders: 10 } };
+    const a = { a: { users: 3, total_orders: 9 } };
+    const r = reconcileSnapshots(b, a);
+    expect(r.matched).toBe(false);
+    expect(r.diffs).toEqual([{ client_id: "a", field: "total_orders", before: 10, after: 9 }]);
   });
 });
