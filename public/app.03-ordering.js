@@ -491,7 +491,7 @@ function removeAdhocImage() {
 async function showAdhocOrderModal() {
   APP._adhocLines = [{ desc:'', qty:1, uom:'' }];
   APP._adhocImage = null;
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClientRole = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
 
   // Ops roles pick which client the request is for; client roles order for themselves.
   let clientPicker = '';
@@ -569,7 +569,7 @@ async function submitAdhocOrder() {
   const lines = (APP._adhocLines||[]).filter(l => (l.desc||'').trim() && Number(l.qty) > 0);
   if (!lines.length) { showToast('Add at least one item with a description and quantity', 'error'); return; }
 
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClientRole = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
   let clientId = APP.user?.client_id || '__self__';
   if (!isClientRole) {
     clientId = document.getElementById('adhoc-client')?.value || '';
@@ -963,7 +963,7 @@ function updateMoqHint(sku) {
 function renderCatalogItems(items) {
   if (!items.length) return `<div style="padding:32px;text-align:center;color:var(--text-muted);grid-column:1/-1">No items match your search</div>`;
   const view = APP._catalogView || 'tile';
-  const isClient = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClient = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
 
   if (view === 'list') {
     return `<div style="background:var(--surface);border-radius:12px;border:1px solid var(--border);overflow:hidden">
@@ -1280,7 +1280,7 @@ function poCollect() {
 async function submitOrder() {
   if (!APP.cart.length) { showToast('Cart is empty', 'error'); return; }
 
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClientRole = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
   const grand = APP.cart.reduce((s,i)=>s+i.qty*i.unit_price,0)*1.18;
   const summary = `
     <div class="cart-row cart-total" style="margin-bottom:8px"><span>Grand Total</span><span>${fmt(grand)}</span></div>
@@ -1328,7 +1328,7 @@ async function submitOrder() {
 }
 
 async function confirmOrder(saveAsDraft) {
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClientRole = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
   const clientId = isClientRole ? (APP.user.client_id || '__self__') : document.getElementById('order-client')?.value;
   if (!isClientRole && !clientId) { showToast('Select a client', 'error'); return; }
 
@@ -1385,7 +1385,7 @@ async function confirmOrder(saveAsDraft) {
 
 async function saveDraft() {
   if (!APP.cart.length) { showToast('Cart is empty', 'error'); return; }
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClientRole = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
   const grand = APP.cart.reduce((s,i)=>s+i.qty*i.unit_price,0)*1.18;
   const summary = `
     <div class="cart-row cart-total" style="margin-bottom:8px"><span>Grand Total</span><span>${fmt(grand)}</span></div>

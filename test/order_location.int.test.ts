@@ -378,6 +378,32 @@ describe("R3 all-sites overview and per-site user assignment", () => {
   });
 });
 
+describe("order transitions are staff-only for client roles (security)", () => {
+  it("a client role cannot drive staff transitions, but CAN submit/discard its own draft", async () => {
+    // Staff-only transitions on a fulfilment-stage order → 403 for a client user.
+    await db().prepare("INSERT OR REPLACE INTO orders (id,client_id,created_by,status,location_id,revision,created_at) VALUES ('o-appr','cM','u-ops','APPROVED','locEGL',1,datetime('now'))").run();
+    const ack = await post("/api/orders/o-appr/transition", { to: "ACKNOWLEDGED" }, cliuTok);
+    expect(ack.status).toBe(403);
+    expect((await ack.json() as any).code).toBe("E_STAFF_ONLY");
+    const cancel = await post("/api/orders/o-appr/transition", { to: "CANCELLED" }, cliuTok);   // cancel after approval = staff only
+    expect(cancel.status).toBe(403);
+    // A client MAY submit their own draft.
+    await db().prepare("INSERT OR REPLACE INTO orders (id,client_id,created_by,status,location_id,revision,created_at) VALUES ('o-draft','cM','u-cliu','DRAFT','locEGL',1,datetime('now'))").run();
+    const sub = await post("/api/orders/o-draft/transition", { to: "SUBMITTED" }, cliuTok);
+    expect(sub.status).toBe(200);
+  });
+  it("a client cannot transition ANOTHER client's order (object-level scope)", async () => {
+    await db().prepare("INSERT OR REPLACE INTO orders (id,client_id,created_by,status,created_at) VALUES ('o-xcl','cOther','u-ops','DRAFT',datetime('now'))").run();
+    const r = await post("/api/orders/o-xcl/transition", { to: "SUBMITTED" }, cliuTok);
+    expect(r.status).toBe(403);
+    expect((await r.json() as any).code).toBe("E_STAFF_ONLY");
+  });
+  it("internal staff keep the full lifecycle", async () => {
+    await db().prepare("INSERT OR REPLACE INTO orders (id,client_id,created_by,status,location_id,revision,created_at) VALUES ('o-staff','cM','u-ops','APPROVED','locEGL',1,datetime('now'))").run();
+    expect((await post("/api/orders/o-staff/transition", { to: "ACKNOWLEDGED" }, opsTok)).status).toBe(200);
+  });
+});
+
 describe("orders list exposes the client display name", () => {
   it("returns client_display_name alongside the legal client_name", async () => {
     await db().prepare("UPDATE clients SET display_name='ServiceNow' WHERE id='cM'").run();

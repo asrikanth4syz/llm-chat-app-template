@@ -193,7 +193,7 @@ async function renderVendors(el) {
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn btn-secondary" ${dataAct('navigate', 'procurement')}>View POs</button>
-      ${!['client_admin','client_user','client_approver','vendor_admin','vendor_user','delivery_exec'].includes(APP.user?.role) ? '<button class="btn btn-secondary" '+dataAct('goImportVendors')+'>⬆ Import CSV</button>' : ''}
+      ${!['client_admin','client_user','client_approver','site_admin','vendor_admin','vendor_user','delivery_exec'].includes(APP.user?.role) ? '<button class="btn btn-secondary" '+dataAct('goImportVendors')+'>⬆ Import CSV</button>' : ''}
       <button class="btn btn-gold" ${dataAct('addVendorModal')}>${iconPlus(14)} Add Vendor</button>
     </div>
   </div>

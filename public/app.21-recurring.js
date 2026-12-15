@@ -13,7 +13,7 @@ const REC_STATUS_COLOR = {
   'Pending approval': 'var(--amber-text,#996100)', 'Approved': 'var(--success)',
   'Delivered': 'var(--success)', 'Cancelled': 'var(--danger)', 'Generated': 'var(--navy)',
 };
-function recIsClient() { return ['client_admin', 'client_approver', 'client_user'].includes(APP.user?.role || ''); }
+function recIsClient() { return ['client_admin', 'client_approver', 'client_user', 'site_admin'].includes(APP.user?.role || ''); }
 function recBadge(s) {
   const c = REC_STATUS_COLOR[s] || 'var(--text-muted)';
   return `<span class="badge" style="color:${c};border:1px solid ${c};background:transparent;font-weight:700">${h(s)}</span>`;

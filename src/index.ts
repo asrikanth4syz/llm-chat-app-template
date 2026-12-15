@@ -11452,6 +11452,21 @@ async function handleTransitionOrder(request: Request, env: Env, path: string): 
   const allowed = ORDER_FSM[order.status] || [];
   if (!allowed.includes(body.to)) return json({error:`Cannot transition from ${order.status} to ${body.to}`}, 400);
 
+  // SECURITY — the order lifecycle is staff-driven. An external (client-side / vendor) user
+  // may ONLY: submit or discard their OWN draft, or approve their own order (further gated
+  // below). Every other transition — cancel after submit, acknowledge, inventory, pick,
+  // ship, partially-close, close — is internal-staff only. Also enforce object-level scope
+  // (§6): an external user can act only on their own client's order. Internal roles are
+  // unaffected and keep the full FSM.
+  if (isExternalRole(user!.role)) {
+    const sameClient = CLIENT_ROLES.includes(user!.role) && !!user!.client_id && String(user!.client_id) === String(order.client_id);
+    const draftAction = order.status === "DRAFT" && ["SUBMITTED", "PENDING_APPROVAL", "CANCELLED"].includes(body.to);
+    const isApproval = body.to === "APPROVED";   // the approve path has its own approver/amendment gating below
+    if (!sameClient || !(draftAction || isApproval)) {
+      return json({ error: "This action is handled by the VistarOne team.", code: "E_STAFF_ONLY" }, 403);
+    }
+  }
+
   // An amendment awaiting approval is the CLIENT's decision. Ops/admin raised the
   // change; only the client (approver or admin for that order's client) may
   // approve it — so nobody can self-approve a change to a client's own order.

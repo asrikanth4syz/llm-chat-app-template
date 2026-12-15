@@ -1780,7 +1780,7 @@ async function toggleClientActive(id, name, active) {
    SERVICE DESK
    ============================================================ */
 // ── Service-desk helpers: unread tracking + 48h reopen window ──
-const TK_RAISER_ROLES = ['client_admin','client_user','client_approver','vendor_admin','vendor_user'];
+const TK_RAISER_ROLES = ['client_admin','client_user','client_approver','site_admin','vendor_admin','vendor_user'];
 // Parse a SQLite 'YYYY-MM-DD HH:MM:SS' (UTC) or ISO timestamp to epoch ms.
 function tkParseTs(s){ const ms = Date.parse(String(s||'').replace(' ','T').replace(/Z?$/,'Z')); return isNaN(ms)?0:ms; }
 // Per-viewer "last seen" map, kept in localStorage (a convenience only).
@@ -1805,7 +1805,7 @@ async function renderServiceDesk(el) {
   if (!allTickets) return;
   APP._sdTicketsById = Object.fromEntries(allTickets.map(t=>[t.id,t]));
 
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClientRole = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
 
   // Client filter (platform/admin users only)
   const clientOptions = isClientRole ? [] :
@@ -1833,7 +1833,7 @@ async function renderServiceDesk(el) {
   function ticketCard(t) {
     const pm = PRIORITY_META[t.priority] || PRIORITY_META.MEDIUM;
     const sm = STATUS_META[t.status] || STATUS_META.OPEN;
-    const isClient = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+    const isClient = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
     const isRaiserRole = isClient || ['vendor_admin','vendor_user'].includes(APP.user?.role);
     return `
     <div style="background:var(--surface);border-radius:12px;box-shadow:0 1px 4px rgba(0,0,0,.08);padding:16px 20px;margin-bottom:10px;border-left:4px solid ${pm.color}">
@@ -1876,7 +1876,7 @@ async function renderServiceDesk(el) {
     </div>`;
   }
 
-  const isClient = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClient = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
 
   el.innerHTML = `
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
@@ -2002,7 +2002,7 @@ async function viewTicketModal(id) {
     if (all) { APP._sdTicketsById = Object.fromEntries(all.map(x=>[x.id,x])); t = APP._sdTicketsById[id]; }
   }
   if (!t) { showToast('Ticket not found', 'error'); return; }
-  const isRaiserRole = ['client_admin','client_user','client_approver','vendor_admin','vendor_user'].includes(APP.user?.role);
+  const isRaiserRole = ['client_admin','client_user','client_approver','site_admin','vendor_admin','vendor_user'].includes(APP.user?.role);
   const pmColor = t.priority==='HIGH' ? '#dc2626' : t.priority==='MEDIUM' ? '#d97706' : '#2563eb';
   const smColor = t.status==='RESOLVED' ? '#059669' : t.status==='CLOSED' ? '#6b7280' : t.status==='IN_PROGRESS' ? '#2563eb' : '#d97706';
   openModal(`Ticket ${t.id}`, `
@@ -2049,7 +2049,7 @@ async function viewTicketModal(id) {
   loadTicketChat(id);
 }
 
-const RAISER_ROLES_SET = ['client_admin','client_user','client_approver','vendor_admin','vendor_user'];
+const RAISER_ROLES_SET = ['client_admin','client_user','client_approver','site_admin','vendor_admin','vendor_user'];
 
 // Render one comment's attachment (image inline, everything else as a download chip).
 function tkAttachmentHtml(c, onDark) {

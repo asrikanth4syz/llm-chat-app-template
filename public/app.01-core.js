@@ -968,9 +968,9 @@ const ACTION_PAGES = {
   // Admin full-page order view (#order_view/<id>) — reached from the Order Queue.
   order_view:       ['super_admin', 'ops_admin'],
   // Client order detail (#client_order/<id>) — reached from the client My Orders list.
-  client_order:     ['client_admin', 'client_approver', 'client_user'],
+  client_order:     ['client_admin', 'client_approver', 'client_user', 'site_admin'],
   // Phase 2: Track Delivery is now a tab inside the client "My Orders" hub.
-  track_delivery:   ['client_admin', 'client_approver', 'client_user'],
+  track_delivery:   ['client_admin', 'client_approver', 'client_user', 'site_admin'],
   // Phase 3: the delivery sub-pages are now tabs inside the "Deliveries" hub
   // (page id `delivery`). They stay reachable off-nav so existing deep links
   // (dashboard shortcuts, post-action redirects) keep working for these roles.

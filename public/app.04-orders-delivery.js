@@ -178,7 +178,7 @@ async function myOrdersHubTab(k) {
 async function renderMyOrders(el) {
   const orders = await api('/orders');
   if (!orders) return;
-  const isClient = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClient = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
 
   if (isClient) {
     injectMyOrdersCss();
@@ -751,7 +751,7 @@ async function saveOrderItemDelay(itemId) {
 
 async function viewOrder(id) {
   // Clients get the dedicated client-safe order page, not this (shared) modal.
-  if (['client_admin','client_user','client_approver'].includes(APP.user?.role||'')) { openClientOrder(id); return; }
+  if (['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'')) { openClientOrder(id); return; }
   const [order, comments, dcRes, allocations, drill] = await Promise.all([
     api('/orders/' + id),
     api('/orders/' + id + '/comments'),
@@ -809,7 +809,7 @@ async function viewOrder(id) {
   // Figures straight from the per-line ordered/delivered qty; counts from the
   // full/partial/pending split above. Percentages are relative to Ordered, items
   // and qty computed separately, rounded, divide-by-zero guarded.
-  const isClientView = ['client_admin','client_user','client_approver'].includes(APP.user?.role||'');
+  const isClientView = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'');
   const ordItems = dLines.length;
   const ordQty   = dLines.reduce((s,l)=>s+(Number(l.qty_ordered)||0),0) || orderedUnits;
   const delItems = itFull;                                              // count of FULL items
@@ -884,8 +884,8 @@ async function viewOrder(id) {
           <div><b>${dc.dc_number||dc.id}</b> — ${statusBadge(dc.status)}</div>
           <div style="display:flex;gap:4px">
             <button class="btn btn-secondary btn-sm" ${dataActEl('toggleDCItemsInline', dc.id)}>View Items</button>
-            ${dc.status==='SCHEDULED'&&!['client_admin','client_user','client_approver'].includes(APP.user?.role||'')?`<button class="btn btn-primary btn-sm" ${dataActClose('dispatchDCModal', dc.id)}>Dispatch</button>`:''}
-            ${dc.status==='IN_TRANSIT'&&!['client_admin','client_user','client_approver'].includes(APP.user?.role||'')?`<button class="btn btn-success btn-sm" ${dataActClose('markDelivered', dc.id)}>Confirm Delivery</button>`:''}
+            ${dc.status==='SCHEDULED'&&!['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'')?`<button class="btn btn-primary btn-sm" ${dataActClose('dispatchDCModal', dc.id)}>Dispatch</button>`:''}
+            ${dc.status==='IN_TRANSIT'&&!['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'')?`<button class="btn btn-success btn-sm" ${dataActClose('markDelivered', dc.id)}>Confirm Delivery</button>`:''}
           </div>
         </div>
         ${dc.driver_name?`<div style="margin-top:6px;font-size:.85rem;color:var(--text-muted)">Driver: ${dc.driver_name} · Vehicle: ${dc.vehicle_no||'—'}</div>`:''}
@@ -903,7 +903,7 @@ async function viewOrder(id) {
 
   // Per-item delivery status (opt-in per client). Ops (with the client enabled)
   // can flag a line; the chip that results is visible to everyone incl. the client.
-  const canFlagDelay = !['client_admin','client_user','client_approver'].includes(APP.user?.role||'') && Number(order.client_delay_tracking) === 1;
+  const canFlagDelay = !['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'') && Number(order.client_delay_tracking) === 1;
   const delayCell = (i) => {
     let out = lineDelayChip(i);
     if (canFlagDelay) out += `<div style="margin-top:4px"><button class="btn btn-secondary btn-sm" style="padding:3px 9px;font-size:.7rem" ${dataAct('orderItemDelayModal', i.id)}>⏱ ${i.line_status && i.line_status!=='on_track' ? 'Edit status' : 'Flag / ETA'}</button></div>`;
@@ -955,7 +955,7 @@ async function viewOrder(id) {
       <button class="btn btn-primary btn-sm" ${dataAct('addOrderComment', id)}>Post</button>
     </div>`;
 
-  const isOpsRole = !['client_admin','client_user','client_approver'].includes(APP.user?.role||'');
+  const isOpsRole = !['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'');
   const today = new Date().toISOString().slice(0,10);
   const pdd = order.predicted_delivery_date;
   const pddIsLate = pdd && pdd < today && !['CLOSED','CANCELLED'].includes(order.status);
@@ -1073,13 +1073,13 @@ async function viewOrder(id) {
     ${orderSection('Comments', (comments||[]).length ? `${comments.length}` : '', commentsHtml, false)}`,
     (() => {
       const s = order.status;
-      const opsRole = !['client_admin','client_user','client_approver'].includes(APP.user?.role||'');
+      const opsRole = !['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'');
       // A pending amendment must be approved by the client, not ops/admin.
       const isPendingAmend = s==='PENDING_APPROVAL' && Number(order.revision||1)>1
         && order.amendments && order.amendments[0] && Number(order.amendments[0].revision)===Number(order.revision);
       const footer = [`<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`];
       if (isPendingAmend) {
-        const canClientApprove = ['client_admin','client_approver'].includes(APP.user?.role||'');
+        const canClientApprove = ['client_admin','client_approver','site_admin'].includes(APP.user?.role||'');
         if (opsRole)
           footer.push(`<span class="badge badge-warning" style="padding:8px 12px">⏳ Awaiting client approval of the change</span>`);
         else if (canClientApprove) {
@@ -2319,7 +2319,7 @@ async function renderClientOrder(el) {
   }).join('')}</div>`;
 
   // A change our team made that is waiting for THIS client to approve (unchanged).
-  const isApprover = ['client_admin', 'client_approver'].includes(APP.user?.role || '');
+  const isApprover = ['client_admin', 'client_approver', 'site_admin'].includes(APP.user?.role || '');
   const amendReviewHtml = o.awaiting_amendment_approval ? `
   <section class="card" style="border:1px solid var(--gold-border);background:var(--amber-bg)" aria-label="Changes awaiting your approval">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="font-size:1.1rem">✏️</span>
@@ -2608,7 +2608,7 @@ function cancelOrder(id) {
 async function confirmCancelOrder(id) {
   const res = await api(`/orders/${id}/transition`, { method:'POST', body: JSON.stringify({ to:'CANCELLED', note:'Cancelled by client' }) });
   closeModal();
-  const isClient = ['client_admin','client_user','client_approver'].includes(APP.user?.role||'');
+  const isClient = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'');
   if (res) { showToast(`Order ${id} cancelled`); navigate(isClient ? 'my_orders' : 'orders'); }
 }
 
@@ -2656,7 +2656,7 @@ function clearDraftEditState() {
 // Where to land after a draft edit — clients have "My Orders", ops the Order Queue.
 // (navigate() to a page the role can't access shows "not available for your role".)
 function draftListPage() {
-  return ['client_admin', 'client_user', 'client_approver'].includes(APP.user?.role || '') ? 'my_orders' : 'orders';
+  return ['client_admin', 'client_user', 'client_approver', 'site_admin'].includes(APP.user?.role || '') ? 'my_orders' : 'orders';
 }
 
 async function editDraftOrder(id, force) {
@@ -3521,7 +3521,7 @@ async function renderTrackDelivery(el) {
   ]);
   if (!dcs) return;
 
-  const isClient = ['client_admin','client_user','client_approver'].includes(APP.user?.role);
+  const isClient = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
   const nowMonth = new Date().toISOString().slice(0,7);
   const scheduledDCs  = dcs.filter(d => d.status === 'SCHEDULED');
   const inTransitDCs  = dcs.filter(d => d.status === 'IN_TRANSIT');
@@ -4337,7 +4337,7 @@ function oqSetItemView(view) {
 }
 
 function orderQueueActions(o) {
-  const isClient = ['client_admin','client_user','client_approver'].includes(APP.user?.role||'');
+  const isClient = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role||'');
   if (isClient) {
     return `<div style="display:flex;gap:6px;align-items:center">${statusBadge(o.status)}<button class="btn btn-secondary btn-sm" ${dataAct('viewOrder', o.id)}>View</button></div>`;
   }
@@ -4692,7 +4692,7 @@ async function oqConsolOpen() {
   APP._consolData = d; renderConsolModal(d);
 }
 function consolStatusChip(status) {
-  if (['client_admin', 'client_user', 'client_approver'].includes(APP.user?.role || '') && typeof moLifecycle === 'function') {
+  if (['client_admin', 'client_user', 'client_approver', 'site_admin'].includes(APP.user?.role || '') && typeof moLifecycle === 'function') {
     const l = moLifecycle(status); return `<span style="font-size:.66rem;font-weight:700;border-radius:5px;padding:2px 8px;background:${l.color}22;color:${l.color}">${h(l.label)}</span>`;
   }
   return (typeof statusBadge === 'function') ? statusBadge(status) : h(status);

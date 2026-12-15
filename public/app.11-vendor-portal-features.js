@@ -611,7 +611,7 @@ async function saveDunningRule() {
 async function renderImportData(el) {
   const jobs = await api('/import-jobs') || [];
   window._importJobs = jobs;
-  const canImportVendors = APP.user && !['client_admin','client_user','client_approver','vendor_admin','vendor_user','delivery_exec'].includes(APP.user.role);
+  const canImportVendors = APP.user && !['client_admin','client_user','client_approver','site_admin','vendor_admin','vendor_user','delivery_exec'].includes(APP.user.role);
   // Inventory import (catalogue/pricing/cost rewrite) is Super Admin only.
   const canImportInventory = APP.user?.role === 'super_admin';
   let startTab = APP._importDefaultTab || (canImportInventory ? 'inventory' : 'orders');
