@@ -331,6 +331,19 @@ describe("R3 all-sites overview and per-site user assignment", () => {
     expect(ids).not.toContain("o-oth");     // another client → never
   });
 
+  it("login self-heals a Site Admin left with no client_id (derives it from their assigned site)", async () => {
+    // Simulate an account orphaned by the old bug: a site_admin with NO client_id, but assigned to a site.
+    await db().prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-orph','orph@sp.test','SEED:pw123','site_admin','Orphan','ServiceNow India','OR',1,NULL)").run();
+    await db().prepare("UPDATE users SET client_id=NULL WHERE id='u-orph'").run();
+    await db().prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
+    await db().prepare("INSERT OR IGNORE INTO user_sites (user_id, site_id) VALUES ('u-orph','locEGL')").run();
+    // Login resolves + persists the client from the assigned site (locEGL → cM).
+    const res = await (await post("/api/auth/login", { email: "orph@sp.test", password: "pw123" })).json() as any;
+    expect(res.user.client_id).toBe("cM");
+    const row = await db().prepare("SELECT client_id FROM users WHERE id='u-orph'").first() as any;
+    expect(row.client_id).toBe("cM");
+  });
+
   it("editing a user to Site Admin keeps (does not wipe) their client link", async () => {
     await db().prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id,location_id) VALUES ('u-tosa','tosa@sp.test','SEED:pw123','client_user','ToSA','ServiceNow India','TS',1,'cM','locEGL')").run();
     const res = await patch("/api/users/u-tosa", { role: "site_admin", location_id: "locEGL" }, opsTok);

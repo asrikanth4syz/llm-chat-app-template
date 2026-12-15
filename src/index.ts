@@ -8910,14 +8910,25 @@ async function handleOTPVerify(request: Request, env: Env): Promise<Response> {
 }
 
 async function issueToken(row: Record<string,string>, env: Env): Promise<Response> {
+  // Self-heal a client-side account left with no client_id (the earlier site_admin bug):
+  // derive it from their assigned site / email domain and persist it, so the token — and
+  // everything that reads it (My Sites, My Statement, scoping) — is correct from this login on.
+  let clientId = row.client_id;
+  if ((!clientId || clientId === "") && CLIENT_ROLES.includes(String(row.role))) {
+    const derived = await deriveClientIdForUser(env, String(row.id), String(row.email || ""));
+    if (derived) {
+      clientId = derived;
+      await env.DB.prepare("UPDATE users SET client_id=? WHERE id=? AND (client_id IS NULL OR client_id='')").bind(derived, row.id).run().catch(() => {});
+    }
+  }
   // For a client user, resolve (and lazily link) their location so the login header can
   // show the location display name even for accounts created before this feature.
-  const loc = await ensureClientUserLocation(env, row.id, row.client_id, row.location_id);
+  const loc = await ensureClientUserLocation(env, row.id, clientId, row.location_id);
   const payload: JWTPayload = {
     sub: row.id, email: row.email, role: row.role,
     name: row.name, org: row.org, initials: row.initials,
     tv: Number(row.token_version) || 0,
-    ...(row.client_id ? { client_id: row.client_id } : {}),
+    ...(clientId ? { client_id: clientId } : {}),
     ...(loc?.location_id ? { location_id: loc.location_id } : {}),
     ...(loc?.location_name ? { location_name: loc.location_name } : {}),
     iat: Math.floor(Date.now()/1000), exp: Math.floor(Date.now()/1000) + 86400*7,
@@ -14899,6 +14910,53 @@ async function ensureClientUserLocation(env: Env, userId: string, clientId: stri
   } catch { return null; }
 }
 
+// Derive the client a client-side user belongs to, for repairing accounts left with no
+// client_id by the earlier site_admin create/patch bug. Two unambiguous sources only:
+//   1) their assigned sites — used only when every assigned site resolves to ONE client;
+//   2) else a UNIQUE active client whose contact-email domain matches the user's email.
+// Returns null when neither is unambiguous (never guesses). Pure read; callers fill NULLs only.
+async function deriveClientIdForUser(env: Env, userId: string, email: string): Promise<string | null> {
+  try {
+    const { results: sr } = await env.DB.prepare(
+      "SELECT DISTINCT cl.client_id AS cid FROM user_sites us JOIN client_locations cl ON cl.id=us.site_id WHERE us.user_id=? AND cl.client_id IS NOT NULL"
+    ).bind(userId).all().catch(() => ({ results: [] as Array<{ cid: string }> }));
+    const cids = [...new Set((sr as Array<{ cid: string }>).map(r => String(r.cid)).filter(Boolean))];
+    if (cids.length === 1) return cids[0];
+  } catch { /* table may not exist yet */ }
+  try {
+    const at = String(email || "").lastIndexOf("@");
+    if (at >= 0) {
+      const dom = String(email).slice(at + 1).toLowerCase();
+      if (dom.includes(".")) {
+        const { results: cm } = await env.DB.prepare(
+          "SELECT id FROM clients WHERE active=1 AND lower(substr(contact_email, instr(contact_email,'@')+1))=? LIMIT 2"
+        ).bind(dom).all().catch(() => ({ results: [] as Array<{ id: string }> }));
+        if ((cm as Array<{ id: string }>).length === 1) return String((cm as Array<{ id: string }>)[0].id);
+      }
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+// One-time repair for client-side users (site_admin / client_user / approver / admin) left
+// with no client_id. Idempotent (fills NULLs only, from an unambiguous source); safe to re-run.
+let _clientLinkBackfillDone = false;
+async function ensureClientLinkBackfill(env: Env): Promise<void> {
+  if (_clientLinkBackfillDone) return;
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT id, email FROM users WHERE active=1 AND role IN ('site_admin','client_user','client_approver','client_admin') AND (client_id IS NULL OR client_id='')"
+    ).all();
+    for (const u of results as Array<{ id: string; email: string }>) {
+      const cid = await deriveClientIdForUser(env, String(u.id), String(u.email || ""));
+      if (cid) {
+        await env.DB.prepare("UPDATE users SET client_id=? WHERE id=? AND (client_id IS NULL OR client_id='')").bind(cid, u.id).run().catch(() => {});
+      }
+    }
+    _clientLinkBackfillDone = true;
+  } catch { /* non-fatal — the login-time fix still repairs a user when they sign in */ }
+}
+
 // Resolve a client-location id to its client + names, for linking a user to a location.
 async function resolveUserLocation(env: Env, locationId: string): Promise<{ location_id: string; client_id: string; client_name: string; location_name: string } | null> {
   const row = await env.DB.prepare(
@@ -17315,6 +17373,7 @@ async function handleListUsers(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   await ensureUserLocationBackfill(env);
+  await ensureClientLinkBackfill(env);   // repair client-side users left with no client_id (site_admin bug)
   const {results} = await env.DB.prepare(
     `SELECT u.id,u.email,u.role,u.name,u.org,u.initials,u.active,u.two_fa_enabled,u.created_at,u.client_id,u.location_id,
             cl.display_name AS location_name, c.name AS client_name
