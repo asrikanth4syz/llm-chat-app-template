@@ -5,7 +5,7 @@ import {
   periodWindow, nextPeriodStart, floorMinimum, validateBudgetAmount, changeDelta,
   decideRevisionStatus, poBalance, summarizeLedger, evaluateOrderWarnings, type PeriodType,
 } from "./budget_po";
-import { pickEffectivePrice, type ResolvedPrice } from "./pricing";
+import { pickEffectivePriceTiered, type ResolvedPrice, type PriceTier } from "./pricing";
 import {
   periodsBetween, periodContaining, invoiceTargetDate, submissionTargetDate,
   deriveSubmission, money as billMoney, type BillingFrequency, BILLING_FREQUENCIES,
@@ -8468,6 +8468,7 @@ export default {
       if (path.match(/^\/api\/users\/[^/]+\/sites$/)           && (method==="GET"||method==="PUT")) return handleUserSites(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/approver$/)        && (method==="GET"||method==="PUT")) return handleSiteApprover(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/users$/)           && (method==="GET"||method==="PUT")) return handleSiteUsers(request,env,path);
+      if (path.match(/^\/api\/sites\/[^/]+\/prices$/)          && (method==="GET"||method==="PUT")) return handleSitePrices(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+$/)   && method==="PATCH") return handlePatchUser(request,env,path);
 
       // Profile (self)
@@ -10264,24 +10265,35 @@ async function ensurePricingSchema(env: Env): Promise<void> {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS client_price_history ( id TEXT PRIMARY KEY, client_id TEXT NOT NULL, sku TEXT NOT NULL, price REAL NOT NULL, effective_from TEXT NOT NULL, created_by TEXT, created_by_name TEXT, note TEXT, created_at TEXT DEFAULT (datetime('now')) )").run().catch(() => {});
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_client_price_history ON client_price_history (client_id, sku, effective_from)").run().catch(() => {});
   await env.DB.prepare("ALTER TABLE order_items ADD COLUMN price_source TEXT").run().catch(() => {});
+  // Multi-Site R4: a site's own dated agreed prices (highest priority in the resolver).
+  // Dated, like client prices; a site that has none simply inherits the client/universal price.
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_price_history ( id TEXT PRIMARY KEY, site_id TEXT NOT NULL, sku TEXT NOT NULL, price REAL NOT NULL, effective_from TEXT NOT NULL, created_by TEXT, created_by_name TEXT, note TEXT, created_at TEXT DEFAULT (datetime('now')) )").run().catch(() => {});
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_site_price_history ON site_price_history (site_id, sku, effective_from)").run().catch(() => {});
   _pricingReady = true;
 }
-// The one price resolver: the client's dated agreed price in effect on refDate, else
-// their legacy undated catalog price, else the universal/standard price. Used by order
-// creation and amendment so a line is priced the same way everywhere.
-async function resolveClientPrice(env: Env, clientId: string | null | undefined, sku: string, refDate: string): Promise<ResolvedPrice> {
+// The one price resolver (Multi-Site R4): the SITE's dated agreed price in effect on
+// refDate, else the client's dated agreed price, else their legacy undated catalog price,
+// else the universal/standard price. `siteId` is the order's ship-to site (location_id);
+// when absent or the site has no price, it transparently falls back to the client price —
+// so this is safe to call from every pricing path whether or not multi-site is in use.
+async function resolveClientPrice(env: Env, clientId: string | null | undefined, sku: string, refDate: string, siteId?: string | null): Promise<ResolvedPrice> {
   await ensurePricingSchema(env);
   const inv = await env.DB.prepare("SELECT unit_price FROM inventory WHERE sku=?").bind(sku).first() as { unit_price?: number } | null;
   const standard = inv && inv.unit_price != null ? Number(inv.unit_price) : null;
-  let catalogPrice: number | null = null;
-  let hist: { price: number; effective_from: string }[] = [];
+  const tiers: PriceTier[] = [];
+  if (siteId) {
+    const { results } = await env.DB.prepare("SELECT price, effective_from FROM site_price_history WHERE site_id=? AND sku=?").bind(siteId, sku).all();
+    const siteHist = (results as Record<string, unknown>[]).map(r => ({ price: Number(r.price), effective_from: String(r.effective_from) }));
+    tiers.push({ source: "site", history: siteHist, catalogPrice: null });
+  }
   if (clientId) {
     const cat = await env.DB.prepare("SELECT client_price FROM client_catalog WHERE client_id=? AND sku=?").bind(clientId, sku).first() as { client_price?: number | null } | null;
-    catalogPrice = cat && cat.client_price != null ? Number(cat.client_price) : null;
+    const catalogPrice = cat && cat.client_price != null ? Number(cat.client_price) : null;
     const { results } = await env.DB.prepare("SELECT price, effective_from FROM client_price_history WHERE client_id=? AND sku=?").bind(clientId, sku).all();
-    hist = (results as Record<string, unknown>[]).map(r => ({ price: Number(r.price), effective_from: String(r.effective_from) }));
+    const hist = (results as Record<string, unknown>[]).map(r => ({ price: Number(r.price), effective_from: String(r.effective_from) }));
+    tiers.push({ source: "client", history: hist, catalogPrice });
   }
-  return pickEffectivePrice(hist, catalogPrice, standard, refDate);
+  return pickEffectivePriceTiered(tiers, standard, refDate);
 }
 
 async function handleCreateOrder(request: Request, env: Env): Promise<Response> {
@@ -10372,8 +10384,10 @@ async function handleCreateOrder(request: Request, env: Env): Promise<Response> 
   {
     const orderDate = new Date().toISOString().slice(0, 10);
     for (const it of body.items as Array<Record<string, unknown>>) {
-      const r = await resolveClientPrice(env, body.client_id, String(it.sku || ""), orderDate);
-      if (r.known && r.source === "client") { it.unit_price = r.price; it._src = "client"; }
+      const r = await resolveClientPrice(env, body.client_id, String(it.sku || ""), orderDate, locationId);
+      // R4: an agreed SITE price (or, failing that, a client price) re-prices the line;
+      // otherwise the submitted catalogue/ad-hoc price stands.
+      if (r.known && (r.source === "site" || r.source === "client")) { it.unit_price = r.price; it._src = r.source; }
       else it._src = "standard";
     }
   }
@@ -11057,15 +11071,15 @@ async function handleAmendOrder(request: Request, env: Env, path: string): Promi
     if (old && delivered > 0) { it.unit_price = Number(old.unit_price) || 0; it._src = String(old.price_source || "standard"); continue; }
     if (Object.prototype.hasOwnProperty.call(overrides, it.sku)) { it.unit_price = Math.max(0, Number(overrides[it.sku]) || 0); it._src = "override"; overrode = true; continue; }
     if (!old) {
-      // Newly added line: price it at the client's agreed price when one exists; otherwise
-      // keep the submitted (catalogue/ad-hoc) price, which is the standard price.
-      const r = await resolveClientPrice(env, String(order.client_id || ""), it.sku, amendDate);
-      if (r.known && r.source === "client") { it.unit_price = r.price; it._src = "client"; } else it._src = "standard";
+      // Newly added line: price it at the site's agreed price (else the client's) when one
+      // exists; otherwise keep the submitted (catalogue/ad-hoc) price, the standard price.
+      const r = await resolveClientPrice(env, String(order.client_id || ""), it.sku, amendDate, String(order.location_id || ""));
+      if (r.known && (r.source === "site" || r.source === "client")) { it.unit_price = r.price; it._src = r.source; } else it._src = "standard";
       continue;
     }
     if (repAll || repSet.has(it.sku)) {
-      const r = await resolveClientPrice(env, String(order.client_id || ""), it.sku, amendDate);
-      if (r.known && r.source === "client") { it.unit_price = r.price; it._src = "client"; } else { it.unit_price = Number(old.unit_price) || 0; it._src = String(old.price_source || "standard"); }
+      const r = await resolveClientPrice(env, String(order.client_id || ""), it.sku, amendDate, String(order.location_id || ""));
+      if (r.known && (r.source === "site" || r.source === "client")) { it.unit_price = r.price; it._src = r.source; } else { it.unit_price = Number(old.unit_price) || 0; it._src = String(old.price_source || "standard"); }
       continue;
     }
     const oldP = Number(old.unit_price) || 0;
@@ -11217,12 +11231,13 @@ async function handleOrderPricePreview(request: Request, env: Env, path: string)
   for (const it of items) {
     const cur = Number(it.unit_price) || 0, qty = Number(it.qty) || 0;
     const delivered = (deliveredBySku[String(it.sku)] || 0) > 0;
-    const r = await resolveClientPrice(env, String(order.client_id || ""), String(it.sku), today);
-    const repriceable = !delivered && r.known && r.source === "client" && r.price !== cur;
+    const r = await resolveClientPrice(env, String(order.client_id || ""), String(it.sku), today, String(order.location_id || ""));
+    const agreed = r.known && (r.source === "site" || r.source === "client");
+    const repriceable = !delivered && agreed && r.price !== cur;
     const proposed = repriceable ? r.price : cur;
     curSub += cur * qty; propSub += proposed * qty;
     lines.push({ sku: it.sku, name: it.name, qty, current_price: cur, current_source: it.price_source || "standard",
-      client_price: r.known && r.source === "client" ? r.price : null, client_source: r.source, effective_from: r.effective_from,
+      client_price: agreed ? r.price : null, client_source: r.source, effective_from: r.effective_from,
       proposed_price: proposed, diff: (proposed - cur) * qty, delivered, repriceable });
   }
   return json({ order_id: id, lines, current_subtotal: curSub, proposed_subtotal: propSub, diff: propSub - curSub });
@@ -11727,16 +11742,18 @@ async function handlePatchOrder(request: Request, env: Env, path: string): Promi
       return json({ error: "You don't have access to that site.", code: "SITE_NOT_IN_SCOPE" }, 403);
     }
     if (wantLoc !== String(cur.location_id || "")) {
-      // Re-resolve every line through the one resolver (same rule as order creation:
-      // an agreed client price wins; otherwise the stored price stands).
+      // Re-resolve every line through the one resolver against the NEW site (R4): a line
+      // picks up that site's agreed price (else the client's); otherwise the stored price
+      // stands. This is why a draft's site-change re-prices.
       const refDate = new Date().toISOString().slice(0, 10);
       const { results: lines } = await env.DB.prepare("SELECT id, sku, qty, unit_price FROM order_items WHERE order_id=?").bind(id).all() as { results: Array<{ id: string; sku: string; qty: number; unit_price: number }> };
       let subtotal = 0;
       const repriced: Array<{ sku: string; qty: number; unit_price: number }> = [];
       for (const ln of lines) {
-        const r = await resolveClientPrice(env, cur.client_id, String(ln.sku || ""), refDate);
-        const price = (r.known && r.source === "client") ? r.price : Number(ln.unit_price) || 0;
-        const src = (r.known && r.source === "client") ? "client" : "standard";
+        const r = await resolveClientPrice(env, cur.client_id, String(ln.sku || ""), refDate, wantLoc);
+        const agreed = r.known && (r.source === "site" || r.source === "client");
+        const price = agreed ? r.price : Number(ln.unit_price) || 0;
+        const src = agreed ? r.source : "standard";
         const qty = Number(ln.qty) || 0;
         const total = qty * price;
         subtotal += total;
@@ -14705,6 +14722,44 @@ async function handleSiteUsers(request: Request, env: Env, path: string): Promis
     ? await env.DB.prepare(`SELECT id, name, email, role FROM users WHERE client_id=? AND active=1 AND role IN (${rolePh}) ORDER BY name`).bind(site.client_id, ...assignableRoles).all()
     : { results: [] as unknown[] };
   return json({ site_id: siteId, assigned_user_ids: assignedIds, members });
+}
+
+// GET/PUT /api/sites/:id/prices — R4 site-specific prices (super-admin only per §3). GET
+// returns each SKU's current effective site price (latest dated row on/before today). PUT
+// records a new dated site price, which the single resolver then prefers over the client /
+// universal price for orders placed on or after its effective date. Sensitive (pricing) → step-up.
+async function handleSitePrices(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may set site-specific prices." }, 403);
+  await ensurePricingSchema(env); await ensureClientLocationSchema(env);
+  const siteId = path.split("/")[3]; // /api/sites/:id/prices
+  const site = await env.DB.prepare("SELECT id, client_id, display_name FROM client_locations WHERE id=?").bind(siteId).first() as { id?: string; client_id?: string; display_name?: string } | null;
+  if (!site?.id) return json({ error: "Site not found" }, 404);
+  if (request.method === "PUT") {
+    const su = await requireStepUp(env, user!); if (su) return su;
+    const body = await request.json().catch(() => ({})) as { sku?: string; price?: number; effective_from?: string; note?: string };
+    const sku = String(body.sku || "").trim();
+    const price = Number(body.price);
+    if (!sku) return json({ error: "sku is required", code: "E_VALIDATION" }, 400);
+    if (!isFinite(price) || price < 0) return json({ error: "A valid non-negative price is required", code: "E_VALIDATION" }, 400);
+    const eff = /^\d{4}-\d{2}-\d{2}$/.test(String(body.effective_from || "")) ? String(body.effective_from) : new Date().toISOString().slice(0, 10);
+    await env.DB.prepare("INSERT INTO site_price_history (id,site_id,sku,price,effective_from,created_by,created_by_name,note) VALUES (?,?,?,?,?,?,?,?)")
+      .bind(uid(), siteId, sku, price, eff, user!.sub, user!.name, String(body.note || "") || null).run();
+    await audit(env, user, "SET_SITE_PRICE", "site", siteId, undefined, `${sku}:${price}@${eff}`);
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  const { results } = await env.DB.prepare(
+    "SELECT sph.sku, sph.price, sph.effective_from, i.name FROM site_price_history sph LEFT JOIN inventory i ON i.sku=sph.sku WHERE sph.site_id=? ORDER BY sph.sku, sph.effective_from DESC"
+  ).bind(siteId).all();
+  // Reduce to the current effective price per sku (latest row with effective_from <= today).
+  const bySku: Record<string, { sku: string; name: string | null; price: number; effective_from: string }> = {};
+  for (const r of results as Array<Record<string, unknown>>) {
+    const sku = String(r.sku), eff = String(r.effective_from);
+    if (eff > today) continue;                 // a future-dated price is not current yet
+    if (!bySku[sku]) bySku[sku] = { sku, name: (r.name as string) ?? null, price: Number(r.price), effective_from: eff };
+  }
+  return json({ site_id: siteId, client_id: site.client_id, display_name: site.display_name, prices: Object.values(bySku) });
 }
 
 // Non-destructive migration: seed a default ship-to location from the client's current

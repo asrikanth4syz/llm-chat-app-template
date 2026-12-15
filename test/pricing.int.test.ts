@@ -15,7 +15,8 @@ const get = (p: string, t?: string) => SELF.fetch(`${BASE}${p}`, { headers: hdr(
 async function login(e: string, pw: string): Promise<string> { return (await (await post("/api/auth/login", { email: e, password: pw })).json() as { token: string }).token; }
 const db = () => env.DB as D1Database;
 const lineFor = async (orderId: string, sku: string) => await db().prepare("SELECT unit_price, price_source FROM order_items WHERE order_id=? AND sku=?").bind(orderId, sku).first() as any;
-let opsTok: string;
+let opsTok: string, supTok: string;
+const put = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "PUT", headers: hdr(t), body: JSON.stringify(b) });
 const TODAY = new Date().toISOString().slice(0, 10);
 const FUTURE = "2099-01-01";
 
@@ -40,8 +41,16 @@ beforeAll(async () => {
   await d.prepare("INSERT INTO client_price_history (id,client_id,sku,price,effective_from) VALUES ('h1','cCh','TEA',150,?)").bind(TODAY).run();
   await d.prepare("INSERT INTO client_price_history (id,client_id,sku,price,effective_from) VALUES ('h2','cCh','TEA2',250,?)").bind(FUTURE).run();
 
+  // R4 fixtures: sites for cCh + the site-price table (same-session-safe).
+  await d.prepare("CREATE TABLE IF NOT EXISTS client_locations ( id TEXT PRIMARY KEY, client_id TEXT NOT NULL, display_name TEXT NOT NULL, site_code TEXT, city TEXT, shipping_address TEXT, is_default INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT (datetime('now')) )").run().catch(() => {});
+  await d.prepare("CREATE TABLE IF NOT EXISTS site_price_history ( id TEXT PRIMARY KEY, site_id TEXT NOT NULL, sku TEXT NOT NULL, price REAL NOT NULL, effective_from TEXT NOT NULL, created_by TEXT, created_by_name TEXT, note TEXT, created_at TEXT DEFAULT (datetime('now')) )").run();
+  await d.prepare("INSERT OR IGNORE INTO client_locations (id,client_id,display_name,is_default,active) VALUES ('locS','cCh','Chaayos HYD',1,1)").run();
+  await d.prepare("INSERT OR IGNORE INTO client_locations (id,client_id,display_name,is_default,active) VALUES ('locS2','cCh','Chaayos BLR',0,1)").run();
+
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-ops','ops@sp.test','SEED:pw123','ops_admin','Priya','SP','P',1,NULL)").run();
+  await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sup','sup@sp.test','SEED:pw123','super_admin','Su','SP','S',1,NULL)").run();
   opsTok = await login("ops@sp.test", "pw123");
+  supTok = await login("sup@sp.test", "pw123");
 });
 
 describe("create order — one resolver, effective dated", () => {
@@ -72,6 +81,38 @@ describe("setting a client price records dated history", () => {
     expect(h.price).toBe(400);
     const r = await (await post("/api/orders", { client_id: "cCh", items: [{ sku: "STD", name: "STD", qty: 1, unit_price: 500 }] }, opsTok)).json() as any;
     expect((await lineFor(r.id, "STD")).unit_price).toBe(400);
+  });
+});
+
+describe("R4 — site-specific price beats client beats universal", () => {
+  it("only a super admin may set a site price", async () => {
+    expect((await put("/api/sites/locS/prices", { sku: "TEA", price: 80, effective_from: TODAY }, opsTok)).status).toBe(403);
+    const ok = await put("/api/sites/locS/prices", { sku: "TEA", price: 80, effective_from: TODAY }, supTok);
+    expect(ok.status).toBe(200);
+    const g = await (await get("/api/sites/locS/prices", supTok)).json() as any;
+    expect(g.prices.find((p: any) => p.sku === "TEA")).toMatchObject({ price: 80 });
+  });
+  it("an order to the site with a site price uses it (site 80 beats client 150)", async () => {
+    // Self-contained (per-test storage isolation rolls back the PUT above): seed the site price here.
+    await db().prepare("INSERT INTO site_price_history (id,site_id,sku,price,effective_from) VALUES ('sp1','locS','TEA',80,?)").bind(TODAY).run();
+    const r = await (await post("/api/orders", { client_id: "cCh", items: [{ sku: "TEA", name: "TEA", qty: 2, unit_price: 999 }], location_id: "locS" }, opsTok)).json() as any;
+    const l = await lineFor(r.id, "TEA");
+    expect(l.unit_price).toBe(80);
+    expect(l.price_source).toBe("site");
+  });
+  it("an order to a DIFFERENT site has no site price → falls back to the client price (150)", async () => {
+    const r = await (await post("/api/orders", { client_id: "cCh", items: [{ sku: "TEA", name: "TEA", qty: 1, unit_price: 999 }], location_id: "locS2" }, opsTok)).json() as any;
+    const l = await lineFor(r.id, "TEA");
+    expect(l.unit_price).toBe(150);
+    expect(l.price_source).toBe("client");
+  });
+  it("adding a site price does not change an order placed before it", async () => {
+    // Place an order at the BLR site (client price 150), then add a BLR site price; the
+    // existing order's stored line must not change.
+    const r = await (await post("/api/orders", { client_id: "cCh", items: [{ sku: "TEA", name: "TEA", qty: 1, unit_price: 999 }], location_id: "locS2" }, opsTok)).json() as any;
+    expect((await lineFor(r.id, "TEA")).unit_price).toBe(150);
+    await put("/api/sites/locS2/prices", { sku: "TEA", price: 60, effective_from: TODAY }, supTok);
+    expect((await lineFor(r.id, "TEA")).unit_price).toBe(150); // unchanged — pricing is resolved at order time
   });
 });
 

@@ -40,6 +40,9 @@ beforeAll(async () => {
   // in one D1 session (not reliably visible), matching how app_config/client_locations are seeded.
   await d.prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
   await d.prepare("CREATE TABLE IF NOT EXISTS site_approvers ( site_id TEXT PRIMARY KEY, approver_user_id TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')), updated_by TEXT )").run();
+  // R4: the resolver queries site_price_history when an order has a site; create it so a
+  // same-session create-then-query on a cold isolate doesn't 500 in the test runtime.
+  await d.prepare("CREATE TABLE IF NOT EXISTS site_price_history ( id TEXT PRIMARY KEY, site_id TEXT NOT NULL, sku TEXT NOT NULL, price REAL NOT NULL, effective_from TEXT NOT NULL, created_by TEXT, created_by_name TEXT, note TEXT, created_at TEXT DEFAULT (datetime('now')) )").run();
 
   await d.prepare("INSERT OR IGNORE INTO inventory (sku,name,category,unit_price,stock,reserved,gst_rate) VALUES ('LOC-WIDGET','Widget','Misc',100,1000,0,18)").run();
   // Multi-location client cM (EGL default + Bagmane); single-location client is seeded by the server default.

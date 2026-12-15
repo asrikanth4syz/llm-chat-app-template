@@ -121,6 +121,10 @@ beforeAll(async () => {
     }
   }
 
+  // R4: the price resolver queries site_price_history when an order has a site; create it so a
+  // same-session create-then-query on a cold isolate doesn't 500 in the test runtime.
+  await db.prepare("CREATE TABLE IF NOT EXISTS site_price_history ( id TEXT PRIMARY KEY, site_id TEXT NOT NULL, sku TEXT NOT NULL, price REAL NOT NULL, effective_from TEXT NOT NULL, created_by TEXT, created_by_name TEXT, note TEXT, created_at TEXT DEFAULT (datetime('now')) )").run().catch(() => {});
+
   // Seed test-only users with IDs that don't conflict with migration seed (u1-u12)
   // Use individual .run() calls — batch() may not persist in vitest-pool-workers
   await db.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active) VALUES (?,?,?,?,?,?,?,?)")
