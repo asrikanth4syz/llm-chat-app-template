@@ -747,16 +747,16 @@ async function editUserModal(id) {
        <div style="background:var(--bg-subtle,rgba(127,127,127,.08));border:1px solid var(--border);border-radius:6px;padding:7px 10px;margin-bottom:8px;font-size:.78rem;color:var(--text-muted);line-height:1.4">
          Only <b>Client User</b> and <b>Site Admin</b> are restricted to the sites ticked here. Client Admins and Approvers always see every site of their company — no need to assign them.
        </div>
-       <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+       <div style="display:flex;gap:6px;align-items:stretch;margin-bottom:6px">
          <input type="text" id="eu-site-filter" placeholder="Filter sites…" oninput="window.__euSiteFilter&&window.__euSiteFilter(this.value)"
-                style="flex:1;padding:5px 8px;font-size:.84rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text)">
-         <button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:.8rem" onclick="window.__euSiteAll&&window.__euSiteAll(true)">Select all</button>
-         <button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:.8rem" onclick="window.__euSiteAll&&window.__euSiteAll(false)">Clear</button>
+                style="flex:1;min-width:0;height:32px;box-sizing:border-box;padding:0 10px;font-size:.84rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text)">
+         <button type="button" style="height:32px;box-sizing:border-box;padding:0 12px;font-size:.8rem;white-space:nowrap;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);cursor:pointer" onclick="window.__euSiteAll&&window.__euSiteAll(true)">Select all</button>
+         <button type="button" style="height:32px;box-sizing:border-box;padding:0 12px;font-size:.8rem;white-space:nowrap;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);cursor:pointer" onclick="window.__euSiteAll&&window.__euSiteAll(false)">Clear</button>
        </div>
-       <div id="eu-site-list" style="display:grid;gap:6px;max-height:180px;overflow:auto;padding:8px;border:1px solid var(--border);border-radius:6px">
-         ${clientSites.map(s => `<label class="eu-site-row" data-name="${h((s.display_name || s.id).toLowerCase())} ${h((s.site_code || '').toLowerCase())}" style="display:flex;gap:8px;align-items:center;font-weight:400;font-size:.88rem">
-           <input type="checkbox" class="eu-site" value="${h(s.id)}" ${curSites.includes(s.id) ? 'checked' : ''} onchange="window.__euSiteCount&&window.__euSiteCount()">
-           <span>${h(s.display_name || s.id)}${s.site_code ? ` <span style="color:var(--text-muted);font-size:.78rem">(${h(s.site_code)})</span>` : ''}</span></label>`).join('')}
+       <div id="eu-site-list" style="display:flex;flex-direction:column;gap:2px;max-height:180px;overflow:auto;padding:4px;border:1px solid var(--border);border-radius:6px">
+         ${clientSites.map(s => `<label class="eu-site-row" data-name="${h((s.display_name || s.id).toLowerCase())} ${h((s.site_code || '').toLowerCase())}" style="display:flex;gap:9px;align-items:center;font-weight:400;font-size:.88rem;padding:6px 8px;border-radius:5px;cursor:pointer">
+           <input type="checkbox" class="eu-site" value="${h(s.id)}" ${curSites.includes(s.id) ? 'checked' : ''} onchange="window.__euSiteCount&&window.__euSiteCount()" style="flex-shrink:0;margin:0">
+           <span style="min-width:0">${h(s.display_name || s.id)}${s.site_code ? ` <span style="color:var(--text-muted);font-size:.78rem">(${h(s.site_code)})</span>` : ''}</span></label>`).join('')}
        </div>
        <div id="eu-site-count" style="margin-top:6px;font-size:.78rem;color:var(--text-muted)"></div>
      </div>` : '';

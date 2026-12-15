@@ -1441,7 +1441,7 @@ async function renderMySites(el) {
     <div class="card" style="padding:12px"><div style="font-size:.72rem;color:var(--text-muted)">Awaiting approval</div><div style="font-weight:800;font-size:1.3rem">${Number(t.awaiting_approval || 0)}</div></div>
     <div class="card" style="padding:12px"><div style="font-size:.72rem;color:var(--text-muted)">Spend this month</div><div style="font-weight:800;font-size:1.3rem">${money(t.spend_mtd)}</div></div>
   </div>`;
-  const cards = (r.sites || []).length ? (r.sites || []).map(s => `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px">
+  const cards = (r.sites || []).length ? (r.sites || []).map(s => `<div class="card" ${dataAct('mySitesOpenOrders', s.id, (s.display_name||''))} style="padding:14px;display:flex;flex-direction:column;gap:8px;cursor:pointer" title="View this site's orders">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
         <div style="min-width:0">
           <div style="font-weight:700">${h(s.display_name || s.id)}${s.site_code ? ` <span style="color:var(--text-muted);font-weight:600;font-size:.8rem">(${h(s.site_code)})</span>` : ''}${Number(s.is_default) === 1 ? ` <span class="badge badge-muted" style="font-size:.66rem">default</span>` : ''}</div>
@@ -1455,11 +1455,19 @@ async function renderMySites(el) {
         <div><div style="color:var(--text-muted);font-size:.68rem">Spend MTD</div><b>${money(s.spend_mtd)}</b></div>
         <div><div style="color:var(--text-muted);font-size:.68rem">Users</div><b>${Number(s.users || 0)}</b></div>
       </div>
+      <div style="font-size:.74rem;color:var(--primary,#0a7);font-weight:600">View orders →</div>
     </div>`).join('')
     : `<div class="card" style="padding:24px;text-align:center;color:var(--text-muted)">No sites to show.</div>`;
   el.innerHTML = `${header}${tiles}
     <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px">${cards}</div>
-    <div style="font-size:.74rem;color:var(--text-muted);margin-top:12px">This view is read-only. To change a site, its approver or who's assigned to it, contact your VistarOne account team.</div>`;
+    <div style="font-size:.74rem;color:var(--text-muted);margin-top:12px">Click a site to see its orders. This view is read-only — to change a site, its approver or who's assigned to it, contact your VistarOne account team.</div>`;
+}
+
+// From a My Sites card → open the orders list. The list is already scoped to the user's
+// accessible sites (server-side, R2), so a Site Admin lands on their own sites' orders.
+function mySitesOpenOrders(siteId, siteName) {
+  try { APP._ordersSiteFilter = siteId ? { id: siteId, name: siteName } : null; } catch (_) { /* best-effort */ }
+  navigate('my_orders');
 }
 
 async function renderMyInventory(el) {

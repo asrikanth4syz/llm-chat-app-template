@@ -159,7 +159,7 @@ function requireUser(u: JWTPayload | null): Response | null {
 }
 
 // Client- and vendor-side roles — never the internal 4SYZ ops surfaces.
-const EXTERNAL_ROLES = ["client_admin","client_approver","client_user","vendor_admin","vendor_user"];
+const EXTERNAL_ROLES = ["client_admin","client_approver","client_user","site_admin","vendor_admin","vendor_user"];
 function isExternalRole(role: string): boolean { return EXTERNAL_ROLES.includes(role); }
 
 // ── Client data isolation (IDOR guard) ────────────────────────────────
@@ -3842,7 +3842,7 @@ async function pushNotification(env: Env, userRole: string | null, message: stri
 async function notifyClientUsers(env: Env, clientId: string | null, message: string): Promise<void> {
   if (!clientId) { await pushNotification(env, "client_admin", message); return; }
   const { results } = await env.DB.prepare(
-    "SELECT id FROM users WHERE client_id=? AND active=1 AND role IN ('client_admin','client_approver','client_user')"
+    "SELECT id FROM users WHERE client_id=? AND active=1 AND role IN ('client_admin','client_approver','client_user','site_admin')"
   ).bind(clientId).all().catch(() => ({ results: [] as Record<string, unknown>[] }));
   if (!results.length) { await pushNotification(env, "client_admin", message); return; }
   for (const u of results as Record<string, unknown>[]) await pushNotification(env, null, message, u.id as string);
@@ -8984,7 +8984,7 @@ async function handleConsolidatedOrders(request: Request, env: Env): Promise<Res
   const place = ids.map(() => "?").join(",");
   const { results: orders } = await env.DB.prepare(`SELECT o.*, c.name AS client_name, c.pan AS client_pan, c.gstin AS client_gstin FROM orders o LEFT JOIN clients c ON o.client_id=c.id WHERE o.id IN (${place})`).bind(...ids).all() as { results: Record<string, unknown>[] };
   if (orders.length !== ids.length) return json({ error: "Some of those orders were not found" }, 404);
-  const isClient = ["client_admin", "client_approver", "client_user"].includes(user!.role);
+  const isClient = CLIENT_ROLES.includes(user!.role);
   if (isClient && user!.client_id && orders.some(o => o.client_id !== user!.client_id)) return json({ error: "Forbidden" }, 403);
   // Legal company = PAN (one entity, possibly several state GSTINs/client records);
   // fall back to the PAN embedded in the GSTIN, then to the client id.
@@ -9052,7 +9052,7 @@ async function handleListOrders(request: Request, env: Env): Promise<Response> {
     FROM orders o LEFT JOIN clients c ON o.client_id=c.id LEFT JOIN users u ON o.created_by=u.id WHERE 1=1`;
   const params: string[] = [];
 
-  if (["client_admin","client_approver","client_user"].includes(user!.role)) {
+  if (CLIENT_ROLES.includes(user!.role)) {
     if (user!.client_id) {
       query += " AND o.client_id=?"; params.push(user!.client_id);
     } else {
@@ -9060,6 +9060,16 @@ async function handleListOrders(request: Request, env: Env): Promise<Response> {
       const domain = user!.email.split("@")[1];
       const c = await env.DB.prepare("SELECT id FROM clients WHERE active=1 AND lower(substr(contact_email, instr(contact_email,'@')+1)) = lower(?)").bind(domain).first() as Record<string,string>|null;
       if (c) { query += " AND o.client_id=?"; params.push(c.id); }
+    }
+    // R2: a site-restricted role (client_user / site_admin) sees only orders for the sites
+    // they're assigned to. userSiteIds returns null for unrestricted client roles (admin /
+    // approver see all the client's sites). Inert unless multisite_r2 is on.
+    if (await multisiteR2Enabled(env)) {
+      const sids = await userSiteIds(env, user!);
+      if (sids !== null) {
+        if (!sids.length) { query += " AND 1=0"; }   // restricted but assigned no sites → nothing
+        else { query += ` AND o.location_id IN (${sids.map(() => "?").join(",")})`; params.push(...sids); }
+      }
     }
   } else if (["vendor_admin","vendor_user"].includes(user!.role)) {
     const domain = user!.email.split("@")[1];
@@ -9069,6 +9079,10 @@ async function handleListOrders(request: Request, env: Env): Promise<Response> {
 
   if (status) { query += " AND o.status=?"; params.push(status); }
   if (clientId) { query += " AND o.client_id=?"; params.push(clientId); }
+  // Drill-down by site (used by "My Sites"): narrows within the caller's existing scope, so a
+  // client/site role can only ever filter to a site they can already see.
+  const locationFilter = url.searchParams.get("location_id");
+  if (locationFilter) { query += " AND o.location_id=?"; params.push(locationFilter); }
   if (q) { query += " AND (o.id LIKE ? OR c.name LIKE ?)"; params.push(`%${q}%`,`%${q}%`); }
   query += " ORDER BY o.created_at DESC LIMIT 100";
 
@@ -9082,7 +9096,7 @@ async function handleListOrders(request: Request, env: Env): Promise<Response> {
   // can never be re-picked from that state. Drop it to READY_TO_PICK so ops can
   // pick the outstanding balance and plan a fresh delivery. Idempotent (guarded on
   // IN_SHIPMENT), and only for staff — a client/vendor viewing never triggers the write.
-  const canHeal = !["client_admin", "client_approver", "client_user", "vendor_admin", "vendor_user"].includes(user!.role);
+  const canHeal = !["client_admin", "client_approver", "client_user", "site_admin", "vendor_admin", "vendor_user"].includes(user!.role);
   if (canHeal) {
     for (const o of rows) {
       const total = Number(o.total_qty) || 0, delivered = Number(o.delivered_qty) || 0;
@@ -9835,7 +9849,7 @@ async function handleOrderDrilldown(request: Request, env: Env, path: string): P
 
   // Clients should not see cancelled challans in their order breakdown (count + "By
   // challan" list) — cancellation is super-admin-only, so this hides only internal noise.
-  const isClient = ["client_admin","client_approver","client_user"].includes(user!.role);
+  const isClient = CLIENT_ROLES.includes(user!.role);
   const dcStatusClause = isClient ? " AND dc.status != 'CANCELLED'" : "";
 
   const [order, {results: orderItems}, {results: dcs}] = await Promise.all([
@@ -10326,7 +10340,7 @@ async function handleCreateOrder(request: Request, env: Env): Promise<Response> 
   // Order period (YYYY-MM) — the business month this order is FOR; default to current month
   const orderPeriod = /^\d{4}-\d{2}$/.test(body.order_period||"") ? body.order_period! : new Date().toISOString().slice(0,7);
   // Client roles must order for their own linked client only
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   if (isClientRole) {
     if (!user!.client_id) return json({error:"Your account is not linked to a client. Contact your administrator."}, 400);
     body.client_id = user!.client_id;
@@ -11822,7 +11836,7 @@ async function handleListInventory(request: Request, env: Env): Promise<Response
   const cat = url.searchParams.get("category");
 
   // Client-role users see only their assigned catalog, with per-client prices applied
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   // Super/ops may request inactive items too (?all=1) — e.g. to find & re-activate
   // items a cleanup hid. Clients always see active-only.
   const includeInactive = url.searchParams.get("all") === "1" && !isClientRole;
@@ -12828,7 +12842,7 @@ async function handleListDCs(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
 
-  const isClient = ["client_admin","client_approver","client_user"].includes(user!.role);
+  const isClient = CLIENT_ROLES.includes(user!.role);
   let query = `SELECT dc.*,o.client_id,c.name as client_name,c.display_name AS client_display_name,o.grand_total as order_value,
     c.address AS client_address, c.location AS client_location, c.zone AS client_zone,
     c.map_pin AS client_map_pin, c.contact_name AS client_contact_name, c.contact_phone AS client_contact_phone,
@@ -14062,7 +14076,7 @@ async function handleOrderItemsSummary(request: Request, env: Env): Promise<Resp
   if (month) { where += ` AND strftime('%Y-%m', o.created_at) = ?`; params.push(month); }
 
   // Scope to client if client role
-  if (["client_admin","client_approver","client_user"].includes(user!.role) && user!.client_id) {
+  if (CLIENT_ROLES.includes(user!.role) && user!.client_id) {
     where += ` AND o.client_id = ?`; params.push(user!.client_id);
   }
 
@@ -14816,7 +14830,7 @@ async function handleOrderLocations(request: Request, env: Env, path: string): P
   await ensureClientLocationSchema(env);
   await ensureSiteCodeBackfill(env);
   const id = path.split("/").slice(-2)[0];
-  const isClientRole = ["client_admin", "client_user", "client_approver"].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   if (isClientRole && user!.client_id !== id) return json({ error: "Forbidden" }, 403);
   const client = await env.DB.prepare("SELECT id,name,display_name,legal_name,address,contact_name,contact_phone,gstin FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!client) return json({ error: "Client not found" }, 404);
@@ -17126,7 +17140,7 @@ async function handleListTickets(request: Request, env: Env): Promise<Response> 
 
   let where = "";
   const binds: string[] = [];
-  if (["client_admin","client_approver","client_user"].includes(user!.role)) {
+  if (CLIENT_ROLES.includes(user!.role)) {
     // Clients see only their own client's tickets
     if (user!.client_id) { where = "WHERE t.client_id=?"; binds.push(user!.client_id); }
     else {
@@ -17154,7 +17168,7 @@ async function handleCreateTicket(request: Request, env: Env): Promise<Response>
   const body = await request.json() as Record<string,string>;
   const id = `TKT-${String(Math.floor(Math.random()*900+100)).padStart(3,"0")}`;
   let clientId = body.client_id;
-  const isClientRole = ["client_admin","client_approver","client_user"].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   if (isClientRole) clientId = user!.client_id || clientId; // clients always file under their own client
   if (!clientId) {
     const domain = user!.email.split("@")[1];
@@ -17173,7 +17187,7 @@ async function handleCreateTicket(request: Request, env: Env): Promise<Response>
 
 // Shared ownership check: may this user access this ticket?
 async function canAccessTicket(env: Env, user: JWTPayload, ticketId: string): Promise<boolean> {
-  if (["client_admin","client_approver","client_user"].includes(user.role)) {
+  if (CLIENT_ROLES.includes(user.role)) {
     const t = await env.DB.prepare("SELECT client_id,raised_by FROM tickets WHERE id=?").bind(ticketId).first() as {client_id:string;raised_by:string}|null;
     if (!t) return false;
     return user.client_id ? t.client_id === user.client_id : t.raised_by === user.sub;
@@ -17222,7 +17236,7 @@ async function handleAddTicketComment(request: Request, env: Env, path: string):
     .bind(cid, ticketId, user!.sub, user!.name, user!.role, message, aName, aType, aData).run();
 
   // Notify the other party
-  const isRaiserSide = ["client_admin","client_approver","client_user","vendor_admin","vendor_user"].includes(user!.role);
+  const isRaiserSide = ["client_admin","client_approver","client_user","site_admin","vendor_admin","vendor_user"].includes(user!.role);
   if (isRaiserSide) await pushNotification(env, "ops_admin", `New comment on ticket ${ticketId} from ${user!.name}`);
 
   const row = await env.DB.prepare("SELECT * FROM ticket_comments WHERE id=?").bind(cid).first();
@@ -17240,7 +17254,7 @@ async function handlePatchTicket(request: Request, env: Env, path: string): Prom
   // Ticket workflow belongs to the ops team. Controlled exception for raisers
   // (clients/vendors): on their OWN ticket in RESOLVED state they may either
   // confirm resolution (→ CLOSED) or reopen it (→ OPEN). Nothing else.
-  const isRaiserRole = ["client_admin","client_approver","client_user","vendor_admin","vendor_user"].includes(user!.role);
+  const isRaiserRole = ["client_admin","client_approver","client_user","site_admin","vendor_admin","vendor_user"].includes(user!.role);
   if (isRaiserRole) {
     const t = await env.DB.prepare("SELECT client_id,raised_by,status,closed_at FROM tickets WHERE id=?").bind(id).first() as {client_id:string;raised_by:string;status:string;closed_at:string|null}|null;
     if (!t) return json({error:"Ticket not found"}, 404);
@@ -17556,7 +17570,7 @@ async function handleDashboard(request: Request, env: Env): Promise<Response> {
   const denied = requireUser(user); if (denied) return denied;
   const role = user!.role;
 
-  if (["client_admin","client_approver","client_user"].includes(role)) {
+  if (CLIENT_ROLES.includes(role)) {
     // Resolve the user's client: explicit link first, email-domain fallback — never another client's record
     let client: Record<string,unknown>|null = null;
     if (user!.client_id) {
@@ -17681,7 +17695,7 @@ async function handleAlerts(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   // Aggregation is org-wide; only internal-ops roles reach this page (nav-gated).
-  if (["client_admin","client_approver","client_user","vendor_admin","vendor_user"].includes(user!.role))
+  if (["client_admin","client_approver","client_user","site_admin","vendor_admin","vendor_user"].includes(user!.role))
     return json({ error: "Not available for your role" }, 403);
 
   const cnt = (r: unknown) => Number((r as Record<string, number> | null)?.cnt || 0);
@@ -21625,7 +21639,7 @@ async function handlePatchDC(request: Request, env: Env, path: string): Promise<
 async function handleListStandingOrders(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
-  const isClientRole = ['client_admin','client_approver','client_user'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   try {
     // Aliases keep the older client-portal standing-orders card working too.
     let sql = `SELECT so.*, so.name AS description, so.next_run_date AS next_run,
@@ -21652,7 +21666,7 @@ async function handleListStandingOrders(request: Request, env: Env): Promise<Res
 }
 
 function soCycleGuard(user: NonNullable<Awaited<ReturnType<typeof getUser>>>, so: Record<string,unknown>): Response | null {
-  const isClientRole = ['client_admin','client_approver','client_user'].includes(user.role);
+  const isClientRole = CLIENT_ROLES.includes(user.role);
   if (isClientRole && user.client_id !== so.client_id) return json({error:"Forbidden"}, 403);
   return null;
 }
@@ -21892,7 +21906,7 @@ async function handleListRecurringPlans(request: Request, env: Env): Promise<Res
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   await ensureRecurringSchema(env);
-  const isClient = ["client_admin", "client_approver", "client_user"].includes(user!.role);
+  const isClient = CLIENT_ROLES.includes(user!.role);
   let sql = `SELECT so.*, c.name AS client_name FROM standing_orders so LEFT JOIN clients c ON c.id=so.client_id WHERE so.freq IS NOT NULL`;
   const binds: string[] = [];
   if (isClient) { if (!user!.client_id) return json([]); sql += " AND so.client_id=?"; binds.push(user!.client_id); }
@@ -21922,7 +21936,7 @@ async function handleCreateRecurringPlan(request: Request, env: Env): Promise<Re
   const denied = requireUser(user); if (denied) return denied;
   await ensureRecurringSchema(env);
   const body = await request.json() as Record<string, unknown>;
-  const isClient = ["client_admin", "client_approver", "client_user"].includes(user!.role);
+  const isClient = CLIENT_ROLES.includes(user!.role);
   let clientId = String(body.client_id || "");
   if (isClient) { if (!user!.client_id) return json({ error: "Your account is not linked to a client." }, 400); clientId = user!.client_id; }
   if (!clientId) return json({ error: "client_id is required." }, 400);
@@ -22103,7 +22117,7 @@ async function handleListRecurringOccurrences(request: Request, env: Env): Promi
   const fromQ = url.searchParams.get("from") || ""; const toQ = url.searchParams.get("to") || "";
   const from = /^\d{4}-\d{2}-\d{2}$/.test(fromQ) ? fromQ : addDaysISO(today, -7);
   const to = /^\d{4}-\d{2}-\d{2}$/.test(toQ) ? toQ : addDaysISO(today, 45);
-  const isClient = ["client_admin", "client_approver", "client_user"].includes(user!.role);
+  const isClient = CLIENT_ROLES.includes(user!.role);
   let sql = `SELECT so.*, c.name AS client_name FROM standing_orders so LEFT JOIN clients c ON c.id=so.client_id WHERE so.active=1 AND so.freq IS NOT NULL`;
   const binds: string[] = [];
   if (isClient) { if (!user!.client_id) return json([]); sql += " AND so.client_id=?"; binds.push(user!.client_id); }
@@ -22188,7 +22202,7 @@ async function handleSaveDcalSettings(request: Request, env: Env): Promise<Respo
 async function handleRunDcalReminders(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
-  if (['client_admin','client_approver','client_user','vendor','vendor_user'].includes(user!.role)) return json({error:"Forbidden"}, 403);
+  if (['client_admin','client_approver','client_user','site_admin','vendor','vendor_user'].includes(user!.role)) return json({error:"Forbidden"}, 403);
   const summary = await runDeliveryReminders(env);
   return json({ ok: true, ...summary });
 }
@@ -22395,7 +22409,7 @@ async function handleRptOrderConsolidation(request: Request, env: Env): Promise<
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   // Cross-client consolidation is an internal (4SYZ) view.
-  if (["client_admin","client_approver","client_user","vendor_admin","vendor_user"].includes(user!.role)) return json({error:"Forbidden"}, 403);
+  if (["client_admin","client_approver","client_user","site_admin","vendor_admin","vendor_user"].includes(user!.role)) return json({error:"Forbidden"}, 403);
   const url = new URL(request.url);
   const { clause, binds } = orderConsolidationFilters(url);
   const { results } = await env.DB.prepare(`
@@ -22421,7 +22435,7 @@ async function handleRptOrderConsolidation(request: Request, env: Env): Promise<
 async function handleRptOrderConsolidationDrill(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
-  if (["client_admin","client_approver","client_user","vendor_admin","vendor_user"].includes(user!.role)) return json({error:"Forbidden"}, 403);
+  if (["client_admin","client_approver","client_user","site_admin","vendor_admin","vendor_user"].includes(user!.role)) return json({error:"Forbidden"}, 403);
   const url = new URL(request.url);
   const sku = url.searchParams.get("sku");
   if (!sku) return json({error:"sku required"}, 400);
@@ -22506,7 +22520,7 @@ async function handleListClientInventory(request: Request, env: Env): Promise<Re
   const q = url.searchParams.get('q') || '';
 
   // Resolve client_id: use JWT client_id for client roles, or ?client_id= for admins
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   const clientId: string | null = isClientRole ? (user!.client_id || null) : url.searchParams.get('client_id');
   if (!clientId) return json([]);
 
@@ -22542,7 +22556,7 @@ async function handleClientConsume(request: Request, env: Env): Promise<Response
   const body = await request.json() as {sku:string;qty:number;notes?:string};
   if (!body.sku || !body.qty || body.qty <= 0) return json({error:"sku and qty > 0 required"}, 400);
 
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   if (!isClientRole) return json({error:"Only client users can log consumption"}, 403);
   const clientId = user!.client_id;
   if (!clientId) return json({error:"Client not linked to your account"}, 400);
@@ -22572,7 +22586,7 @@ async function handleListClientConsumption(request: Request, env: Env): Promise<
   const from = url.searchParams.get('from') || new Date(Date.now()-30*86400000).toISOString().slice(0,10);
   const to   = url.searchParams.get('to')   || new Date().toISOString().slice(0,10);
 
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   const clientId: string | null = isClientRole ? (user!.client_id || null) : url.searchParams.get('client_id');
   if (!clientId) return json([]);
 
@@ -22591,7 +22605,7 @@ async function handlePatchClientInventory(request: Request, env: Env, path: stri
   const sku = decodeURIComponent(path.split('/').pop()!);
   const body = await request.json() as {reorder_level?:number;qty_on_hand?:number;item_name?:string;is_critical?:number};
 
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   if (!isClientRole) return json({error:"Forbidden"}, 403);
   const clientId = user!.client_id;
   if (!clientId) return json({error:"Client not linked to your account"}, 400);
@@ -22613,7 +22627,7 @@ async function handleSyncClientInventory(request: Request, env: Env): Promise<Re
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
 
-  const isClientRole = ['client_admin','client_user','client_approver'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   if (!isClientRole) return json({error:"Forbidden"}, 403);
   const clientId = user!.client_id;
   if (!clientId) return json({error:"Client not linked"}, 400);
@@ -22661,7 +22675,7 @@ async function handleRptClientConsumption(request: Request, env: Env): Promise<R
   const url = new URL(request.url);
   const from = url.searchParams.get('from') || new Date(Date.now()-30*86400000).toISOString().slice(0,10);
   const to   = url.searchParams.get('to')   || new Date().toISOString().slice(0,10);
-  const isClientRole = ['client_admin','client_approver','client_user'].includes((user as any).role);
+  const isClientRole = CLIENT_ROLES.includes((user as any).role);
   const clientId = isClientRole ? ((user as any).client_id || null) : (url.searchParams.get('client_id') || null);
 
   try {
@@ -22749,7 +22763,7 @@ async function handleRptClientSpend(request: Request, env: Env): Promise<Respons
   const from = url.searchParams.get('from') || new Date(Date.now()-365*86400000).toISOString().slice(0,10);
   const to   = url.searchParams.get('to')   || new Date().toISOString().slice(0,10);
   const clientId = (user as any).client_id || null;
-  const isClientRole = ['client_admin','client_approver','client_user'].includes((user as any).role);
+  const isClientRole = CLIENT_ROLES.includes((user as any).role);
 
   try {
     const clientWhere = isClientRole && clientId ? ' AND o.client_id = ?' : '';
@@ -22796,7 +22810,7 @@ async function handleRptOrderFulfilmentMonthly(request: Request, env: Env): Prom
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   const url = new URL(request.url);
-  const isClientRole = ['client_admin','client_approver','client_user'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   // client role → own client; admin can pass ?client_id= to scope, else all clients
   const clientId = isClientRole ? (user!.client_id || null) : (url.searchParams.get('client_id') || null);
 
@@ -22832,7 +22846,7 @@ async function handleRptCategoryBreakdown(request: Request, env: Env): Promise<R
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   const url = new URL(request.url);
-  const isClientRole = ['client_admin','client_approver','client_user'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   const clientId = isClientRole ? (user!.client_id || null) : (url.searchParams.get('client_id') || null);
   const period = url.searchParams.get('period');           // exact YYYY-MM
   const category = url.searchParams.get('category');        // when set → sub-category level
@@ -22892,7 +22906,7 @@ async function handleRptExecSummary(request: Request, env: Env): Promise<Respons
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   const url = new URL(request.url);
-  const isClientRole = ['client_admin','client_approver','client_user'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   const clientId = isClientRole ? (user!.client_id || null) : (url.searchParams.get('client_id') || null);
   const from = url.searchParams.get('from') || new Date(Date.now()-30*86400000).toISOString().slice(0,10);
   const to   = url.searchParams.get('to')   || new Date().toISOString().slice(0,10);
@@ -22994,7 +23008,7 @@ async function handleRptExecSummary(request: Request, env: Env): Promise<Respons
 async function handleTowerRadar(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
-  if (['client_admin','client_approver','client_user','vendor','vendor_user'].includes(user!.role)) return json({error:"Forbidden"}, 403);
+  if (['client_admin','client_approver','client_user','site_admin','vendor','vendor_user'].includes(user!.role)) return json({error:"Forbidden"}, 403);
 
   const now = new Date();
   const isoD = (d: Date) => d.toISOString().slice(0,10);
@@ -23261,7 +23275,7 @@ async function handleRptDrill(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   const url = new URL(request.url);
-  const isClientRole = ['client_admin','client_approver','client_user'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   const clientId = isClientRole ? (user!.client_id || null) : (url.searchParams.get('client_id') || null);
   const orderId = url.searchParams.get('order_id');
   const level = url.searchParams.get('level') || 'category';
@@ -23313,7 +23327,7 @@ async function handleRptSkuChallans(request: Request, env: Env): Promise<Respons
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   const url = new URL(request.url);
-  const isClientRole = ['client_admin','client_approver','client_user'].includes(user!.role);
+  const isClientRole = CLIENT_ROLES.includes(user!.role);
   const clientId = isClientRole ? (user!.client_id || null) : (url.searchParams.get('client_id') || null);
   const orderId = url.searchParams.get('order_id');
   const sku = url.searchParams.get('sku');

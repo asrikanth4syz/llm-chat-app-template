@@ -312,6 +312,25 @@ describe("R3 all-sites overview and per-site user assignment", () => {
     expect(row.location_id).toBe("locEGL");
   });
 
+  it("a Site Admin's orders list is scoped to their client AND assigned sites (R2)", async () => {
+    await db().prepare("CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT, updated_by TEXT)").run();
+    await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('multisite_r2','1')").run();
+    await db().prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sao','sao@sp.test','SEED:pw123','site_admin','SAO','ServiceNow India','SO',1,'cM')").run();
+    await db().prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
+    await db().prepare("DELETE FROM user_sites WHERE user_id='u-sao'").run();
+    await db().prepare("INSERT OR IGNORE INTO user_sites (user_id, site_id) VALUES ('u-sao','locEGL')").run();
+    // Two cM orders on different sites, plus one for another client.
+    await db().prepare("INSERT OR IGNORE INTO orders (id,client_id,created_by,status,location_id,created_at) VALUES ('o-egl','cM','u-ops','APPROVED','locEGL',datetime('now'))").run();
+    await db().prepare("INSERT OR IGNORE INTO orders (id,client_id,created_by,status,location_id,created_at) VALUES ('o-bag','cM','u-ops','APPROVED','locBAG',datetime('now'))").run();
+    await db().prepare("INSERT OR IGNORE INTO orders (id,client_id,created_by,status,location_id,created_at) VALUES ('o-oth','cOther','u-ops','APPROVED',NULL,datetime('now'))").run();
+    const tok = await login("sao@sp.test", "pw123");
+    const list = await (await get("/api/orders", tok)).json() as any[];
+    const ids = list.map(o => o.id);
+    expect(ids).toContain("o-egl");         // assigned site
+    expect(ids).not.toContain("o-bag");     // same client, unassigned site → hidden
+    expect(ids).not.toContain("o-oth");     // another client → never
+  });
+
   it("editing a user to Site Admin keeps (does not wipe) their client link", async () => {
     await db().prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id,location_id) VALUES ('u-tosa','tosa@sp.test','SEED:pw123','client_user','ToSA','ServiceNow India','TS',1,'cM','locEGL')").run();
     const res = await patch("/api/users/u-tosa", { role: "site_admin", location_id: "locEGL" }, opsTok);
