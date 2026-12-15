@@ -256,7 +256,10 @@ async function clientLocations(id) {
     <td><input type="text" id="cl-ct-${l.id}" value="${h(l.city || '')}" placeholder="City" style="width:110px;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td><input type="text" id="cl-ad-${l.id}" value="${h(l.shipping_address || '')}" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px"></td>
     <td><select id="cl-ap-${l.id}" style="min-width:140px;padding:6px 8px;border:1px solid var(--border);border-radius:6px">${apOpts(l.approver_user_id || '')}</select></td>
-    <td style="text-align:center;white-space:nowrap"><button class="btn btn-secondary btn-sm" ${dataAct('siteUsers', l.id, (l.display_name||''))} title="Assign which users may order to / see this site">${Number(m.users||0)} 👤</button></td>
+    <td style="text-align:center;white-space:nowrap">
+      <button class="btn btn-secondary btn-sm" ${dataAct('siteUsers', l.id, (l.display_name||''))} title="Assign which users may order to / see this site">${Number(m.users||0)} 👤</button>
+      ${_clSuper() ? `<button class="btn btn-secondary btn-sm" ${dataAct('sitePrices', l.id, (l.display_name||''))} title="Set site-specific prices for this site" style="margin-left:4px">₹</button>` : ''}
+    </td>
     <td style="text-align:center"><input type="radio" name="cl-def" ${Number(l.is_default) === 1 ? 'checked' : ''} ${dataAct('clientLocDefault', id, l.id)}></td>
     <td><button class="btn btn-secondary btn-sm" ${dataAct('clientLocSave', id, l.id)}>Save</button></td>
   </tr>`; }).join('');
@@ -281,7 +284,7 @@ async function clientLocations(id) {
     </div>
     ${overviewStrip}
     <div style="overflow-x:auto"><table class="table" style="font-size:.84rem;margin:0">
-      <thead><tr><th>Site</th><th>Code</th><th>City</th><th>Shipping address</th><th>Approver</th><th style="text-align:center">Users</th><th style="text-align:center">Default</th><th></th></tr></thead>
+      <thead><tr><th>Site</th><th>Code</th><th>City</th><th>Shipping address</th><th>Approver</th><th style="text-align:center">Users / Prices</th><th style="text-align:center">Default</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div>
     <div style="font-size:.72rem;color:var(--text-muted);margin-top:8px">Set each site's <b>Approver</b> in its row (then Save). Click a site's <b>Users</b> button to choose which client users may order to / see that site. These limits take effect when Multi-Site R2 is on.</div>
     <div style="border:1px dashed var(--border);border-radius:8px;padding:10px 12px;margin-top:12px">
@@ -357,6 +360,53 @@ async function siteUsersSave(siteId, clientId) {
   const user_ids = [...document.querySelectorAll('.su-pick:checked')].map(c => c.value);
   const r = await api('/sites/' + siteId + '/users', { method: 'PUT', body: JSON.stringify({ user_ids }) }).catch(() => null);
   if (r && !r.error) { showToast('Site users updated'); if (clientId) clientLocations(clientId); else closeModal(); }
+  else showToast((r && r.error) || 'Save failed', 'error');
+}
+
+// R4: set site-specific prices. A site price overrides the client price (and the universal
+// price) for orders placed to this site on/after its effective date; existing orders never change.
+async function sitePrices(siteId, siteName) {
+  const clientId = (APP._clLoc || {}).id;
+  openModal('Site prices — ' + h(siteName || ''), `<div class="loading-state"><div class="spinner"></div><p>Loading prices…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  const [sp, cat] = await Promise.all([
+    api('/sites/' + siteId + '/prices').catch(() => null),
+    clientId ? api('/clients/' + clientId + '/catalog').catch(() => []) : Promise.resolve([]),
+  ]);
+  if (!sp || sp.error) { openModal('Site prices', `<div class="u-muted">${h((sp && sp.error) || 'Could not load site prices.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  const money = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
+  const items = (cat || []).filter(i => i && i.sku);
+  const curBySku = {}; (sp.prices || []).forEach(p => { curBySku[p.sku] = p; });
+  const skuOpts = items.map(i => `<option value="${h(i.sku)}">${h(i.name || i.sku)} — ${h(i.sku)} (std ${money(i.unit_price)})</option>`).join('');
+  const rows = (sp.prices || []).length ? (sp.prices || []).map(p => `<tr>
+      <td style="padding:5px 6px">${h(p.name || p.sku)}<div style="font-size:.7rem;color:var(--text-muted)">${h(p.sku)}</div></td>
+      <td style="padding:5px 6px;text-align:right;font-weight:700">${money(p.price)}</td>
+      <td style="padding:5px 6px;font-size:.76rem;color:var(--text-muted)">from ${h(p.effective_from)}</td>
+    </tr>`).join('')
+    : `<tr><td colspan="3" style="padding:10px;text-align:center;color:var(--text-muted)">No site prices yet — this site uses the client / universal price.</td></tr>`;
+  openModal('Site prices — ' + h(siteName || ''),
+    `<div style="font-size:.78rem;color:var(--text-muted);margin-bottom:10px">A site price wins over the client price and the universal price for orders placed to this site. Dated — an existing order keeps the price it was placed at.</div>
+     <div style="overflow:auto;max-height:240px;margin-bottom:12px"><table style="width:100%;border-collapse:collapse;font-size:.84rem">
+       <thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:5px 6px">Item</th><th style="padding:5px 6px;text-align:right">Site price</th><th style="padding:5px 6px">Effective</th></tr></thead>
+       <tbody>${rows}</tbody></table></div>
+     <div style="border:1px dashed var(--border);border-radius:8px;padding:10px 12px">
+       <div style="font-weight:700;font-size:.82rem;margin-bottom:6px">Set a site price</div>
+       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+         <select id="sp-sku" style="flex:1;min-width:180px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">${skuOpts || '<option value="">No catalogue items</option>'}</select>
+         <input type="number" id="sp-price" min="0" step="0.01" placeholder="Price ₹" style="width:110px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
+         <input type="date" id="sp-eff" value="${new Date().toISOString().slice(0,10)}" style="padding:7px 9px;border:1px solid var(--border);border-radius:6px">
+         <button class="btn btn-primary btn-sm" ${dataAct('sitePriceSave', siteId, (siteName||''))}>Save</button>
+       </div>
+     </div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+}
+async function sitePriceSave(siteId, siteName) {
+  const sku = (document.getElementById('sp-sku') || {}).value || '';
+  const price = Number((document.getElementById('sp-price') || {}).value);
+  const effective_from = (document.getElementById('sp-eff') || {}).value || '';
+  if (!sku) { showToast('Pick an item', 'error'); return; }
+  if (!isFinite(price) || price < 0) { showToast('Enter a valid price', 'error'); return; }
+  const r = await api('/sites/' + siteId + '/prices', { method: 'PUT', body: JSON.stringify({ sku, price, effective_from }) }).catch(() => null);
+  if (r && !r.error) { showToast('Site price saved'); sitePrices(siteId, siteName); }
   else showToast((r && r.error) || 'Save failed', 'error');
 }
 function clientRenameModal(id) {
