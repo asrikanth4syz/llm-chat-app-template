@@ -303,6 +303,24 @@ describe("R3 all-sites overview and per-site user assignment", () => {
     expect((await get("/api/sites/locEGL/users", cliuTok)).status).toBe(403);
   });
 
+  it("creating a Site Admin links it to the client (regression: site_admin is a client role)", async () => {
+    const r = await (await post("/api/users", { email: "sadm2@sp.test", name: "Site Admin 2", role: "site_admin", location_id: "locEGL", password: "pw123" }, opsTok)).json() as any;
+    expect(r.id).toBeTruthy();
+    const row = await db().prepare("SELECT client_id, location_id, role FROM users WHERE id=?").bind(r.id).first() as any;
+    expect(row.role).toBe("site_admin");
+    expect(row.client_id).toBe("cM");           // linked, not null → My Sites / site scoping work
+    expect(row.location_id).toBe("locEGL");
+  });
+
+  it("editing a user to Site Admin keeps (does not wipe) their client link", async () => {
+    await db().prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id,location_id) VALUES ('u-tosa','tosa@sp.test','SEED:pw123','client_user','ToSA','ServiceNow India','TS',1,'cM','locEGL')").run();
+    const res = await patch("/api/users/u-tosa", { role: "site_admin", location_id: "locEGL" }, opsTok);
+    expect(res.status).toBe(200);
+    const row = await db().prepare("SELECT client_id, role FROM users WHERE id='u-tosa'").first() as any;
+    expect(row.role).toBe("site_admin");
+    expect(row.client_id).toBe("cM");           // not cleared
+  });
+
   it("a Client Admin may read their OWN client's overview (read-only self-serve) but not another's", async () => {
     const mine = await get("/api/clients/cM/sites-overview", cliTok); // u-cli is client_admin of cM
     expect(mine.status).toBe(200);

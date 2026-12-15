@@ -17327,7 +17327,9 @@ async function handleCreateUser(request: Request, env: Env): Promise<Response> {
   const initials = body.name.split(" ").map((w:string)=>w[0]).join("").slice(0,2).toUpperCase();
 
   // Org rules: client roles → onboarded client; vendor roles → existing vendor; platform roles → fixed "VistarOne Platform"
-  const isClientRole = ["client_admin","client_approver","client_user"].includes(body.role);
+  // site_admin is a client-side role (CLIENT_ROLES) — it MUST be linked to a client, or its
+  // site scoping and "My Sites" break with "not linked to a client".
+  const isClientRole = CLIENT_ROLES.includes(body.role);
   const isVendorRole = ["vendor_admin","vendor_user"].includes(body.role);
   let clientId: string | null = null;
   let locationId: string | null = null;
@@ -17408,8 +17410,10 @@ async function handlePatchUser(request: Request, env: Env, path: string): Promis
     updates.push("location_id=?"); vals.push(null); // vendor users have no client location
     body.org = undefined;
   }
-  // Platform (non-client, non-vendor) roles always belong to VistarOne Platform
-  if (body.role && !["client_admin","client_approver","client_user","vendor_admin","vendor_user"].includes(body.role)) {
+  // Platform (non-client, non-vendor) roles always belong to VistarOne Platform.
+  // site_admin is client-side (CLIENT_ROLES), so it must NOT be treated as platform here —
+  // otherwise editing a user to Site Admin would wipe their client/location link.
+  if (body.role && !CLIENT_ROLES.includes(body.role) && !["vendor_admin","vendor_user"].includes(body.role)) {
     updates.push("org=?"); vals.push("VistarOne Platform");
     if (body.client_id === undefined) { updates.push("client_id=?"); vals.push(null); }
     updates.push("location_id=?"); vals.push(null); // platform roles have no client location
