@@ -600,7 +600,9 @@ async function handleListContacts(request: Request, env: Env): Promise<Response>
 // verifier role). Client roles see only their assigned catalogue + client price;
 // cost/margin never leave the server for them.
 const PI_ADMIN = ["super_admin", "ops_admin"];
-const PI_CLIENT_ROLES = ["client_admin", "client_user", "client_approver"];
+// site_admin is client-side: it must see the client's allocated catalogue + client prices,
+// not the full universal catalogue (which omitting it here would wrongly expose).
+const PI_CLIENT_ROLES = ["client_admin", "client_user", "client_approver", "site_admin"];
 
 // Controlled vocabulary for product type (v1). Kept fixed so the catalogue facet
 // stays clean; ops set it from a dropdown (AI only suggests).
@@ -19144,7 +19146,7 @@ async function handleArClientStatement(request: Request, env: Env, path: string)
   const denied = requireUser(user); if (denied) return denied;
   const id = decodeURIComponent(path.split("/").pop()!);
   const full = FIN_FULL_ROLES.includes(user!.role);
-  const isClient = user!.role.startsWith("client_");
+  const isClient = isClientRole(user!.role);   // includes site_admin; the id-scope check below confines them to their own client
   if (!full && !isClient) return json({ error: "Forbidden" }, 403);
   if (isClient && id !== (user!.client_id || "")) return json({ error: "Forbidden" }, 403);
   const { results } = await env.DB.prepare(
@@ -20089,7 +20091,7 @@ async function handleArLedger(request: Request, env: Env, path: string): Promise
   const user = await getUser(request, env); const denied = requireUser(user); if (denied) return denied;
   const id = decodeURIComponent(path.split("/").slice(-2)[0]);
   const full = FIN_FULL_ROLES.includes(user!.role);
-  const isClient = user!.role.startsWith("client_");
+  const isClient = isClientRole(user!.role);   // includes site_admin; the id-scope check below confines them to their own client
   if (!full && !isClient) return json({ error: "Forbidden" }, 403);
   if (isClient && id !== (user!.client_id || "")) return json({ error: "Forbidden" }, 403);
   const url = new URL(request.url);

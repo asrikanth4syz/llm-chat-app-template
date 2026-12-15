@@ -4043,6 +4043,15 @@ describe("finance-ar/3.A AR read endpoints + IDOR scoping", () => {
     const otherBody = await other.json() as { invoices?: unknown };
     expect(otherBody.invoices).toBeUndefined();                    // no data leaked in the body
   });
+  it("a Site Admin reads only their OWN client's statement (regression: site_admin is client-side)", async () => {
+    const db = env.DB as D1Database;
+    await db.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('tst-sa','sa-c1@sp.test','SEED:sapw123','site_admin','Site Admin C1','Meta India','SC',1,'c1')").run();
+    const saTok = await login("sa-c1@sp.test", "sapw123");
+    const own = await get("/api/finance/ar/client/c1", saTok);
+    expect(own.status).toBe(200);                                  // previously 403 (startsWith('client_') missed site_admin)
+    const other = await get("/api/finance/ar/client/c2", saTok);
+    expect(other.status).toBe(403);                                // still confined to own client (IDOR)
+  });
   it("finance can read any client's statement; summary is per-currency with DSO", async () => {
     expect((await get("/api/finance/ar/client/c2", adminToken)).status).toBe(200);
     const sum = await (await get("/api/finance/ar/summary", adminToken)).json() as { by_currency: { currency: string; outstanding: number; dso: number }[] };
