@@ -888,6 +888,7 @@ const SETTINGS_NAV = [
   { id:'multisite',     icon:'📍', label:'Multi-Site',        desc:'Site model kill switch', superOnly:true },
   { id:'grouping',      icon:'🔗', label:'Group Records',     desc:'Consolidate client records into one org', superOnly:true },
   { id:'mfa',           icon:'🔒', label:'Admin MFA',         desc:'Mandatory 2-step for admins', superOnly:true },
+  { id:'delivered_dc',  icon:'🗑', label:'Edit Delivered DCs', desc:'Allow super-admin void/amend of delivered challans', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
 
@@ -1395,6 +1396,10 @@ async function settingsTab(tab, btn) {
     await renderMfaTab(el);
   }
 
+  else if (tab === 'delivered_dc') {
+    await renderDeliveredDcTab(el);
+  }
+
   else if (tab === 'cleanup') {
     await renderOrderCleanupTab(el);
   }
@@ -1734,6 +1739,55 @@ async function toggleMfa(dir) {
   if (res && !res.error) {
     showToast(res.enabled ? 'Admin MFA is on' : 'Admin MFA turned off', res.enabled ? 'success' : 'info');
     renderMfaTab(document.getElementById('settings-content'));
+  } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+// Reads/writes the delivered_dc_edit flag via /api/admin/delivered-dc-flag. When on, a super
+// admin can void (and amend) an already-DELIVERED challan from the order view, with full stock
+// reversal. Default off — current behaviour is that a delivered challan is final.
+async function renderDeliveredDcTab(el) {
+  if (APP.user?.role !== 'super_admin') {
+    el.innerHTML = `<div class="alert alert-warning">Editing delivered challans is restricted to super admins.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div></div>`;
+  const r = await api('/admin/delivered-dc-flag').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div class="alert alert-warning">Could not read the flag${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const on = !!r.enabled;
+  el.innerHTML = `<div class="card">
+    <div class="card-header"><span>Edit Delivered DCs</span>
+      ${on ? `<span class="badge badge-success">On</span>` : `<span class="badge badge-warning">Off</span>`}
+    </div>
+    <div class="card-body" style="display:grid;gap:16px;padding:20px">
+      <div style="font-size:.9rem;line-height:1.55">
+        Voiding a delivered challan is <b>${on ? 'allowed' : 'off'}</b> for super admins.
+      </div>
+      <div style="display:grid;gap:8px;padding:14px;background:var(--bg);border-radius:10px;border:1px solid var(--border);font-size:.84rem;color:var(--text-muted)">
+        <div><b>On</b> — a super admin can <b>void</b> a DELIVERED challan from the order view (a “🗑 Void delivery” button). Voiding restores warehouse stock, reduces the client's store inventory, and re-evaluates the order's status. The challan becomes CANCELLED but keeps its number. Correcting a delivered quantity (⚖) stays available to super/ops admins as before.</div>
+        <div><b>Off</b> — a delivered challan is final; it can be corrected but not voided (current behaviour).</div>
+      </div>
+      <div class="alert alert-warning" style="font-size:.82rem;margin:0">
+        A billed challan can't be voided or amended until it is removed from its invoice (unbilled). Every void is audited.
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        ${on
+          ? `<button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('toggleDeliveredDc', 'off')}>Turn off</button>`
+          : `<button class="btn btn-primary" ${dataAct('toggleDeliveredDc', 'on')}>Turn on</button>`}
+        <span style="font-size:.78rem;color:var(--text-muted)">Turning it on will ask for your password. Every change is audited.</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function toggleDeliveredDc(dir) {
+  const enable = dir === 'on';
+  if (enable && !confirm('Allow super admins to VOID delivered challans? Voiding reverses stock and can re-open a closed order. This is an administrative correction tool.')) return;
+  // Turning it ON triggers a server step-up (403 STEP_UP_REQUIRED), which api() handles by
+  // prompting for the password and retrying automatically.
+  const res = await api('/admin/delivered-dc-flag', { method: 'PUT', body: JSON.stringify({ enabled: enable }) }).catch(() => null);
+  if (res && !res.error) {
+    showToast(res.enabled ? 'Delivered-DC editing is on' : 'Delivered-DC editing turned off', res.enabled ? 'success' : 'info');
+    renderDeliveredDcTab(document.getElementById('settings-content'));
   } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
 }
 

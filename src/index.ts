@@ -4026,6 +4026,31 @@ async function handleGroupingFlag(request: Request, env: Env): Promise<Response>
   return json({ enabled: await multisiteGroupingOn(env), allow_self_approve: (await getConfig(env, "grouping_allow_self_approve", "")) === "1" });
 }
 
+// Item 9 feature flag. Default OFF, so current behaviour (no voiding of a Delivered DC)
+// is the instant fallback. Flipping it off removes the capability immediately without a
+// redeploy.
+async function deliveredDcEditEnabled(env: Env): Promise<boolean> {
+  return (await getConfig(env, "delivered_dc_edit", "")) === "1";
+}
+
+// GET/PUT /api/admin/delivered-dc-flag — read or flip the delivered_dc_edit flag (super
+// admin, default off). Enabling it unlocks a destructive, financially-sensitive capability
+// (voiding a delivered challan reverses stock and can re-open a closed order), so turning it
+// ON is the sensitive direction and needs a recent step-up. Always audited.
+async function handleDeliveredDcFlag(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean };
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    if (body.enabled === true) { const su = await requireStepUp(env, user!); if (su) return su; }
+    await setConfig(env, "delivered_dc_edit", body.enabled ? "1" : "0", user!.sub);
+    await audit(env, user, "UPDATE", "feature_flag", "delivered_dc_edit", undefined, body.enabled ? "on" : "off");
+  }
+  return json({ enabled: await deliveredDcEditEnabled(env) });
+}
+
 // GET /api/admin/audit-verify — recompute the privileged-action hash chain (L1) and report
 // any row whose content was altered (self-hash mismatch) or whose predecessor is missing
 // (a deletion). Super admin only.
@@ -8229,6 +8254,7 @@ export default {
       if (path==="/api/admin/multisite"        && (method==="GET"||method==="PUT")) return handleMultisiteFlag(request,env);
       if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
       if (path==="/api/admin/grouping-flag"    && (method==="GET"||method==="PUT")) return handleGroupingFlag(request,env);
+      if (path==="/api/admin/delivered-dc-flag"&& (method==="GET"||method==="PUT")) return handleDeliveredDcFlag(request,env);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);
@@ -8379,6 +8405,7 @@ export default {
       if (path.match(/^\/api\/delivery-challans\/[^/]+\/bill$/)     && method==="POST") return handleBillDC(request,env,path);
       if (path.match(/^\/api\/delivery-challans\/[^/]+\/deliver$/)  && method==="POST") return handleDeliverDC(request,env,path);
       if (path.match(/^\/api\/delivery-challans\/[^/]+\/correct$/)  && method==="POST") return handleCorrectDelivery(request,env,path);
+      if (path.match(/^\/api\/delivery-challans\/[^/]+\/void-delivered$/) && method==="POST") return handleVoidDeliveredDC(request,env,path);
       if (path==="/api/delivery-approvals"                          && method==="GET")  return handleListDeliveryApprovals(request,env);
       if (path.match(/^\/api\/delivery-challans\/[^/]+\/deliver-decision$/) && method==="POST") return handleDeliveryDecision(request,env,path);
 
@@ -9883,7 +9910,7 @@ async function handleOrderDrilldown(request: Request, env: Env, path: string): P
     env.DB.prepare(`SELECT o.*,c.name as client_name,c.display_name as client_display_name FROM orders o LEFT JOIN clients c ON o.client_id=c.id WHERE o.id=?`).bind(id).first(),
     env.DB.prepare("SELECT * FROM order_items WHERE order_id=? ORDER BY name").bind(id).all(),
     env.DB.prepare(`SELECT dc.id, dc.status, dc.dc_number, dc.dispatched_at, dc.delivered_at,
-      dc.total_qty, dc.delivered_qty, dc.driver_name, dc.vehicle_no
+      dc.total_qty, dc.delivered_qty, dc.driver_name, dc.vehicle_no, dc.billed
       FROM delivery_challans dc WHERE dc.order_id=?${dcStatusClause} ORDER BY dc.dispatched_at`).bind(id).all(),
   ]);
   if (!order) return json({error:"Not found"}, 404);
@@ -9948,10 +9975,18 @@ async function handleOrderDrilldown(request: Request, env: Env, path: string): P
   const overDeliveredLines = lines.filter(l => l.qty_over_delivered > 0).length;
   const totalOverDelivered = lines.reduce((s,l)=>s+l.qty_over_delivered,0);
 
+  // Item 9: whether this viewer may void a Delivered DC — super admin only, and only
+  // while the delivered_dc_edit feature flag is on. The UI uses this to show/hide the
+  // "Void delivery" control; the endpoint re-checks authoritatively.
+  const deliveredDcEditOn = await deliveredDcEditEnabled(env);
   return json({
     order,
     lines,
     dcs: Object.values(dcMap),
+    caps: {
+      delivered_dc_edit: deliveredDcEditOn,
+      can_void_delivered: deliveredDcEditOn && user!.role === "super_admin",
+    },
     summary: {
       total_lines: totalLines,
       delivered_lines: deliveredLines,
@@ -13597,6 +13632,9 @@ async function handleCorrectDelivery(request: Request, env: Env, path: string): 
   const dc = await env.DB.prepare("SELECT * FROM delivery_challans WHERE id=?").bind(dcId).first() as Record<string, unknown> | null;
   if (!dc) return json({ error: "Delivery challan not found" }, 404);
   if (dc.status !== "DELIVERED") return json({ error: "Only a delivered challan's quantities can be corrected", code: "NOT_DELIVERED" }, 409);
+  // Item 9: a billed challan must be removed from its invoice before its delivered
+  // quantities can be changed, so stock/billing never silently diverge.
+  if (Number(dc.billed) === 1) return json({ error: "This challan is billed — remove it from its invoice (unbill) before correcting its quantities.", code: "E_DC_BILLED" }, 409);
 
   const { results: dcItems } = await env.DB.prepare("SELECT * FROM dc_items WHERE dc_id=?").bind(dcId).all() as { results: Record<string, unknown>[] };
   const bySku = new Map(dcItems.map(d => [d.sku as string, d]));
@@ -13672,6 +13710,98 @@ async function handleCorrectDelivery(request: Request, env: Env, path: string): 
 
   await audit(env, user, "DELIVERY_CORRECTION", "delivery_challan", dcId, undefined, JSON.stringify({ applied, reason }));
   return json({ ok: true, dc_id: dcId, applied, order_status: orderStatus });
+}
+
+// POST /api/delivery-challans/:id/void-delivered — Item 9. Soft-void an already-DELIVERED
+// challan (super admin only, feature-flagged, reason required, blocked while billed). This
+// is the delete side of the "edit / amend / delete a Delivered DC" capability: an ERP-correct
+// reversal, not a physical delete — the challan moves to CANCELLED with its DC number kept in
+// the register, and every side effect of the delivery is compensated:
+//   • warehouse stock + reserved are restored (the exact inverse of the delivery deduction),
+//     with a reversing stock_movements row;
+//   • the client's store inventory (qty_on_hand) is reduced by what was received;
+//   • the order's delivery status is recomputed across the remaining non-cancelled challans
+//     (a void can re-open a CLOSED/PARTIALLY_CLOSED order).
+async function handleVoidDeliveredDC(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may void a delivered challan" }, 403);
+  if (!(await deliveredDcEditEnabled(env))) return json({ error: "Editing delivered challans is not enabled.", code: "E_DISABLED" }, 403);
+  await ensureFeatureTables(env); // self-heal cancel_reason/cancelled_by/cancelled_at columns
+  const dcId = path.split("/").slice(-2)[0];
+  const body = await request.json().catch(() => ({})) as { reason?: string };
+  const reason = String(body.reason || "").trim().slice(0, 200);
+  if (!reason) return json({ error: "A written reason is required to void a delivered challan", code: "REASON_REQUIRED" }, 400);
+
+  const dc = await env.DB.prepare("SELECT * FROM delivery_challans WHERE id=?").bind(dcId).first() as Record<string, unknown> | null;
+  if (!dc) return json({ error: "Delivery challan not found" }, 404);
+  if (dc.status !== "DELIVERED") return json({ error: "Only a delivered challan can be voided here.", code: "NOT_DELIVERED" }, 409);
+  if (Number(dc.billed) === 1) return json({ error: "This challan is billed — remove it from its invoice (unbill) before voiding it.", code: "E_DC_BILLED" }, 409);
+
+  const { results: dcItems } = await env.DB.prepare("SELECT sku, name, qty_delivered FROM dc_items WHERE dc_id=?").bind(dcId).all() as { results: Record<string, unknown>[] };
+  const clientId = dc.order_id
+    ? ((await env.DB.prepare("SELECT client_id FROM orders WHERE id=?").bind(dc.order_id).first() as Record<string, string> | null)?.client_id || null)
+    : null;
+
+  // Reverse every delivered line: put warehouse stock + reserved back (exact inverse of the
+  // delivery deduction), log a reversing movement, and remove the received qty from the
+  // client's store inventory.
+  const reversed: { sku: string; name: string; qty: number }[] = [];
+  for (const it of dcItems) {
+    const qty = Number(it.qty_delivered) || 0;
+    if (qty <= 0) continue;
+    const sku = it.sku as string, name = (it.name as string) || sku;
+    await env.DB.prepare("UPDATE inventory SET stock=stock+?, reserved=reserved+? WHERE sku=?").bind(qty, qty, sku).run();
+    await env.DB.prepare("INSERT INTO stock_movements (id,sku,type,qty_change,reference_id,reference_type,note,actor) VALUES (?,?,?,?,?,?,?,?)")
+      .bind(uid(), sku, "DELIVERY_VOID", qty, dcId, "delivery_challan", `Voided delivery DC ${dc.dc_number || dcId}: restored ${qty}. ${reason}`, user!.name).run();
+    if (clientId) {
+      await env.DB.prepare("UPDATE client_inventory SET qty_on_hand=MAX(0,qty_on_hand-?), updated_at=datetime('now') WHERE client_id=? AND sku=?").bind(qty, clientId, sku).run();
+    }
+    reversed.push({ sku, name, qty });
+  }
+
+  // Soft-void: keep the DC number in the register, record who/why.
+  await env.DB.prepare("UPDATE delivery_challans SET status='CANCELLED', cancel_reason=?, cancelled_by=?, cancelled_at=datetime('now') WHERE id=?")
+    .bind(`[VOID DELIVERED] ${reason}`, user!.sub, dcId).run();
+
+  // Recompute the order's delivery status across the remaining (non-cancelled) challans.
+  let orderStatus: string | undefined;
+  if (dc.order_id) orderStatus = await recomputeOrderDeliveryStatus(env, dc.order_id as string, user!, `Delivered DC ${dc.dc_number || dcId} voided`);
+
+  await audit(env, user, "VOID_DELIVERED_DC", "delivery_challan", dcId, String(dc.dc_number || dcId), JSON.stringify({ reason, reversed }));
+  await pushNotification(env, "ops_admin", `Delivered challan ${dc.dc_number || dcId} was voided by ${user!.name} — stock reversed`);
+  return json({ ok: true, id: dcId, status: "CANCELLED", dc_number: dc.dc_number || dcId, reversed, order_status: orderStatus });
+}
+
+// Recompute an order's delivery status from the delivered quantities on its remaining
+// non-cancelled challans. Used after a Delivered DC is voided. Moves the order among
+// CLOSED / PARTIALLY_CLOSED and, when nothing is delivered any more, re-opens it to an
+// operational pre-delivery status (IN_SHIPMENT if a live challan remains, else READY_TO_PICK).
+// Never touches a CANCELLED order; writes an order_history row on any change.
+async function recomputeOrderDeliveryStatus(env: Env, orderId: string, user: JWTPayload, note: string): Promise<string | undefined> {
+  const { results: orderItems } = await env.DB.prepare("SELECT sku, qty FROM order_items WHERE order_id=?").bind(orderId).all() as { results: Record<string, unknown>[] };
+  let allDelivered = orderItems.length > 0, anyDelivered = false;
+  for (const oi of orderItems) {
+    const row = await env.DB.prepare("SELECT COALESCE(SUM(di.qty_delivered),0) total FROM dc_items di JOIN delivery_challans dc2 ON di.dc_id=dc2.id WHERE dc2.order_id=? AND dc2.status!='CANCELLED' AND di.sku=?").bind(orderId, oi.sku).first() as Record<string, unknown> | null;
+    const del = Number(row?.total) || 0;
+    if (del < (Number(oi.qty) || 0)) allDelivered = false;
+    if (del > 0) anyDelivered = true;
+  }
+  const prev = (await env.DB.prepare("SELECT status FROM orders WHERE id=?").bind(orderId).first() as { status?: string } | null)?.status || "";
+  if (prev === "CANCELLED") return prev;
+  let target: string;
+  if (allDelivered) target = "CLOSED";
+  else if (anyDelivered) target = "PARTIALLY_CLOSED";
+  else {
+    const live = await env.DB.prepare("SELECT COUNT(*) n FROM delivery_challans WHERE order_id=? AND status IN ('SCHEDULED','READY','IN_TRANSIT')").bind(orderId).first() as { n?: number } | null;
+    target = (live?.n || 0) > 0 ? "IN_SHIPMENT" : "READY_TO_PICK";
+  }
+  if (target === prev) return prev;
+  const closedAt = target === "CLOSED" ? "datetime('now')" : "NULL";
+  await env.DB.prepare(`UPDATE orders SET status=?, closed_at=${closedAt}, updated_at=datetime('now') WHERE id=?`).bind(target, orderId).run();
+  await env.DB.prepare("INSERT INTO order_history (id,order_id,from_status,to_status,actor_id,actor_name,note) VALUES (?,?,?,?,?,?,?)")
+    .bind(uid(), orderId, prev || null, target, user.sub, user.name, note).run();
+  return target;
 }
 
 // NOTE: the legacy proportional "partial delivery" engine (POST /delivery-challans/:id/

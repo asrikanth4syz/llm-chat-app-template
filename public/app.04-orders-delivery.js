@@ -1308,7 +1308,7 @@ async function renderOrderFull(el) {
   (drill?.dcs || []).forEach(dc => { if (dc.status !== 'DELIVERED') return; (dc.items || []).forEach(it => { const q = Number(it.qty_delivered) || 0; if (q <= 0) return; (deliveredVia[it.sku] = deliveredVia[it.sku] || []).push({ dc: dc.dc_number || dc.id, qty: q, date: dc.delivered_at }); }); });
   const ddOrdQty = (drill?.lines || []).reduce((s, l) => s + (Number(l.qty_ordered) || 0), 0);
   const ddDelQty = (drill?.lines || []).reduce((s, l) => s + (Number(l.qty_delivered) || 0), 0);
-  APP._dd = { orderId: id, order: (drill && drill.order) || order, lines: (drill && drill.lines) || [], dcs: (drill && drill.dcs) || [], summary: (drill && drill.summary) || {}, deliveredVia, ordQty: ddOrdQty, delQty: ddDelQty, qtyRate: ddOrdQty > 0 ? Math.round(ddDelQty / ddOrdQty * 100) : 0, view: 'item' };
+  APP._dd = { orderId: id, order: (drill && drill.order) || order, lines: (drill && drill.lines) || [], dcs: (drill && drill.dcs) || [], summary: (drill && drill.summary) || {}, deliveredVia, ordQty: ddOrdQty, delQty: ddDelQty, qtyRate: ddOrdQty > 0 ? Math.round(ddDelQty / ddOrdQty * 100) : 0, caps: (drill && drill.caps) || {}, view: 'item' };
 
   const dueLines = (drill?.lines || []).filter(l => (Number(l.qty_due) || 0) > 0);
   const dueQty = dueLines.reduce((s, l) => s + Math.max(0, Number(l.qty_due) || 0), 0);
@@ -1548,7 +1548,7 @@ function ofTabChallans() {
     const expand = open ? `<div style="grid-column:1/-1;background:var(--bg,var(--surface-2));border-radius:10px;padding:10px 12px;margin-top:8px">
       <table class="table" style="font-size:.8rem;margin:0"><thead><tr><th>Item</th><th>SKU</th><th class="u-right">Qty</th></tr></thead>
         <tbody>${pv.map(x => `<tr><td>${h(x.name || x.sku)}</td><td style="font-family:monospace;color:var(--text-muted)">${h(x.sku)}</td><td class="u-right">${Number((useDel ? x.qty_delivered : x.qty_ordered) || 0).toLocaleString('en-IN')}</td></tr>`).join('')}</tbody></table>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;gap:8px;flex-wrap:wrap"><span class="u-muted" style="font-size:.78rem">Showing ${pv.length} of ${nItems} items</span><span style="display:flex;gap:8px">${useDel && ofCanCorrect() ? `<button class="btn btn-secondary btn-sm" ${dataAct('correctDeliveryModal', dc.id)}>⚖ Correct delivered qty</button>` : ''}${nItems > 3 ? `<button class="btn btn-primary btn-sm" ${dataAct('ofChallanPanel', ref)}>View all ${nItems} items →</button>` : ''}</span></div></div>` : '';
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;gap:8px;flex-wrap:wrap"><span class="u-muted" style="font-size:.78rem">Showing ${pv.length} of ${nItems} items</span><span style="display:flex;gap:8px;flex-wrap:wrap">${useDel && ofCanCorrect() ? `<button class="btn btn-secondary btn-sm" ${dataAct('correctDeliveryModal', dc.id)}>⚖ Correct delivered qty</button>` : ''}${useDel && APP._dd?.caps?.can_void_delivered && Number(dc.billed) !== 1 ? `<button class="btn btn-secondary btn-sm" ${dataAct('voidDeliveredModal', dc.id)} style="color:var(--danger,#c23b3b);border-color:var(--danger,#c23b3b)">🗑 Void delivery</button>` : ''}${nItems > 3 ? `<button class="btn btn-primary btn-sm" ${dataAct('ofChallanPanel', ref)}>View all ${nItems} items →</button>` : ''}</span></div></div>` : '';
     return `<div style="display:grid;grid-template-columns:1fr auto auto auto;gap:6px 14px;align-items:center;padding:12px 0;border-bottom:1px solid var(--border)">
       <div><b style="color:var(--navy)">${h(ref)}</b>
         <span style="margin-left:6px;font-size:.7rem;font-weight:700;padding:2px 8px;border-radius:999px;background:${tone(dc.status)}22;color:${tone(dc.status)}">${dc.status}</span>
@@ -1694,6 +1694,44 @@ async function saveDeliveryCorrection(dcId) {
   if (res && res.ok) {
     closeModal();
     showToast(`Corrected ${res.applied.length} line${res.applied.length > 1 ? 's' : ''}${res.order_status ? ` · order ${res.order_status.replace('_', ' ').toLowerCase()}` : ''}`);
+    const main = document.getElementById('main-content');
+    if (main && APP._ofCtx?.id) renderOrderFull(main);
+  }
+}
+
+// ---- Void a Delivered DC (item 9, super-admin, feature-flagged) ---------------
+// The delete side of edit/amend/delete. A soft-void that fully reverses the delivery:
+// warehouse stock + reserved are restored, the client's store inventory is reduced, and
+// the order's delivery status is recomputed (it can re-open a closed order). The DC number
+// stays in the register. Visibility is driven by the server (APP._dd.caps.can_void_delivered).
+function voidDeliveredModal(dcId) {
+  const dc = (APP._dd?.dcs || []).find(x => x.id === dcId || x.dc_number === dcId);
+  if (!dc) { showToast('Challan not found', 'error'); return; }
+  if (dc.status !== 'DELIVERED') { showToast('Only a delivered challan can be voided', 'error'); return; }
+  if (Number(dc.billed) === 1) { showToast('This challan is billed — unbill it first', 'error'); return; }
+  const items = dc.items || [];
+  const units = items.reduce((s, it) => s + (Number(it.qty_delivered) || 0), 0);
+  const rows = items.filter(it => (Number(it.qty_delivered) || 0) > 0).map(it =>
+    `<tr><td><b>${h(it.name || it.sku)}</b><div class="u-subtiny" style="font-family:monospace;color:var(--text-muted)">${h(it.sku)}</div></td><td class="u-right" style="font-variant-numeric:tabular-nums">${(Number(it.qty_delivered) || 0).toLocaleString('en-IN')}</td></tr>`
+  ).join('') || `<tr><td colspan="2" class="u-muted" style="padding:12px">This challan recorded no delivered quantity.</td></tr>`;
+  openModal(`Void delivery · ${h(dc.dc_number || dc.id)}`,
+    `<div style="background:var(--danger-bg,#fef2f2);border:1px solid var(--danger,#c23b3b);border-radius:10px;padding:11px 13px;margin-bottom:12px;font-size:.84rem;color:var(--danger,#c23b3b)">
+       <b>This reverses the delivery.</b> Warehouse stock is restored, the client's store inventory is reduced by what was received, and the order's status is recomputed (it may re-open). The challan is marked <b>CANCELLED</b> but its number stays in the register. This cannot be undone from the app.
+     </div>
+     <div class="u-muted" style="font-size:.82rem;margin-bottom:6px">Delivered quantities that will be reversed (${units.toLocaleString('en-IN')} units):</div>
+     <div style="overflow:auto;max-height:36vh"><table class="table" style="font-size:.84rem;margin:0"><thead><tr><th>Item</th><th class="u-right">Delivered</th></tr></thead><tbody>${rows}</tbody></table></div>
+     <div class="form-group" style="margin-top:12px"><label>Reason (required)</label>
+       <textarea id="vd-reason" rows="2" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px" placeholder="e.g. challan raised against the wrong order — voiding to reverse the stock"></textarea></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     <button class="btn btn-danger" ${dataAct('saveVoidDelivered', dc.id)}>Void delivery</button>`);
+}
+async function saveVoidDelivered(dcId) {
+  const reason = document.getElementById('vd-reason')?.value?.trim();
+  if (!reason) { showToast('Please enter a reason for voiding this delivery', 'error'); return; }
+  const res = await api(`/delivery-challans/${dcId}/void-delivered`, { method: 'POST', body: JSON.stringify({ reason }) });
+  if (res && res.ok) {
+    closeModal();
+    showToast(`Delivery voided${res.order_status ? ` · order ${res.order_status.replace(/_/g, ' ').toLowerCase()}` : ''}`);
     const main = document.getElementById('main-content');
     if (main && APP._ofCtx?.id) renderOrderFull(main);
   }
@@ -3119,7 +3157,7 @@ async function viewOrderDrilldown(orderId) {
     </div>`;
 
   // Stash for the By item / By challan toggle and the Excel / PDF exports.
-  APP._dd = { orderId, order, lines, dcs, summary, deliveredVia, ordQty, delQty, qtyRate, view: 'item' };
+  APP._dd = { orderId, order, lines, dcs, summary, deliveredVia, ordQty, delQty, qtyRate, caps: data?.caps || {}, view: 'item' };
 
   const body = `
   <!-- Order header strip: client / dates / status / challans / ordered-vs-delivered -->
