@@ -4051,6 +4051,30 @@ async function handleDeliveredDcFlag(request: Request, env: Env): Promise<Respon
   return json({ enabled: await deliveredDcEditEnabled(env) });
 }
 
+// Item 1 feature flag. Default OFF, so current behaviour (no in-app Site-Admin → Client-Admin
+// promotion) is the instant fallback. Only a super admin (4SYZ) ever promotes, and only while
+// this is on.
+async function clientAdminPromotionEnabled(env: Env): Promise<boolean> {
+  return (await getConfig(env, "client_admin_promotion", "")) === "1";
+}
+
+// GET/PUT /api/admin/client-admin-promotion-flag — read or flip client_admin_promotion (super
+// admin, default off). Enabling unlocks a privileged role change, so turning it ON is the
+// sensitive direction and needs a recent step-up. Always audited.
+async function handleClientAdminPromotionFlag(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean };
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    if (body.enabled === true) { const su = await requireStepUp(env, user!); if (su) return su; }
+    await setConfig(env, "client_admin_promotion", body.enabled ? "1" : "0", user!.sub);
+    await audit(env, user, "UPDATE", "feature_flag", "client_admin_promotion", undefined, body.enabled ? "on" : "off");
+  }
+  return json({ enabled: await clientAdminPromotionEnabled(env) });
+}
+
 // GET /api/admin/audit-verify — recompute the privileged-action hash chain (L1) and report
 // any row whose content was altered (self-hash mismatch) or whose predecessor is missing
 // (a deletion). Super admin only.
@@ -8255,6 +8279,7 @@ export default {
       if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
       if (path==="/api/admin/grouping-flag"    && (method==="GET"||method==="PUT")) return handleGroupingFlag(request,env);
       if (path==="/api/admin/delivered-dc-flag"&& (method==="GET"||method==="PUT")) return handleDeliveredDcFlag(request,env);
+      if (path==="/api/admin/client-admin-promotion-flag" && (method==="GET"||method==="PUT")) return handleClientAdminPromotionFlag(request,env);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);
@@ -8495,6 +8520,7 @@ export default {
       if (path==="/api/users"                   && method==="POST")  return handleCreateUser(request,env);
       if (path.match(/^\/api\/users\/[^/]+\/revoke-sessions$/) && method==="POST") return handleRevokeUserSessions(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+\/sites$/)           && (method==="GET"||method==="PUT")) return handleUserSites(request,env,path);
+      if (path.match(/^\/api\/users\/[^/]+\/client-admin-role$/) && method==="POST") return handleClientAdminRole(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/approver$/)        && (method==="GET"||method==="PUT")) return handleSiteApprover(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/users$/)           && (method==="GET"||method==="PUT")) return handleSiteUsers(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/prices$/)          && (method==="GET"||method==="PUT")) return handleSitePrices(request,env,path);
@@ -17533,12 +17559,14 @@ async function handleListUsers(request: Request, env: Env): Promise<Response> {
   const denied = requireUser(user); if (denied) return denied;
   await ensureUserLocationBackfill(env);
   await ensureClientLinkBackfill(env);   // repair client-side users left with no client_id (site_admin bug)
+  await ensureRolePromotionSchema(env);  // item 1: role_promotions carries "promoted from" for the UI
   const {results} = await env.DB.prepare(
     `SELECT u.id,u.email,u.role,u.name,u.org,u.initials,u.active,u.two_fa_enabled,u.created_at,u.client_id,u.location_id,
-            cl.display_name AS location_name, c.name AS client_name
+            cl.display_name AS location_name, c.name AS client_name, rp.prior_role AS promoted_from
        FROM users u
        LEFT JOIN client_locations cl ON cl.id = u.location_id
        LEFT JOIN clients c ON c.id = u.client_id
+       LEFT JOIN role_promotions rp ON rp.user_id = u.id
       ORDER BY u.name`
   ).all();
   return json(results);
@@ -17607,6 +17635,17 @@ async function handlePatchUser(request: Request, env: Env, path: string): Promis
   const id = path.split("/").pop()!;
   const body = await request.json() as {active?:number;role?:string;password?:string;name?:string;email?:string;org?:string;client_id?:string;location_id?:string;vendor_id?:string};
   await ensureClientLocationSchema(env);
+  // Item 1: never leave a client with zero active Client Admins. Flag-gated, so current
+  // behaviour is the instant fallback when client_admin_promotion is off.
+  if (await clientAdminPromotionEnabled(env)) {
+    const demoting = (body.role && body.role !== "client_admin") || body.active === 0;
+    if (demoting) {
+      const cur = await env.DB.prepare("SELECT role,client_id,active FROM users WHERE id=?").bind(id).first() as { role?: string; client_id?: string; active?: number } | null;
+      if (cur && cur.role === "client_admin" && cur.client_id && (cur.active ?? 1) && (await activeClientAdminCount(env, cur.client_id, id)) < 1) {
+        return json({ error: "This is the only active Client Admin for the organisation — assign another Client Admin before changing or deactivating this one.", code: "LAST_CLIENT_ADMIN" }, 409);
+      }
+    }
+  }
   const updates: string[] = [];
   const vals: unknown[] = [];
   if (body.active !== undefined) { updates.push("active=?"); vals.push(body.active); }
@@ -17679,6 +17718,73 @@ async function handlePatchUser(request: Request, env: Env, path: string): Promis
   }
   await audit(env, user, "UPDATE", "user", id, undefined, JSON.stringify({active:body.active,role:body.role,name:body.name,email:body.email,org:body.org,password_reset:!!body.password}));
   return json({id});
+}
+
+// Item 1 — Site Admin ↔ Client Admin. A promoted Site Admin keeps the same client; their
+// site assignments in user_sites are left untouched (a client_admin is unrestricted, so they
+// are simply inert while promoted and come back into force automatically on demotion — that
+// is how prior site roles are preserved). Recorded in role_promotions so the UI can offer a
+// clean demote-back and the prior role is known.
+async function ensureRolePromotionSchema(env: Env): Promise<void> {
+  try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS role_promotions ( user_id TEXT PRIMARY KEY, prior_role TEXT NOT NULL, promoted_by TEXT, promoted_at TEXT DEFAULT (datetime('now')), reason TEXT )").run(); } catch { /* exists */ }
+}
+// Count of active client_admins for a client, optionally excluding one user — the guard that
+// a client is never left with zero Client Admins.
+async function activeClientAdminCount(env: Env, clientId: string, excludeId?: string): Promise<number> {
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) n FROM users WHERE role='client_admin' AND active=1 AND client_id=?${excludeId ? " AND id!=?" : ""}`
+  ).bind(...(excludeId ? [clientId, excludeId] : [clientId])).first() as { n?: number } | null;
+  return row?.n || 0;
+}
+
+// POST /api/users/:id/client-admin-role { action:'promote'|'demote', reason }
+// Promote a Site Admin to Client Admin, or demote a (promoted) Client Admin back to Site Admin.
+// Super admin (4SYZ) only, behind the client_admin_promotion flag, reason + step-up required,
+// every change audited, and a client is never left without a Client Admin.
+async function handleClientAdminRole(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin (4SYZ) may change a Client Admin role." }, 403);
+  if (!(await clientAdminPromotionEnabled(env))) return json({ error: "Client Admin promotion is not enabled.", code: "E_DISABLED" }, 403);
+  const su = await requireStepUp(env, user!); if (su) return su;
+  await ensureRolePromotionSchema(env);
+  const id = path.split("/").slice(-2)[0];
+  const body = await request.json().catch(() => ({})) as { action?: string; reason?: string };
+  const action = body.action === "demote" ? "demote" : body.action === "promote" ? "promote" : "";
+  const reason = String(body.reason || "").trim().slice(0, 200);
+  if (!action) return json({ error: "action must be 'promote' or 'demote'", code: "BAD_ACTION" }, 400);
+  if (!reason) return json({ error: "A written reason is required", code: "REASON_REQUIRED" }, 400);
+
+  const target = await env.DB.prepare("SELECT id,name,role,client_id,active FROM users WHERE id=?").bind(id).first() as { id: string; name: string; role: string; client_id?: string; active?: number } | null;
+  if (!target) return json({ error: "User not found" }, 404);
+  if (!target.client_id) return json({ error: "This user isn't linked to a client, so their client role can't be changed here.", code: "NO_CLIENT" }, 409);
+
+  if (action === "promote") {
+    if (target.role !== "site_admin") return json({ error: `Only a Site Admin can be promoted — this user is ${target.role.replace(/_/g, " ")}.`, code: "NOT_SITE_ADMIN" }, 409);
+    await env.DB.prepare("INSERT OR REPLACE INTO role_promotions (user_id,prior_role,promoted_by,promoted_at,reason) VALUES (?,?,?,datetime('now'),?)")
+      .bind(id, "site_admin", user!.sub, reason).run();
+    // Keep client_id + user_sites; a client_admin is unrestricted so the site rows go inert.
+    await env.DB.prepare("UPDATE users SET role='client_admin', token_version=COALESCE(token_version,0)+1 WHERE id=?").bind(id).run();
+    await audit(env, user, "PROMOTE_CLIENT_ADMIN", "user", id, "site_admin", `client_admin · ${reason}`);
+    // Notify the client's existing Client Admins (not the newly promoted one).
+    const { results: admins } = await env.DB.prepare("SELECT id FROM users WHERE role='client_admin' AND active=1 AND client_id=? AND id!=?").bind(target.client_id, id).all() as { results: { id: string }[] };
+    for (const a of admins) await pushNotification(env, null, `${target.name} is now a Client Admin for your organisation (by ${user!.name}).`, a.id);
+    return json({ ok: true, id, role: "client_admin", notified: admins.length });
+  }
+
+  // demote
+  if (target.role !== "client_admin") return json({ error: `Only a Client Admin can be demoted — this user is ${target.role.replace(/_/g, " ")}.`, code: "NOT_CLIENT_ADMIN" }, 409);
+  if ((await activeClientAdminCount(env, target.client_id, id)) < 1) {
+    return json({ error: "This is the only active Client Admin for the organisation — assign another Client Admin before demoting this one.", code: "LAST_CLIENT_ADMIN" }, 409);
+  }
+  const promo = await env.DB.prepare("SELECT prior_role FROM role_promotions WHERE user_id=?").bind(id).first() as { prior_role?: string } | null;
+  const priorRole = promo?.prior_role === "site_admin" ? "site_admin" : "site_admin"; // only site_admin is ever promoted here
+  await env.DB.prepare("UPDATE users SET role=?, token_version=COALESCE(token_version,0)+1 WHERE id=?").bind(priorRole, id).run();
+  await env.DB.prepare("DELETE FROM role_promotions WHERE user_id=?").bind(id).run();
+  await audit(env, user, "DEMOTE_CLIENT_ADMIN", "user", id, "client_admin", `${priorRole} · ${reason}`);
+  const { results: admins } = await env.DB.prepare("SELECT id FROM users WHERE role='client_admin' AND active=1 AND client_id=? AND id!=?").bind(target.client_id, id).all() as { results: { id: string }[] };
+  for (const a of admins) await pushNotification(env, null, `${target.name} is no longer a Client Admin for your organisation (by ${user!.name}).`, a.id);
+  return json({ ok: true, id, role: priorRole, restored_site_roles: true });
 }
 
 // ════════════════════════════════════════════════════════════════════

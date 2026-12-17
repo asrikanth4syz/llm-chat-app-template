@@ -486,6 +486,11 @@ async function renderUsers(el) {
   if (!users) return;
   APP._usersCache = Object.fromEntries(users.map(u=>[u.id,u]));
 
+  // Item 1: only a super admin (4SYZ) promotes/demotes, and only while the flag is on.
+  let promoFlagOn = false;
+  if (APP.user?.role === 'super_admin') { const f = await api('/admin/client-admin-promotion-flag').catch(()=>null); promoFlagOn = !!(f && f.enabled); }
+  const canPromote = APP.user?.role === 'super_admin' && promoFlagOn;
+
   const activeUsers   = users.filter(u=>u.active);
   const inactiveUsers = users.filter(u=>!u.active);
   const with2FA       = users.filter(u=>u.two_fa_enabled).length;
@@ -526,8 +531,10 @@ async function renderUsers(el) {
           <input type="checkbox" ${u.two_fa_enabled?'checked':''} ${dataChangeEl('toggle2FAEl', u.id)}>
           2FA
         </label>
-        <div style="display:flex;gap:5px">
+        <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
           <button class="btn btn-secondary btn-sm" ${dataAct('editUserModal', u.id)} style="font-size:.7rem;padding:3px 8px">✏️ Edit</button>
+          ${canPromote && u.active && u.role === 'site_admin' ? `<button class="btn btn-secondary btn-sm" ${dataAct('promoteClientAdminModal', u.id)} style="font-size:.7rem;padding:3px 8px" title="Promote this Site Admin to Client Admin">⬆ Make Client Admin</button>` : ''}
+          ${canPromote && u.active && u.role === 'client_admin' && u.promoted_from === 'site_admin' ? `<button class="btn btn-secondary btn-sm" ${dataAct('demoteClientAdminModal', u.id)} style="font-size:.7rem;padding:3px 8px" title="Revert to Site Admin, restoring prior site access">⬇ Revert to Site Admin</button>` : ''}
           ${u.active
             ? `<button class="btn btn-danger btn-sm" ${dataAct('deactivateUser', u.id, u.name)} style="font-size:.7rem;padding:3px 8px">Deactivate</button>`
             : `<button class="btn btn-primary btn-sm" ${dataAct('activateUser', u.id)} style="font-size:.7rem;padding:3px 8px">Activate</button>`}
@@ -869,6 +876,43 @@ async function activateUser(id) {
   if (res) { showToast('User reactivated'); navigate('users'); }
 }
 
+// ── Item 1: Site Admin ↔ Client Admin (super-admin / 4SYZ only) ──────────────
+function promoteClientAdminModal(id) {
+  const u = APP._usersCache?.[id];
+  if (!u) { showToast('User not found', 'error'); return; }
+  openModal(`Make Client Admin · ${h(u.name)}`,
+    `<div class="u-muted" style="font-size:.84rem;line-height:1.55;margin-bottom:12px">
+       <b>${h(u.name)}</b> will become a <b>Client Admin</b> for <b>${h(u.client_name || u.org || 'their organisation')}</b>, with full access across the client's sites. Their current site assignments are kept, so you can revert them to Site Admin later and their site access returns exactly as it is now. The client's existing Client Admins are notified, and the change is audited.
+     </div>
+     <div class="form-group"><label>Reason (required)</label>
+       <textarea id="ca-reason" rows="2" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px" placeholder="e.g. taking over client-wide administration for this account"></textarea></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     <button class="btn btn-primary" ${dataAct('saveClientAdminRole', id, 'promote')}>Make Client Admin</button>`);
+}
+function demoteClientAdminModal(id) {
+  const u = APP._usersCache?.[id];
+  if (!u) { showToast('User not found', 'error'); return; }
+  openModal(`Revert to Site Admin · ${h(u.name)}`,
+    `<div class="u-muted" style="font-size:.84rem;line-height:1.55;margin-bottom:12px">
+       <b>${h(u.name)}</b> will go back to <b>Site Admin</b>, and their prior site access is restored. This is blocked if they are the only Client Admin left for the organisation. The change is audited and the remaining Client Admins are notified.
+     </div>
+     <div class="form-group"><label>Reason (required)</label>
+       <textarea id="ca-reason" rows="2" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px" placeholder="e.g. no longer administering the whole client"></textarea></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     <button class="btn btn-danger" ${dataAct('saveClientAdminRole', id, 'demote')}>Revert to Site Admin</button>`);
+}
+async function saveClientAdminRole(id, action) {
+  const reason = document.getElementById('ca-reason')?.value?.trim();
+  if (!reason) { showToast('Please enter a reason', 'error'); return; }
+  // Enabling MFA makes this a step-up action; api() handles the STEP_UP_REQUIRED retry.
+  const res = await api(`/users/${id}/client-admin-role`, { method: 'POST', body: JSON.stringify({ action, reason }) });
+  if (res && res.ok) {
+    closeModal();
+    showToast(action === 'promote' ? 'Promoted to Client Admin' : 'Reverted to Site Admin');
+    navigate('users');
+  }
+}
+
 /* ============================================================
    SETTINGS (Gaps 3,4,6,7,11 — real forms + approval rules + audit logs)
    ============================================================ */
@@ -889,6 +933,7 @@ const SETTINGS_NAV = [
   { id:'grouping',      icon:'🔗', label:'Group Records',     desc:'Consolidate client records into one org', superOnly:true },
   { id:'mfa',           icon:'🔒', label:'Admin MFA',         desc:'Mandatory 2-step for admins', superOnly:true },
   { id:'delivered_dc',  icon:'🗑', label:'Edit Delivered DCs', desc:'Allow super-admin void/amend of delivered challans', superOnly:true },
+  { id:'ca_promotion',  icon:'⬆', label:'Client Admin Promotion', desc:'Promote a Site Admin to Client Admin', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
 
@@ -1400,6 +1445,10 @@ async function settingsTab(tab, btn) {
     await renderDeliveredDcTab(el);
   }
 
+  else if (tab === 'ca_promotion') {
+    await renderCaPromotionTab(el);
+  }
+
   else if (tab === 'cleanup') {
     await renderOrderCleanupTab(el);
   }
@@ -1788,6 +1837,53 @@ async function toggleDeliveredDc(dir) {
   if (res && !res.error) {
     showToast(res.enabled ? 'Delivered-DC editing is on' : 'Delivered-DC editing turned off', res.enabled ? 'success' : 'info');
     renderDeliveredDcTab(document.getElementById('settings-content'));
+  } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+// Reads/writes client_admin_promotion via /api/admin/client-admin-promotion-flag. When on, a
+// super admin can promote a Site Admin to Client Admin (and revert) from Settings → Users.
+// Default off — current behaviour is that client roles are only changed via the Edit form.
+async function renderCaPromotionTab(el) {
+  if (APP.user?.role !== 'super_admin') {
+    el.innerHTML = `<div class="alert alert-warning">Client Admin promotion is restricted to super admins.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div></div>`;
+  const r = await api('/admin/client-admin-promotion-flag').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div class="alert alert-warning">Could not read the flag${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const on = !!r.enabled;
+  el.innerHTML = `<div class="card">
+    <div class="card-header"><span>Client Admin Promotion</span>
+      ${on ? `<span class="badge badge-success">On</span>` : `<span class="badge badge-warning">Off</span>`}
+    </div>
+    <div class="card-body" style="display:grid;gap:16px;padding:20px">
+      <div style="font-size:.9rem;line-height:1.55">
+        Promoting a Site Admin to Client Admin from the Users screen is <b>${on ? 'allowed' : 'off'}</b> (super admin / 4SYZ only).
+      </div>
+      <div style="display:grid;gap:8px;padding:14px;background:var(--bg);border-radius:10px;border:1px solid var(--border);font-size:.84rem;color:var(--text-muted)">
+        <div><b>On</b> — Settings → Users shows “⬆ Make Client Admin” on a Site Admin and “⬇ Revert to Site Admin” on a promoted Client Admin. The user keeps their client; their site assignments are preserved so a revert restores exactly the prior access. A reason is required, every change is audited, the client's other Client Admins are notified, and the only remaining Client Admin can never be demoted.</div>
+        <div><b>Off</b> — client roles are only changed through the normal Edit User form (current behaviour).</div>
+      </div>
+      <div class="alert alert-warning" style="font-size:.82rem;margin:0">
+        Only a super admin ever promotes or demotes. With Admin MFA on, each change asks for your password again.
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        ${on
+          ? `<button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('toggleCaPromotion', 'off')}>Turn off</button>`
+          : `<button class="btn btn-primary" ${dataAct('toggleCaPromotion', 'on')}>Turn on</button>`}
+        <span style="font-size:.78rem;color:var(--text-muted)">Turning it on will ask for your password. Every change is audited.</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function toggleCaPromotion(dir) {
+  const enable = dir === 'on';
+  if (enable && !confirm('Allow super admins to promote a Site Admin to Client Admin from the Users screen?')) return;
+  const res = await api('/admin/client-admin-promotion-flag', { method: 'PUT', body: JSON.stringify({ enabled: enable }) }).catch(() => null);
+  if (res && !res.error) {
+    showToast(res.enabled ? 'Client Admin promotion is on' : 'Client Admin promotion turned off', res.enabled ? 'success' : 'info');
+    renderCaPromotionTab(document.getElementById('settings-content'));
   } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
 }
 
