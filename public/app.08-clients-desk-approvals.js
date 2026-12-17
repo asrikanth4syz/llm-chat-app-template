@@ -259,6 +259,7 @@ async function clientLocations(id) {
     <td style="text-align:center;white-space:nowrap">
       <button class="btn btn-secondary btn-sm" ${dataAct('siteUsers', l.id, (l.display_name||''))} title="Assign which users may order to / see this site">${Number(m.users||0)} 👤</button>
       ${_clSuper() ? `<button class="btn btn-secondary btn-sm" ${dataAct('sitePrices', l.id, (l.display_name||''))} title="Set site-specific prices for this site" style="margin-left:4px">₹</button>` : ''}
+      ${_clSuper() ? `<button class="btn btn-secondary btn-sm" ${dataAct('siteCatalog', l.id, (l.display_name||''))} title="Choose which catalogue items this site can order" style="margin-left:4px">🗂</button>` : ''}
     </td>
     <td style="text-align:center"><input type="radio" name="cl-def" ${Number(l.is_default) === 1 ? 'checked' : ''} ${dataAct('clientLocDefault', id, l.id)}></td>
     <td><button class="btn btn-secondary btn-sm" ${dataAct('clientLocSave', id, l.id)}>Save</button></td>
@@ -407,6 +408,40 @@ async function sitePriceSave(siteId, siteName) {
   if (!isFinite(price) || price < 0) { showToast('Enter a valid price', 'error'); return; }
   const r = await api('/sites/' + siteId + '/prices', { method: 'PUT', body: JSON.stringify({ sku, price, effective_from }) }).catch(() => null);
   if (r && !r.error) { showToast('Site price saved'); sitePrices(siteId, siteName); }
+  else showToast((r && r.error) || 'Save failed', 'error');
+}
+
+// R4 (remainder): choose which of the client's catalogue items this site can order. Default
+// is the whole catalogue; unticking an item excludes it at this site. Enforced server-side at
+// browse (for single-site users) and at order time only when the site-catalogue flag is on.
+async function siteCatalog(siteId, siteName) {
+  openModal('Site catalogue — ' + h(siteName || ''), `<div class="loading-state"><div class="spinner"></div><p>Loading catalogue…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  const r = await api('/sites/' + siteId + '/catalog').catch(() => null);
+  if (!r || r.error) { openModal('Site catalogue', `<div class="u-muted">${h((r && r.error) || 'Could not load the site catalogue.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  const items = (r.catalog || []).filter(i => i && i.sku);
+  const exSet = new Set(r.excluded || []);
+  const rows = items.length ? items.map(i => `<tr>
+      <td style="padding:5px 8px"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" class="sc-item" data-sku="${h(i.sku)}" ${exSet.has(i.sku) ? '' : 'checked'} onchange="window.scUpdateCount&&window.scUpdateCount()"><span>${h(i.name || i.sku)}<span style="font-size:.7rem;color:var(--text-muted)"> · ${h(i.sku)}${i.category ? ' · ' + h(i.category) : ''}</span></span></label></td>
+    </tr>`).join('')
+    : `<tr><td style="padding:10px;text-align:center;color:var(--text-muted)">This client has no catalogue items yet.</td></tr>`;
+  openModal('Site catalogue — ' + h(siteName || ''),
+    `<div style="font-size:.78rem;color:var(--text-muted);margin-bottom:8px">Tick the items this site can order. Unticked items are hidden from site-restricted users and refused on orders placed to this site. By default every catalogue item is available.</div>
+     <div style="display:flex;gap:8px;margin-bottom:8px"><button class="btn btn-secondary btn-sm" ${dataAct('scToggleAll', '1')}>Select all</button><button class="btn btn-secondary btn-sm" ${dataAct('scToggleAll', '0')}>Clear all</button><span id="sc-count" style="margin-left:auto;font-size:.76rem;color:var(--text-muted)"></span></div>
+     <div style="overflow:auto;max-height:320px;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:.84rem"><tbody>${rows}</tbody></table></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     <button class="btn btn-primary" ${dataAct('siteCatalogSave', siteId, (siteName||''))}>Save</button>`);
+  scUpdateCount();
+}
+function scToggleAll(on) { document.querySelectorAll('.sc-item').forEach(c => { c.checked = on === '1'; }); scUpdateCount(); }
+function scUpdateCount() {
+  const all = Array.from(document.querySelectorAll('.sc-item'));
+  const on = all.filter(c => c.checked).length;
+  const el = document.getElementById('sc-count'); if (el) el.textContent = `${on} of ${all.length} available`;
+}
+async function siteCatalogSave(siteId, siteName) {
+  const excluded = Array.from(document.querySelectorAll('.sc-item')).filter(c => !c.checked).map(c => c.dataset.sku);
+  const r = await api('/sites/' + siteId + '/catalog', { method: 'PUT', body: JSON.stringify({ excluded }) }).catch(() => null);
+  if (r && !r.error) { showToast('Site catalogue saved'); closeModal(); }
   else showToast((r && r.error) || 'Save failed', 'error');
 }
 function clientRenameModal(id) {

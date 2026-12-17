@@ -4075,6 +4075,23 @@ async function handleClientAdminPromotionFlag(request: Request, env: Env): Promi
   return json({ enabled: await clientAdminPromotionEnabled(env) });
 }
 
+// GET/PUT /api/admin/site-catalog-flag — read or flip site_catalog_scope (super admin,
+// default off). Enabling narrows per-site ordering to each site's allowed catalogue, so it is
+// a restricting change; turning it ON needs a recent step-up. Always audited.
+async function handleSiteCatalogFlag(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean };
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    if (body.enabled === true) { const su = await requireStepUp(env, user!); if (su) return su; }
+    await setConfig(env, "site_catalog_scope", body.enabled ? "1" : "0", user!.sub);
+    await audit(env, user, "UPDATE", "feature_flag", "site_catalog_scope", undefined, body.enabled ? "on" : "off");
+  }
+  return json({ enabled: await siteCatalogScopeEnabled(env) });
+}
+
 // GET /api/admin/audit-verify — recompute the privileged-action hash chain (L1) and report
 // any row whose content was altered (self-hash mismatch) or whose predecessor is missing
 // (a deletion). Super admin only.
@@ -8280,6 +8297,7 @@ export default {
       if (path==="/api/admin/grouping-flag"    && (method==="GET"||method==="PUT")) return handleGroupingFlag(request,env);
       if (path==="/api/admin/delivered-dc-flag"&& (method==="GET"||method==="PUT")) return handleDeliveredDcFlag(request,env);
       if (path==="/api/admin/client-admin-promotion-flag" && (method==="GET"||method==="PUT")) return handleClientAdminPromotionFlag(request,env);
+      if (path==="/api/admin/site-catalog-flag" && (method==="GET"||method==="PUT")) return handleSiteCatalogFlag(request,env);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);
@@ -8524,6 +8542,7 @@ export default {
       if (path.match(/^\/api\/sites\/[^/]+\/approver$/)        && (method==="GET"||method==="PUT")) return handleSiteApprover(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/users$/)           && (method==="GET"||method==="PUT")) return handleSiteUsers(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/prices$/)          && (method==="GET"||method==="PUT")) return handleSitePrices(request,env,path);
+      if (path.match(/^\/api\/sites\/[^/]+\/catalog$/)         && (method==="GET"||method==="PUT")) return handleSiteCatalog(request,env,path);
       if (path.match(/^\/api\/users\/[^/]+$/)   && method==="PATCH") return handlePatchUser(request,env,path);
 
       // Profile (self)
@@ -10371,7 +10390,15 @@ async function ensurePricingSchema(env: Env): Promise<void> {
   // Dated, like client prices; a site that has none simply inherits the client/universal price.
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_price_history ( id TEXT PRIMARY KEY, site_id TEXT NOT NULL, sku TEXT NOT NULL, price REAL NOT NULL, effective_from TEXT NOT NULL, created_by TEXT, created_by_name TEXT, note TEXT, created_at TEXT DEFAULT (datetime('now')) )").run().catch(() => {});
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_site_price_history ON site_price_history (site_id, sku, effective_from)").run().catch(() => {});
+  // Multi-Site R4 (remainder): per-site catalogue exclusions. A site shows the client's full
+  // catalogue MINUS these SKUs. Empty = the whole client catalogue (current behaviour).
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_catalog_excludes ( site_id TEXT NOT NULL, sku TEXT NOT NULL, excluded_by TEXT, excluded_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (site_id, sku) )").run().catch(() => {});
   _pricingReady = true;
+}
+// Multi-Site R4 catalogue flag. Default OFF → every site shows the whole client catalogue
+// (current behaviour) and order lines are never rejected for site scope.
+async function siteCatalogScopeEnabled(env: Env): Promise<boolean> {
+  return (await getConfig(env, "site_catalog_scope", "")) === "1";
 }
 // The one price resolver (Multi-Site R4): the SITE's dated agreed price in effect on
 // refDate, else the client's dated agreed price, else their legacy undated catalog price,
@@ -10464,6 +10491,18 @@ async function handleCreateOrder(request: Request, env: Env): Promise<Response> 
       locationId = chosen ? chosen.id : null;
     }
   } catch { /* locations table optional on legacy DBs */ }
+  // Multi-Site R4 (remainder): a client order may not include a SKU excluded at its ship-to
+  // site. Server-authoritative; inert unless site_catalog_scope is on. Ops-placed orders are
+  // unrestricted (they already override site scope elsewhere).
+  if (locationId && isClientRole && await siteCatalogScopeEnabled(env)) {
+    await ensurePricingSchema(env);
+    const { results: ex } = await env.DB.prepare("SELECT sku FROM site_catalog_excludes WHERE site_id=?").bind(locationId).all() as { results: { sku: string }[] };
+    if (ex.length) {
+      const exSet = new Set(ex.map((r) => r.sku));
+      const bad = [...new Set(body.items.filter((i) => exSet.has(i.sku)).map((i) => i.sku))];
+      if (bad.length) return json({ error: "Some items aren't available at this site.", code: "E_SKU_NOT_AT_SITE", skus: bad }, 400);
+    }
+  }
   // Order reference (the client's own PO / reference) — mandatory when a client
   // places the order; optional for an ops-placed order on the client's behalf.
   // The order reference is no longer typed by the client. It is auto-generated:
@@ -11959,6 +11998,18 @@ async function handleListInventory(request: Request, env: Env): Promise<Response
         // D1's ~100 bound-variable limit ("too many SQL variables").
         baseFilter += ` AND i.sku IN (SELECT sku FROM client_catalog WHERE client_id=?)`;
         params.push(user!.client_id);
+
+        // Multi-Site R4 (remainder): a site-restricted user (exactly one assigned site) only
+        // sees SKUs their site allows. Inert unless site_catalog_scope is on; multi-site
+        // users (client_admin) see the whole catalogue and are guarded per-site at order time.
+        if (await siteCatalogScopeEnabled(env)) {
+          await ensurePricingSchema(env); // make sure site_catalog_excludes exists before the sub-select
+          const sids = await userSiteIds(env, user!);
+          if (sids && sids.length === 1) {
+            baseFilter += ` AND i.sku NOT IN (SELECT sku FROM site_catalog_excludes WHERE site_id=?)`;
+            params.push(sids[0]);
+          }
+        }
 
         // After fetching, overlay per-client prices onto the results
         const priceMap = Object.fromEntries(catalogRows.map(r => [r.sku, r.client_price]));
@@ -14972,6 +15023,36 @@ async function handleSitePrices(request: Request, env: Env, path: string): Promi
     if (!bySku[sku]) bySku[sku] = { sku, name: (r.name as string) ?? null, price: Number(r.price), effective_from: eff };
   }
   return json({ site_id: siteId, client_id: site.client_id, display_name: site.display_name, prices: Object.values(bySku) });
+}
+
+// GET/PUT /api/sites/:id/catalog — per-site catalogue exclusions (Multi-Site R4 remainder).
+// Super admin only. GET returns the client's full catalogue plus the SKUs currently excluded
+// at this site; PUT replaces the site's exclusion set. Enforced at browse + order time only
+// while the site_catalog_scope flag is on; off = every site shows the whole client catalogue.
+async function handleSiteCatalog(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may set a site's catalogue." }, 403);
+  await ensurePricingSchema(env); await ensureClientLocationSchema(env);
+  const siteId = path.split("/")[3]; // /api/sites/:id/catalog
+  const site = await env.DB.prepare("SELECT id, client_id, display_name FROM client_locations WHERE id=?").bind(siteId).first() as { id?: string; client_id?: string; display_name?: string } | null;
+  if (!site?.id) return json({ error: "Site not found" }, 404);
+  if (request.method === "PUT") {
+    const su = await requireStepUp(env, user!); if (su) return su;
+    const body = await request.json().catch(() => ({})) as { excluded?: string[] };
+    const excluded = Array.isArray(body.excluded) ? [...new Set(body.excluded.map((s) => String(s || "").trim()).filter(Boolean))] : [];
+    await env.DB.prepare("DELETE FROM site_catalog_excludes WHERE site_id=?").bind(siteId).run();
+    for (const sku of excluded) {
+      await env.DB.prepare("INSERT OR IGNORE INTO site_catalog_excludes (site_id,sku,excluded_by) VALUES (?,?,?)").bind(siteId, sku, user!.sub).run();
+    }
+    await audit(env, user, "SET_SITE_CATALOG", "site", siteId, undefined, `${excluded.length} excluded`);
+  }
+  // The client's full catalogue (what could be offered at the site) + the current exclusions.
+  const { results: cat } = await env.DB.prepare(
+    "SELECT cc.sku AS sku, i.name AS name, i.category AS category FROM client_catalog cc LEFT JOIN inventory i ON i.sku=cc.sku WHERE cc.client_id=? ORDER BY i.name"
+  ).bind(site.client_id).all();
+  const { results: ex } = await env.DB.prepare("SELECT sku FROM site_catalog_excludes WHERE site_id=?").bind(siteId).all() as { results: { sku: string }[] };
+  return json({ site_id: siteId, client_id: site.client_id, display_name: site.display_name, catalog: cat, excluded: ex.map((r) => r.sku) });
 }
 
 // Non-destructive migration: seed a default ship-to location from the client's current

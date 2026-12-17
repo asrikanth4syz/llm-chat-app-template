@@ -934,6 +934,7 @@ const SETTINGS_NAV = [
   { id:'mfa',           icon:'🔒', label:'Admin MFA',         desc:'Mandatory 2-step for admins', superOnly:true },
   { id:'delivered_dc',  icon:'🗑', label:'Edit Delivered DCs', desc:'Allow super-admin void/amend of delivered challans', superOnly:true },
   { id:'ca_promotion',  icon:'⬆', label:'Client Admin Promotion', desc:'Promote a Site Admin to Client Admin', superOnly:true },
+  { id:'site_catalog',  icon:'🗂', label:'Site Catalogue Scope', desc:'Limit which items a site can order', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
 
@@ -1449,6 +1450,10 @@ async function settingsTab(tab, btn) {
     await renderCaPromotionTab(el);
   }
 
+  else if (tab === 'site_catalog') {
+    await renderSiteCatalogTab(el);
+  }
+
   else if (tab === 'cleanup') {
     await renderOrderCleanupTab(el);
   }
@@ -1884,6 +1889,50 @@ async function toggleCaPromotion(dir) {
   if (res && !res.error) {
     showToast(res.enabled ? 'Client Admin promotion is on' : 'Client Admin promotion turned off', res.enabled ? 'success' : 'info');
     renderCaPromotionTab(document.getElementById('settings-content'));
+  } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+// Reads/writes site_catalog_scope via /api/admin/site-catalog-flag. When on, each site orders
+// only its allowed catalogue (set per site in Sites → 🗂). Default off — every site shows the
+// whole client catalogue.
+async function renderSiteCatalogTab(el) {
+  if (APP.user?.role !== 'super_admin') {
+    el.innerHTML = `<div class="alert alert-warning">Site catalogue scope is restricted to super admins.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div></div>`;
+  const r = await api('/admin/site-catalog-flag').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div class="alert alert-warning">Could not read the flag${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const on = !!r.enabled;
+  el.innerHTML = `<div class="card">
+    <div class="card-header"><span>Site Catalogue Scope</span>
+      ${on ? `<span class="badge badge-success">On</span>` : `<span class="badge badge-warning">Off</span>`}
+    </div>
+    <div class="card-body" style="display:grid;gap:16px;padding:20px">
+      <div style="font-size:.9rem;line-height:1.55">
+        Per-site catalogue limits are <b>${on ? 'enforced' : 'off'}</b>.
+      </div>
+      <div style="display:grid;gap:8px;padding:14px;background:var(--bg);border-radius:10px;border:1px solid var(--border);font-size:.84rem;color:var(--text-muted)">
+        <div><b>On</b> — a site only offers the items ticked for it (Clients → a client's Sites → 🗂). Site-restricted users don't see excluded items, and an order placed to a site is refused if it includes one. Pricing is unaffected.</div>
+        <div><b>Off</b> — every site shows the client's whole catalogue (current behaviour).</div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        ${on
+          ? `<button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('toggleSiteCatalog', 'off')}>Turn off</button>`
+          : `<button class="btn btn-primary" ${dataAct('toggleSiteCatalog', 'on')}>Turn on</button>`}
+        <span style="font-size:.78rem;color:var(--text-muted)">Turning it on will ask for your password. Every change is audited.</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function toggleSiteCatalog(dir) {
+  const enable = dir === 'on';
+  if (enable && !confirm('Enforce per-site catalogue limits? Sites with items unticked will refuse those items on orders.')) return;
+  const res = await api('/admin/site-catalog-flag', { method: 'PUT', body: JSON.stringify({ enabled: enable }) }).catch(() => null);
+  if (res && !res.error) {
+    showToast(res.enabled ? 'Site catalogue scope is on' : 'Site catalogue scope turned off', res.enabled ? 'success' : 'info');
+    renderSiteCatalogTab(document.getElementById('settings-content'));
   } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
 }
 
