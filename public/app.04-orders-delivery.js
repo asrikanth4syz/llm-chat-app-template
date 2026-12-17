@@ -237,9 +237,10 @@ async function renderMyOrders(el) {
 
     function rowHtml(r) {
       const items = r.item_count!=null ? r.item_count : (r.items||[]).length;
+      const cs = clientOrderSiteLabel(r);
       return `<tr ${dataAct('viewOrder', r.id)} style="cursor:pointer">
         <td ${dataAct('oqConsolNoop')} data-stop style="text-align:center">${oqConsolCheckbox(r)}</td>
-        <td><span class="mo-id">${h(r.id)}</span></td>
+        <td><span class="mo-id">${h(r.id)}</span>${cs?`<div style="font-size:.72rem;color:var(--text-muted)">${h(cs)}</div>`:''}</td>
         <td class="num">${fmtDate(r.created_at)}</td>
         <td>${h(r.order_type||'Regular')}</td>
         <td class="num">${items}</td>
@@ -267,8 +268,10 @@ async function renderMyOrders(el) {
         (r.status!=='DRAFT'&&r.status!=='CANCELLED') ? `<button class="btn btn-secondary btn-sm" ${dataAct('reorderFromHistory', r.id)}>Reorder</button>` : '',
       ].filter(Boolean).join('');
       // Clickable card (opens the order); inner buttons win via closest() delegation.
+      const cs = clientOrderSiteLabel(r);
       return `<div class="mo-card" ${dataAct('viewOrder', r.id)}>
         <div class="mo-card-top"><span ${dataAct('oqConsolNoop')} data-stop style="display:inline-flex;align-items:center;margin-right:2px">${oqConsolCheckbox(r)}</span><span class="mo-id">${h(r.id)}</span>${badge(r._lc.label, r._lc.color)}</div>
+        ${cs?`<div class="mo-card-meta" style="color:var(--text-muted)">${h(cs)}</div>`:''}
         <div class="mo-card-meta">${fmtDate(r.created_at)} · ${h(r.order_type||'Regular')} · ${items} item${items!==1?'s':''}</div>
         <div>${prog(r)}</div>
         <div class="mo-card-foot"><span class="mo-val num">${fmt(r.grand_total)}</span>${badge(r._ap.label, r._ap.color)}</div>
@@ -2060,7 +2063,12 @@ function openClientOrder(id) {
   try { APP._moScroll = window.scrollY || 0; } catch (_) { APP._moScroll = 0; }
   navigate('client_order', { tab: id });
 }
-function clientBackToOrders() { navigate('my_orders', { tab: 'orders' }); }
+function clientBackToOrders() {
+  // When the client order view is shown inside the My Sites drawer (item 2), "Back" just
+  // closes the drawer and keeps the user on My Sites with the list + scroll intact.
+  if (APP._coDrawer) { APP._coDrawer = false; try { closeModal(); } catch (_) {} return; }
+  navigate('my_orders', { tab: 'orders' });
+}
 
 // Client-safe delivery tracking (spec 5E): one expandable row per challan with
 // its number, status, dates, item/unit counts and POD availability. Each expands
@@ -2371,6 +2379,7 @@ async function renderClientOrder(el) {
     <div><button class="btn btn-secondary btn-sm" ${dataAct('clientBackToOrders')}>← Back to My Orders</button></div>
 
     <section class="card" style="padding:14px 16px">
+      ${(() => { const cs = clientOrderSiteLabel({ client_display_name: o.client_display_name, client_name: o.client_name, site_code: o.site_code, site_name: (o.delivery_location && o.delivery_location.display_name) }); return cs ? `<div style="font-size:.8rem;color:var(--text-muted);font-weight:600;margin-bottom:4px">${h(cs)}</div>` : ''; })()}
       <div class="co-top">
         <span class="co-ref">Order ${h(o.id)}</span>
         <span class="co-chip" style="color:${chip.color}">${h(chip.label)}</span>

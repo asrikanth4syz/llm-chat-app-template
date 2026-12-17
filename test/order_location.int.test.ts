@@ -404,6 +404,27 @@ describe("order transitions are staff-only for client roles (security)", () => {
   });
 });
 
+describe("item 2: View orders is site-specific and access-guarded", () => {
+  it("?location_id returns only that site's orders; a site the user can't access returns none", async () => {
+    await db().prepare("CREATE TABLE IF NOT EXISTS user_sites ( user_id TEXT NOT NULL, site_id TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, site_id) )").run();
+    await db().prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('u-sv','sv@sp.test','SEED:pw123','site_admin','SV','ServiceNow India','SV',1,'cM')").run();
+    await db().prepare("DELETE FROM user_sites WHERE user_id='u-sv'").run();
+    await db().prepare("INSERT OR IGNORE INTO user_sites (user_id, site_id) VALUES ('u-sv','locEGL')").run();
+    await db().prepare("INSERT OR REPLACE INTO orders (id,client_id,created_by,status,location_id,created_at) VALUES ('ov-egl','cM','u-ops','APPROVED','locEGL',datetime('now'))").run();
+    await db().prepare("INSERT OR REPLACE INTO orders (id,client_id,created_by,status,location_id,created_at) VALUES ('ov-bag','cM','u-ops','APPROVED','locBAG',datetime('now'))").run();
+    const tok = await login("sv@sp.test", "pw123");
+    const egl = await (await get("/api/orders?location_id=locEGL", tok)).json() as any[];
+    expect(egl.map(o => o.id)).toContain("ov-egl");
+    expect(egl.map(o => o.id)).not.toContain("ov-bag");
+    // A site the Site Admin is NOT assigned → no data, even though it's the same client (§3, regardless of R2).
+    const bag = await (await get("/api/orders?location_id=locBAG", tok)).json() as any[];
+    expect(bag).toEqual([]);
+    // A Client Admin may drill any of their client's sites.
+    const adminBag = await (await get("/api/orders?location_id=locBAG", cliTok)).json() as any[];
+    expect(adminBag.map(o => o.id)).toContain("ov-bag");
+  });
+});
+
 describe("orders list exposes the client display name", () => {
   it("returns client_display_name alongside the legal client_name", async () => {
     await db().prepare("UPDATE clients SET display_name='ServiceNow' WHERE id='cM'").run();
@@ -412,5 +433,12 @@ describe("orders list exposes the client display name", () => {
     const row = list.find((o) => o.id === r.id);
     expect(row.client_name).toBe("ServiceNow India");      // legal name
     expect(row.client_display_name).toBe("ServiceNow");     // short display name
+  });
+  it("item 3: order rows carry site_name/site_code for the '<short> · <site>' label", async () => {
+    const r = await (await post("/api/orders", { client_id: "cM", items, location_id: "locEGL" }, opsTok)).json() as any;
+    const list = await (await get("/api/orders", opsTok)).json() as any[];
+    const row = list.find((o) => o.id === r.id);
+    expect(row.site_name).toBe("ServiceNow · EGL");
+    expect(row.site_code).toBe("EGL");
   });
 });

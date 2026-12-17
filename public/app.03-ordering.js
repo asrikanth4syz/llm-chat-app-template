@@ -1420,6 +1420,10 @@ async function saveDraft() {
    ============================================================ */
 function h(v) { return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
+// Item 2 feature flag (instant fallback = the old navigate-to-My-Orders behaviour).
+// Set false and redeploy to revert, same pattern as DC_IDENTITY_V2.
+const MYSITES_SITE_ORDERS_V2 = true;
+
 // R3: read-only all-sites overview for a Client Admin / Site Admin's own organisation.
 // Self-serve, no edit controls — the server scopes it to the caller's own client (and, for a
 // Site Admin, to their assigned sites).
@@ -1441,7 +1445,10 @@ async function renderMySites(el) {
     <div class="card" style="padding:12px"><div style="font-size:.72rem;color:var(--text-muted)">Awaiting approval</div><div style="font-weight:800;font-size:1.3rem">${Number(t.awaiting_approval || 0)}</div></div>
     <div class="card" style="padding:12px"><div style="font-size:.72rem;color:var(--text-muted)">Spend this month</div><div style="font-weight:800;font-size:1.3rem">${money(t.spend_mtd)}</div></div>
   </div>`;
-  const cards = (r.sites || []).length ? (r.sites || []).map(s => `<div class="card" ${dataAct('mySitesOpenOrders', s.id, (s.display_name||''))} style="padding:14px;display:flex;flex-direction:column;gap:8px;cursor:pointer" title="View this site's orders">
+  const act = (s) => MYSITES_SITE_ORDERS_V2
+    ? dataAct('mySitesToggleOrders', s.id, (s.display_name || ''))
+    : dataAct('mySitesOpenOrders', s.id, (s.display_name || ''));
+  const cards = (r.sites || []).length ? (r.sites || []).map(s => `<div class="card" data-site-card="${h(s.id)}" ${act(s)} style="padding:14px;display:flex;flex-direction:column;gap:8px;cursor:pointer" title="View this site's orders">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
         <div style="min-width:0">
           <div style="font-weight:700">${h(s.display_name || s.id)}${s.site_code ? ` <span style="color:var(--text-muted);font-weight:600;font-size:.8rem">(${h(s.site_code)})</span>` : ''}${Number(s.is_default) === 1 ? ` <span class="badge badge-muted" style="font-size:.66rem">default</span>` : ''}</div>
@@ -1455,20 +1462,89 @@ async function renderMySites(el) {
         <div><div style="color:var(--text-muted);font-size:.68rem">Spend MTD</div><b>${money(s.spend_mtd)}</b></div>
         <div><div style="color:var(--text-muted);font-size:.68rem">Users</div><b>${Number(s.users || 0)}</b></div>
       </div>
-      <div style="font-size:.74rem;color:var(--primary,#0a7);font-weight:600">View orders →</div>
+      <div class="ms-view" data-site-view="${h(s.id)}" style="font-size:.74rem;color:var(--primary,#0a7);font-weight:600">View orders →</div>
     </div>`).join('')
     : `<div class="card" style="padding:24px;text-align:center;color:var(--text-muted)">No sites to show.</div>`;
   el.innerHTML = `${header}${tiles}
     <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px">${cards}</div>
-    <div style="font-size:.74rem;color:var(--text-muted);margin-top:12px">Click a site to see its orders. This view is read-only — to change a site, its approver or who's assigned to it, contact your VistarOne account team.</div>`;
+    <div id="mysites-orders-panel" style="margin-top:14px"></div>
+    <div style="font-size:.74rem;color:var(--text-muted);margin-top:12px">Click a site to see its orders here. This view is read-only — to change a site, its approver or who's assigned to it, contact your VistarOne account team.</div>`;
+  APP._mySitesOpenSite = null;
 }
 
-// From a My Sites card → open the orders list. The list is already scoped to the user's
-// accessible sites (server-side, R2), so a Site Admin lands on their own sites' orders.
+// Fallback (flag off): the old navigate-to-My-Orders behaviour.
 function mySitesOpenOrders(siteId, siteName) {
   try { APP._ordersSiteFilter = siteId ? { id: siteId, name: siteName } : null; } catch (_) { /* best-effort */ }
   navigate('my_orders');
 }
+
+// Item 2: expand THIS site's orders inline, below the sites, one open at a time.
+function _mySitesHighlight() {
+  document.querySelectorAll('[data-site-card]').forEach(c => {
+    const on = c.getAttribute('data-site-card') === APP._mySitesOpenSite;
+    c.style.outline = on ? '2px solid var(--primary,#0a7)' : '';
+    const v = c.querySelector('[data-site-view]');
+    if (v) v.textContent = on ? 'Hide orders ▲' : 'View orders →';
+  });
+}
+async function mySitesToggleOrders(siteId, siteName) {
+  const panel = document.getElementById('mysites-orders-panel');
+  if (!panel) return;
+  if (APP._mySitesOpenSite === siteId) { APP._mySitesOpenSite = null; panel.innerHTML = ''; _mySitesHighlight(); return; }
+  APP._mySitesOpenSite = siteId; _mySitesHighlight();
+  panel.innerHTML = `<div class="card" style="padding:18px"><div class="loading-state"><div class="spinner"></div></div></div>`;
+  // Server scopes to the caller's own client and verifies site access for this id (§3).
+  const orders = await api('/orders?location_id=' + encodeURIComponent(siteId)).catch(() => null);
+  if (APP._mySitesOpenSite !== siteId) return;   // a newer toggle superseded this fetch
+  APP._mySitesOrders = Array.isArray(orders) ? orders : [];
+  APP._mySitesOrdersSearch = '';
+  _mySitesRenderOrders(siteName);
+  try { panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) {}
+}
+function _mySitesRenderOrders(siteName) {
+  const panel = document.getElementById('mysites-orders-panel');
+  if (!panel) return;
+  const all = APP._mySitesOrders || [];
+  const q = (APP._mySitesOrdersSearch || '').toLowerCase();
+  const list = q ? all.filter(o => String(o.id).toLowerCase().includes(q) || String(o.order_reference || '').toLowerCase().includes(q) || String(o.item_names || '').toLowerCase().includes(q)) : all;
+  const lc = (o) => (typeof moLifecycle === 'function') ? moLifecycle(o.status) : { label: o.status, color: 'var(--text-muted)' };
+  const rowsHtml = list.length ? list.map(o => {
+    const s = lc(o);
+    return `<div ${dataAct('mySitesViewOrder', o.id)} role="button" tabindex="0" style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--border);border-radius:8px;cursor:pointer;min-height:44px">
+      <div style="min-width:0"><span style="font-weight:700">${h(o.id)}</span> <span style="color:var(--text-muted);font-size:.78rem">· ${fmtDate(o.created_at)}</span></div>
+      <div style="display:flex;gap:10px;align-items:center">
+        <span style="font-size:.74rem;color:${s.color};border:1px solid ${s.color};border-radius:10px;padding:2px 8px">${h(s.label)}</span>
+        <span style="font-weight:700">${fmt(o.grand_total)}</span>
+        <span style="color:var(--primary,#0a7);font-size:.78rem">View →</span>
+      </div></div>`;
+  }).join('') : `<div style="padding:18px;text-align:center;color:var(--text-muted)">No orders for this site${q ? ' match “' + h(q) + '”' : ' yet'}.</div>`;
+  panel.innerHTML = `<div class="card" style="padding:14px 16px">
+    <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:10px">
+      <div style="font-weight:800;color:var(--navy,inherit)">Orders — ${h(siteName || '')} <span style="color:var(--text-muted);font-weight:600;font-size:.82rem">(${all.length})</span></div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input type="text" id="ms-ord-search" placeholder="Search orders…" value="${h(APP._mySitesOrdersSearch || '')}" oninput="window._mySitesSearch&&window._mySitesSearch(this.value,${JSON.stringify(siteName || '')})" style="height:34px;box-sizing:border-box;padding:0 10px;font-size:.84rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text)">
+        <button type="button" class="btn btn-secondary btn-sm" ${dataAct('mySitesToggleOrders', APP._mySitesOpenSite, (siteName || ''))}>Collapse ▲</button>
+      </div>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px">${rowsHtml}</div>
+  </div>`;
+  // keep focus in the search box while typing
+  const si = document.getElementById('ms-ord-search'); if (si && q) { si.focus(); si.setSelectionRange(si.value.length, si.value.length); }
+}
+window._mySitesSearch = function (v, siteName) { APP._mySitesOrdersSearch = v || ''; _mySitesRenderOrders(siteName); };
+
+// Item 2: order detail in a drawer (popup) — reuses the client order view, WITHOUT leaving
+// My Sites. clientBackToOrders is made drawer-aware so its "Back" just closes the drawer.
+async function mySitesViewOrder(id) {
+  APP._coDrawer = true;
+  openModal('Order ' + id, `<div id="ms-order-detail"><div class="loading-state"><div class="spinner"></div></div></div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeMySitesOrder')}>Close</button>`);
+  const body = document.getElementById('ms-order-detail');
+  if (!body) return;
+  APP._navTab = id;
+  try { await renderClientOrder(body); } catch (e) { body.innerHTML = `<div style="padding:20px;color:var(--text-muted)">Could not load this order.</div>`; }
+}
+function closeMySitesOrder() { APP._coDrawer = false; try { closeModal(); } catch (_) {} }
 
 async function renderMyInventory(el) {
   el.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;padding:40px"><span class="u-muted">Loading inventory…</span></div>`;

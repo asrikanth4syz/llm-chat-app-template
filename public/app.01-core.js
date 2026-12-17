@@ -1823,6 +1823,20 @@ function dcIdentityHtml(dc) {
   return `<div style="min-width:0"><div title="${h(primary)}" style="${trunc};font-weight:600;color:var(--text)">${h(primary)}</div>` +
     (sec ? `<div title="${h(legal)}" style="${trunc};font-size:.74rem;color:var(--text-muted);font-weight:400">${sec}</div>` : '') + `</div>`;
 }
+// Item 3 feature flag (instant fallback = don't show the client short name · site line).
+const CLIENT_SHORTNAME_V2 = true;
+// "<short name> · <site>" for a client-facing order row/detail, e.g. "ServiceNow · FW".
+// Short name = client display name, falling back to the legal name. Site = its code, else
+// its name. Reads client_display_name / client_name / site_code / site_name off the order.
+function clientOrderSiteLabel(o) {
+  if (!CLIENT_SHORTNAME_V2 || !o) return '';
+  const short = String(o.client_display_name == null ? '' : o.client_display_name).trim()
+    || String(o.client_name == null ? '' : o.client_name).trim();
+  const site = String(o.site_code == null ? '' : o.site_code).trim()
+    || String(o.site_name == null ? '' : o.site_name).trim();
+  return [short, site].filter(Boolean).join(' · ');
+}
+
 // Variant for handlers whose original inline form passed `this` (the clicked
 // element) as the last argument, e.g. a tab switcher called with (key, this).
 function dataActEl(fn, ...args) {

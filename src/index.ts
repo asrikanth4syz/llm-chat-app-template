@@ -9051,6 +9051,8 @@ async function handleListOrders(request: Request, env: Env): Promise<Response> {
   const q = url.searchParams.get("q");
 
   let query = `SELECT o.*,c.name as client_name,c.display_name AS client_display_name,u.name as creator_name,
+    (SELECT display_name FROM client_locations WHERE id=o.location_id) AS site_name,
+    (SELECT site_code FROM client_locations WHERE id=o.location_id) AS site_code,
     COALESCE(NULLIF(c.pan,''), NULLIF(SUBSTR(c.gstin,3,10),''), o.client_id) AS company_key,
     (SELECT COUNT(*) FROM order_items WHERE order_id=o.id) AS item_count,
     (SELECT COALESCE(SUM(qty),0) FROM order_items WHERE order_id=o.id) AS total_qty,
@@ -9093,9 +9095,18 @@ async function handleListOrders(request: Request, env: Env): Promise<Response> {
   if (status) { query += " AND o.status=?"; params.push(status); }
   if (clientId) { query += " AND o.client_id=?"; params.push(clientId); }
   // Drill-down by site (used by "My Sites"): narrows within the caller's existing scope, so a
-  // client/site role can only ever filter to a site they can already see.
+  // client/site role can only ever filter to a site they can already see. §3: the server
+  // verifies site access for the requested id — a site-restricted role (client_user /
+  // site_admin) that isn't assigned the site gets NO data, regardless of the R2 flag; a
+  // tampered id is never proof of access. (client_admin / approver see all their client's sites.)
   const locationFilter = url.searchParams.get("location_id");
-  if (locationFilter) { query += " AND o.location_id=?"; params.push(locationFilter); }
+  if (locationFilter) {
+    if (CLIENT_ROLES.includes(user!.role)) {
+      const allowed = await userSiteIds(env, user!);
+      if (allowed !== null && !allowed.includes(locationFilter)) return json([]);
+    }
+    query += " AND o.location_id=?"; params.push(locationFilter);
+  }
   if (q) { query += " AND (o.id LIKE ? OR c.name LIKE ?)"; params.push(`%${q}%`,`%${q}%`); }
   query += " ORDER BY o.created_at DESC LIMIT 100";
 
@@ -9171,7 +9182,8 @@ async function handleClientOrderView(request: Request, env: Env, path: string): 
   const order = await env.DB.prepare(
     `SELECT o.id, o.client_id, o.status, o.order_type, o.order_reference, o.order_period, o.revision,
             o.created_at, o.closed_at, o.predicted_delivery_date, o.subtotal, o.gst, o.grand_total,
-            c.name AS client_name, cl.display_name AS location_name, cl.shipping_address AS location_address
+            c.name AS client_name, c.display_name AS client_display_name,
+            cl.display_name AS location_name, cl.shipping_address AS location_address, cl.site_code AS site_code
      FROM orders o LEFT JOIN clients c ON o.client_id=c.id LEFT JOIN client_locations cl ON o.location_id=cl.id WHERE o.id=?`
   ).bind(id).first() as Record<string, unknown> | null;
   if (!order) return json({ error: "Not found" }, 404);
@@ -9280,6 +9292,8 @@ async function handleClientOrderView(request: Request, env: Env, path: string): 
     id: order.id,
     order_reference: order.order_reference || null,
     client_name: order.client_name || null,
+    client_display_name: order.client_display_name || null,
+    site_code: order.site_code || null,
     order_type: order.order_type || "Regular",
     order_period: order.order_period || null,
     created_at: order.created_at,
