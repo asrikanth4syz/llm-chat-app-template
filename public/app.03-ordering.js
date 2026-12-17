@@ -1563,6 +1563,7 @@ async function renderMyInventory(el) {
   const consumedWeek = (consumption||[]).filter(c => c.consumed_at >= new Date(Date.now()-7*86400000).toISOString().slice(0,10));
   const totalUsedWeek= consumedWeek.reduce((s,c) => s + (c.qty||0), 0);
   APP._clientInvItems = items;
+  if (UNIFIED_PERIOD_V2) _pcInit('msCons', 'reloadConsumptionLog');
 
   // Nudge: no usage logged in 14 days starves the reorder forecast — encourage it.
   const consumed14 = (consumption||[]).filter(c => c.consumed_at >= new Date(Date.now()-14*86400000).toISOString().slice(0,10)).length;
@@ -1576,17 +1577,12 @@ async function renderMyInventory(el) {
       <button class="btn btn-primary btn-sm" style="flex-shrink:0" ${dataAct('logFirstItemUse')}>Log usage</button>
     </div>` : '';
 
+  const _msActions = `${reorderItems.length ? `<button class="btn btn-gold btn-sm" ${dataAct('orderAllLowStock')} title="Add every low & out-of-stock item to your order">🛒 Reorder all low/out (${reorderItems.length})</button>` : ''}<button class="btn btn-secondary btn-sm" ${dataActEl('syncClientInventory')}>🔄 Sync from Deliveries</button>`;
   el.innerHTML = `
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px">
-    <div>
-      <div style="font-size:1.2rem;font-weight:800;color:var(--navy)">My Store Inventory</div>
-      <div style="font-size:.82rem;color:var(--text-muted);margin-top:2px">Track items received, mark what's critical, log consumption, and reorder in one tap</div>
-    </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-      ${reorderItems.length ? `<button class="btn btn-gold btn-sm" ${dataAct('orderAllLowStock')} title="Add every low & out-of-stock item to your order">🛒 Reorder all low/out (${reorderItems.length})</button>` : ''}
-      <button class="btn btn-secondary btn-sm" ${dataActEl('syncClientInventory')}>🔄 Sync from Deliveries</button>
-    </div>
-  </div>
+  ${(typeof pageHeader === 'function')
+    ? pageHeader('My Store', "Track items received, mark what's critical, log consumption, and reorder in one tap", _msActions)
+    : `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px"><div><div style="font-size:1.2rem;font-weight:800;color:var(--navy)">My Store</div><div style="font-size:.82rem;color:var(--text-muted);margin-top:2px">Track items received, mark what's critical, log consumption, and reorder in one tap</div></div><div style="display:flex;gap:8px;flex-wrap:wrap">${_msActions}</div></div>`}
+  <div style="font-size:.74rem;color:var(--text-muted);margin:-6px 0 14px">Stock & consumption are tracked for your whole organisation — not split by site.</div>
   ${nudgeHtml}
 
   <!-- KPI Cards -->
@@ -1663,9 +1659,10 @@ async function renderMyInventory(el) {
   <!-- Consumption Log Tab -->
   <div id="inv-panel-consumption" style="display:none">
     <div style="display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap;align-items:center">
+      ${UNIFIED_PERIOD_V2 ? periodControl('msCons') : `
       <input type="date" id="inv-cons-from" class="form-control" style="max-width:160px" value="${new Date(Date.now()-7*86400000).toISOString().slice(0,10)}" ${dataChange('reloadConsumptionLog')}>
       <span style="color:var(--text-muted);font-size:.85rem">to</span>
-      <input type="date" id="inv-cons-to" class="form-control" style="max-width:160px" value="${new Date().toISOString().slice(0,10)}" ${dataChange('reloadConsumptionLog')}>
+      <input type="date" id="inv-cons-to" class="form-control" style="max-width:160px" value="${new Date().toISOString().slice(0,10)}" ${dataChange('reloadConsumptionLog')}>`}
     </div>
     <div class="card" style="padding:0;overflow:hidden">
       <table class="table" style="margin:0">
@@ -1678,6 +1675,9 @@ async function renderMyInventory(el) {
       </table>
     </div>
   </div>`;
+  // With the unified control, sync the log to its default period (this month) so the
+  // table and the stepper agree from the first render.
+  if (UNIFIED_PERIOD_V2) reloadConsumptionLog();
 }
 
 function myInvRow(i) {
@@ -1937,8 +1937,9 @@ async function syncClientInventory(btn) {
 }
 
 async function reloadConsumptionLog() {
-  const from = document.getElementById('inv-cons-from')?.value;
-  const to   = document.getElementById('inv-cons-to')?.value;
+  let from, to;
+  if (UNIFIED_PERIOD_V2) { const r = periodRange('msCons'); from = r.from; to = r.to; }
+  else { from = document.getElementById('inv-cons-from')?.value; to = document.getElementById('inv-cons-to')?.value; }
   const tbody = document.getElementById('cons-log-tbody');
   if (!tbody) return;
   tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:20px;color:var(--text-muted)">Loading…</td></tr>`;

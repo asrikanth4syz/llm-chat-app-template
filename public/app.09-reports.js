@@ -754,6 +754,7 @@ function renderClientReports(el) {
   const now = new Date();
   const firstOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0,10);
   const today = now.toISOString().slice(0,10);
+  if (UNIFIED_PERIOD_V2) _pcInit('rptCons', 'reloadRptConsumption');
 
   const presets = [['today','Today'],['thisweek','This Week'],['thismonth','This Month'],['quarter','Quarter'],['fy','Financial Year']];
   const tabs = [['overview','Overview'],['orders','Orders'],['spend','Spend'],['consumption','Consumption'],['inventory','Inventory'],['downloads','Downloads']];
@@ -842,6 +843,7 @@ function renderClientReports(el) {
 
     <div class="cdash-pane" data-pane="consumption" style="display:none">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px"><span style="font-weight:700;font-size:.9rem;color:var(--navy)">Consumption analytics</span><div style="flex:1;height:1px;background:var(--border);margin-left:4px"></div><button class="btn btn-secondary btn-sm" ${dataAct('downloadClientConsumptionCSV')}>⬇ CSV</button></div>
+      ${UNIFIED_PERIOD_V2 ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">${periodControl('rptCons')}<span style="font-size:.72rem;color:var(--text-muted)">Period for this view</span></div>` : ''}
       <div id="rpt-consumption-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:14px"><div style="grid-column:1/-1;text-align:center;padding:40px;color:var(--text-muted)">Loading…</div></div>
     </div>
 
@@ -964,9 +966,34 @@ async function loadClientReports() {
   renderCdashSpendGauge();
   renderCdashInventory();
 
-  if (grid) grid.innerHTML = renderConsumptionGrid(cData?.rows || []);
+  if (UNIFIED_PERIOD_V2) {
+    // The consumption grid + its CSV follow their own month stepper (item 4), decoupled
+    // from the global time bar that drives the KPIs/overview above. Seed from the global
+    // fetch when the ranges match, else fetch the stepper's own period.
+    const cr = periodRange('rptCons');
+    if (cr.from === from && cr.to === to) {
+      APP._rptCons = { rows: cData?.rows || [], from, to };
+      if (grid) grid.innerHTML = renderConsumptionGrid(APP._rptCons.rows);
+    } else {
+      reloadRptConsumption();
+    }
+  } else if (grid) {
+    grid.innerHTML = renderConsumptionGrid(cData?.rows || []);
+  }
   renderSpendContent(_clientRptSpendTab, sData);
   renderFulfilContent();
+}
+
+// Item 4: the Reports consumption pane has its own month-stepper period. It re-fetches
+// just the consumption rows for the chosen period and re-renders the grid, leaving the
+// global time bar (and the exec KPIs it drives) untouched.
+async function reloadRptConsumption() {
+  const grid = document.getElementById('rpt-consumption-grid');
+  const r = periodRange('rptCons');
+  if (grid) grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:40px;color:var(--text-muted)">Loading…</div>';
+  const cData = await api(`/reports/client-consumption?from=${r.from}&to=${r.to}`).catch(() => null);
+  APP._rptCons = { rows: cData?.rows || [], from: r.from, to: r.to };
+  if (grid) grid.innerHTML = renderConsumptionGrid(APP._rptCons.rows);
 }
 
 function renderCdashKpis() {
@@ -1524,7 +1551,11 @@ function renderSpendContent(tab, data) {
 }
 
 function downloadClientConsumptionCSV() {
-  const rows = _clientRptData.consumption?.rows || [];
+  // Export what the consumption pane is showing: its own period when the unified control
+  // is on (filtered to actually-consumed rows), else the global-range filtered set.
+  const rows = (UNIFIED_PERIOD_V2 && APP._rptCons)
+    ? (APP._rptCons.rows || []).filter(r => (r.total_qty || 0) > 0)
+    : (_clientRptData.consumption?.rows || []);
   if (!rows.length) { showToast('No data to export', 'error'); return; }
   const header = 'SKU,Item Name,Category,Total Qty Used,Log Count';
   const body = rows.map(r => [r.sku, `"${r.item_name}"`, r.category||'', Math.round(r.total_qty), r.log_count].join(',')).join('\n');

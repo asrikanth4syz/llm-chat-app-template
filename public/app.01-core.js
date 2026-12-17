@@ -2186,6 +2186,137 @@ function pageHeader(title, sub, actions = '') {
   </div>`;
 }
 
+/* ============================================================
+   UNIFIED PERIOD CONTROL (item 4) — one consistent date control
+   across the client-facing consumption surfaces: a month stepper
+   ‹ Nov 2026 › plus presets This month / Last month / Last 3 months /
+   Custom. Reused by My Store → Consumption Log and Reports →
+   Consumption so both read the same way.
+
+   Display/context only: it decides which rows are FETCHED for a view;
+   it never changes how stock or consumption is stored or calculated
+   (Rule 1). There is no per-site stock, so there is no site to scope
+   by — the control is the only period scoping on these views.
+
+   Feature flag: flip UNIFIED_PERIOD_V2 to false + redeploy and every
+   caller falls back to its prior raw from/to date inputs (Rule 5).
+   ============================================================ */
+const UNIFIED_PERIOD_V2 = true;
+APP._period = APP._period || {};
+const _PC_MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function _pcYmd(d) { return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
+
+// Register a control instance (id) and its onChange handler name. Default = this month.
+function _pcInit(id, onChange) {
+  if (!APP._period[id]) {
+    const n = new Date();
+    APP._period[id] = { mode:'this', y:n.getFullYear(), m:n.getMonth(), from:'', to:'', onChange: onChange || '' };
+  } else if (onChange) { APP._period[id].onChange = onChange; }
+  return APP._period[id];
+}
+
+// The {from, to} (YYYY-MM-DD, inclusive) the control currently represents.
+function periodRange(id) {
+  const st = APP._period[id]; if (!st) return { from:'', to:'' };
+  const now = new Date();
+  if (st.mode === 'custom') {
+    return { from: st.from || _pcYmd(new Date(now.getFullYear(), now.getMonth(), 1)), to: st.to || _pcYmd(now) };
+  }
+  if (st.mode === 'last3') {
+    return { from: _pcYmd(new Date(now.getFullYear(), now.getMonth()-2, 1)), to: _pcYmd(new Date(now.getFullYear(), now.getMonth()+1, 0)) };
+  }
+  // this / last / month → one whole calendar month at st.y/st.m
+  return { from: _pcYmd(new Date(st.y, st.m, 1)), to: _pcYmd(new Date(st.y, st.m+1, 0)) };
+}
+
+function _pcLabel(st) {
+  if (st.mode === 'custom') return 'Custom range';
+  if (st.mode === 'last3') {
+    const now = new Date();
+    const s = new Date(now.getFullYear(), now.getMonth()-2, 1);
+    const e = new Date(now.getFullYear(), now.getMonth(), 1);
+    const yr = s.getFullYear() === e.getFullYear() ? e.getFullYear() : `${s.getFullYear()}/${String(e.getFullYear()).slice(2)}`;
+    return `${_PC_MONTHS[s.getMonth()]}–${_PC_MONTHS[e.getMonth()]} ${yr}`;
+  }
+  return `${_PC_MONTHS[st.m]} ${st.y}`;
+}
+
+// Which preset chip to light up for the current state (stepping re-selects This/Last).
+function _pcActiveChip(st) {
+  if (st.mode === 'last3') return 'last3';
+  if (st.mode === 'custom') return 'custom';
+  const now = new Date();
+  if (st.y === now.getFullYear() && st.m === now.getMonth()) return 'this';
+  const lm = new Date(now.getFullYear(), now.getMonth()-1, 1);
+  if (st.y === lm.getFullYear() && st.m === lm.getMonth()) return 'last';
+  return null;
+}
+
+function periodControl(id) {
+  const st = APP._period[id] || _pcInit(id);
+  const rng = periodRange(id);
+  const active = _pcActiveChip(st);
+  const single = (st.mode === 'this' || st.mode === 'last' || st.mode === 'month');
+  const now = new Date();
+  const atCurrent = single && st.y === now.getFullYear() && st.m === now.getMonth();
+  const canPrev = single, canNext = single && !atCurrent;
+  const arrowStyle = (on) => `min-width:36px;min-height:36px;display:inline-flex;align-items:center;justify-content:center;border:none;background:none;cursor:${on?'pointer':'default'};font-size:1.1rem;line-height:1;color:${on?'var(--navy)':'var(--border)'};font-weight:700`;
+  const chip = (m, txt) => `<button type="button" ${dataAct('pcPreset', id, m)} aria-pressed="${active===m}" style="padding:7px 13px;font-size:.78rem;font-weight:600;border:1px solid ${active===m?'var(--primary)':'var(--border)'};background:${active===m?'var(--primary)':'var(--surface)'};color:${active===m?'#fff':'var(--text-muted)'};border-radius:100px;cursor:pointer;min-height:36px">${txt}</button>`;
+  return `<div class="period-control" data-pc="${id}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <div role="group" aria-label="Month" style="display:inline-flex;align-items:center;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface)">
+      <button type="button" aria-label="Previous month" ${canPrev?dataAct('pcStep', id, '-1'):''} ${canPrev?'':'disabled'} style="${arrowStyle(canPrev)}">‹</button>
+      <span class="pc-label" aria-live="polite" style="min-width:132px;text-align:center;font-weight:700;font-size:.84rem;color:var(--navy);padding:0 4px">${h(_pcLabel(st))}</span>
+      <button type="button" aria-label="Next month" ${canNext?dataAct('pcStep', id, '1'):''} ${canNext?'':'disabled'} style="${arrowStyle(canNext)}">›</button>
+    </div>
+    ${chip('this','This month')}${chip('last','Last month')}${chip('last3','Last 3 months')}${chip('custom','Custom')}
+    <span data-pc-custom="${id}" style="display:${st.mode==='custom'?'inline-flex':'none'};gap:6px;align-items:center">
+      <input type="date" aria-label="From date" data-pc-from="${id}" class="form-control" style="max-width:150px;font-size:.8rem;min-height:36px" value="${h(rng.from)}" ${dataChange('pcCustom', id)}>
+      <span style="color:var(--text-muted);font-size:.8rem">to</span>
+      <input type="date" aria-label="To date" data-pc-to="${id}" class="form-control" style="max-width:150px;font-size:.8rem;min-height:36px" value="${h(rng.to)}" ${dataChange('pcCustom', id)}>
+    </span>
+  </div>`;
+}
+
+function _pcRerender(id) {
+  const host = document.querySelector(`[data-pc="${id}"]`);
+  if (host) host.outerHTML = periodControl(id);
+}
+function _pcFire(id) {
+  const cb = APP._period[id] && APP._period[id].onChange;
+  if (cb && typeof window[cb] === 'function') window[cb](id);
+}
+function pcPreset(id, mode) {
+  const st = APP._period[id]; if (!st) return;
+  const now = new Date();
+  if (mode === 'this') { st.mode = 'this'; st.y = now.getFullYear(); st.m = now.getMonth(); }
+  else if (mode === 'last') { const lm = new Date(now.getFullYear(), now.getMonth()-1, 1); st.mode = 'last'; st.y = lm.getFullYear(); st.m = lm.getMonth(); }
+  else if (mode === 'last3') { st.mode = 'last3'; }
+  else if (mode === 'custom') { st.mode = 'custom'; const r = periodRange(id); if (!st.from) st.from = r.from; if (!st.to) st.to = r.to; }
+  else return;
+  _pcRerender(id); _pcFire(id);
+}
+function pcStep(id, delta) {
+  const st = APP._period[id]; if (!st) return;
+  if (!(st.mode === 'this' || st.mode === 'last' || st.mode === 'month')) return;
+  const d = new Date(st.y, st.m + Number(delta), 1);
+  const now = new Date(), cur = new Date(now.getFullYear(), now.getMonth(), 1);
+  if (d > cur) return; // never step past the current month
+  st.y = d.getFullYear(); st.m = d.getMonth(); st.mode = 'month';
+  _pcRerender(id); _pcFire(id);
+}
+function pcCustom(id) {
+  const st = APP._period[id]; if (!st) return;
+  const f = document.querySelector(`[data-pc-from="${id}"]`);
+  const t = document.querySelector(`[data-pc-to="${id}"]`);
+  if (f && f.value) st.from = f.value;
+  if (t && t.value) st.to = t.value;
+  if (st.from && st.to && st.from > st.to) { const tmp = st.from; st.from = st.to; st.to = tmp; }
+  st.mode = 'custom';
+  const lbl = document.querySelector(`[data-pc="${id}"] .pc-label`);
+  if (lbl) lbl.textContent = _pcLabel(st);
+  _pcFire(id);
+}
+
 /* Icon-chip stat card (Stitch reference style) */
 function statCard(icon, color, bg, value, label, act = '') {
   return `<div class="card" style="padding:14px 16px;margin-bottom:0;display:flex;align-items:center;gap:12px${act?';cursor:pointer':''}" ${act||''}>
