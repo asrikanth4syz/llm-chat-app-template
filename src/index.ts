@@ -8513,6 +8513,7 @@ export default {
       if (path.match(/^\/api\/clients\/[^/]+\/catalog$/) && method==="GET")    return handleGetClientCatalog(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/locations$/) && method==="GET")  return handleListClientLocations(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/sites-overview$/) && method==="GET")  return handleSitesOverview(request,env,path);
+      if (path.match(/^\/api\/clients\/[^/]+\/orders-site-audit$/) && method==="GET")  return handleClientOrdersSiteAudit(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/order-locations$/) && method==="GET") return handleOrderLocations(request,env,path);
       // Budget & PO (per client-location)
       if (path.match(/^\/api\/locations\/[^/]+\/budget$/)         && method==="GET")  return handleGetLocationBudget(request,env,path);
@@ -15043,6 +15044,49 @@ async function handleSitesOverview(request: Request, env: Env, path: string): Pr
     client: { id: client.id, name: client.name, display_name: client.display_name, legal_name: client.legal_name },
     sites,
     totals: { sites: sites.length, open_orders: totOpen, awaiting_approval: totAwait, spend_mtd: totSpend },
+  });
+}
+
+// GET /api/clients/:id/orders-site-audit — READ-ONLY diagnostic. Shows where this client's
+// orders are actually tagged (orders.location_id) versus its current sites, so a "0 orders"
+// site can be explained: NULL/untagged, an old/inactive location row, or another client's
+// site. Internal admins only; performs no writes.
+async function handleClientOrdersSiteAudit(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env);
+  const id = path.split("/").slice(-2)[0]; // /api/clients/:id/orders-site-audit
+  const client = await env.DB.prepare("SELECT id, name, display_name FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!client) return json({ error: "Client not found" }, 404);
+  const { results: orders } = await env.DB.prepare(
+    `SELECT o.id, o.status, o.created_at, o.grand_total, o.location_id,
+            cl.display_name AS site_name, cl.site_code, cl.active AS site_active, cl.client_id AS site_client
+       FROM orders o LEFT JOIN client_locations cl ON cl.id = o.location_id
+      WHERE o.client_id = ? ORDER BY o.created_at DESC LIMIT 2000`
+  ).bind(id).all() as { results: Record<string, unknown>[] };
+  // Roll up by location_id, classifying each bucket so the mismatch is obvious.
+  const roll: Record<string, { location_id: string | null; label: string; kind: string; count: number }> = {};
+  for (const o of orders) {
+    const loc = o.location_id ? String(o.location_id) : "";
+    let label: string, kind: string;
+    if (!loc) { label = "(no site tagged — location_id is empty)"; kind = "untagged"; }
+    else if (o.site_name == null) { label = `(old / deleted site: ${loc})`; kind = "missing"; }
+    else if (String(o.site_client) !== id) { label = `${o.site_name} — belongs to another client`; kind = "other_client"; }
+    else if (Number(o.site_active) !== 1) { label = `${o.site_name} (inactive site)`; kind = "inactive"; }
+    else { label = `${o.site_name}${o.site_code ? " (" + o.site_code + ")" : ""}`; kind = "ok"; }
+    const key = loc || "__none__";
+    if (!roll[key]) roll[key] = { location_id: o.location_id ? String(o.location_id) : null, label, kind, count: 0 };
+    roll[key].count++;
+  }
+  const rollup = Object.values(roll).sort((a, b) => b.count - a.count);
+  const current = await env.DB.prepare("SELECT id, display_name, site_code FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, display_name").bind(id).all();
+  return json({
+    client: { id: client.id, name: client.name, display_name: client.display_name },
+    order_count: orders.length,
+    rollup,
+    current_sites: (current as { results: unknown[] }).results,
+    sample: orders.slice(0, 100),
   });
 }
 

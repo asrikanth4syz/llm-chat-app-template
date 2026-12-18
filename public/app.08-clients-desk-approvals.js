@@ -281,7 +281,7 @@ async function clientLocations(id) {
         <label style="font-size:.76rem;color:var(--text-muted)">Display name</label>
         <input type="text" id="cl-display" value="${h(d.display_name || '')}" placeholder="${h(d.name || '')}" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px">
         <button class="btn btn-secondary btn-sm" ${dataAct('clientSaveDisplay', id)}>Save</button>
-        ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id)}>✎ Rename (legal)</button>` : ''}
+        ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-secondary btn-sm" ${dataAct('clientOrdersAudit', id)} title="See where this client's orders are tagged vs its sites">🔎 Orders audit</button><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id)}>✎ Rename (legal)</button>` : ''}
       </div>
     </div>
     ${overviewStrip}
@@ -306,6 +306,26 @@ async function clientSaveDisplay(id) {
   const v = (document.getElementById('cl-display') || {}).value || '';
   const r = await api('/clients/' + id, { method: 'PATCH', body: JSON.stringify({ display_name: v }) }).catch(() => null);
   showToast(r && !r.error ? 'Display name saved' : 'Save failed', r && !r.error ? 'success' : 'error');
+}
+// Read-only diagnostic: where are this client's orders tagged (orders.location_id) vs its
+// current sites? Explains a "0 orders" site — untagged, old/inactive location, or another client.
+async function clientOrdersAudit(id) {
+  openModal('Orders by site — audit', `<div class="loading-state"><div class="spinner"></div><p>Checking order tagging…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  const r = await api('/clients/' + id + '/orders-site-audit').catch(() => null);
+  if (!r || r.error) { openModal('Orders by site — audit', `<div class="u-muted">${h((r && r.error) || 'Could not load the audit.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  const kindTag = (k) => ({ ok: '#0C8E6D', untagged: '#c23b3b', missing: '#c23b3b', other_client: '#b45309', inactive: '#b45309' }[k] || 'var(--text-muted)');
+  const roll = (r.rollup || []).map(b => `<tr>
+      <td style="padding:6px 8px"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${kindTag(b.kind)};margin-right:6px"></span>${h(b.label)}</td>
+      <td style="padding:6px 8px;text-align:right;font-weight:700">${Number(b.count).toLocaleString('en-IN')}</td>
+    </tr>`).join('') || `<tr><td colspan="2" style="padding:10px;text-align:center;color:var(--text-muted)">This client has no orders.</td></tr>`;
+  const sites = (r.current_sites || []).map(s => `${h(s.display_name)}${s.site_code ? ' (' + h(s.site_code) + ')' : ''}`).join(' · ') || '—';
+  const anyBad = (r.rollup || []).some(b => b.kind !== 'ok');
+  openModal('Orders by site — audit · ' + h(r.client?.display_name || r.client?.name || ''),
+    `<div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">${r.order_count} order${r.order_count === 1 ? '' : 's'} for this client, grouped by the site each is tagged to (<code>orders.location_id</code>). A red/amber dot means the order won't appear under any current site tile.</div>
+     <div style="overflow:auto;max-height:300px;border:1px solid var(--border);border-radius:8px;margin-bottom:10px"><table style="width:100%;border-collapse:collapse;font-size:.84rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:6px 8px">Tagged site</th><th style="padding:6px 8px;text-align:right">Orders</th></tr></thead><tbody>${roll}</tbody></table></div>
+     <div style="font-size:.76rem;color:var(--text-muted)"><b>Current active sites:</b> ${sites}</div>
+     ${anyBad ? `<div class="alert alert-warning" style="font-size:.8rem;margin-top:10px">Orders on a red/amber row aren't linked to a current site, so they show as 0 on the site tiles. I can re-tag them to the right site — tell me which bucket maps to which site.</div>` : `<div style="font-size:.8rem;color:var(--success-strong,#0C8E6D);margin-top:10px">✓ Every order is tagged to a current, active site of this client.</div>`}`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
 }
 async function clientLocSave(id, locId) {
   const display_name = (document.getElementById('cl-nm-' + locId) || {}).value || '';
