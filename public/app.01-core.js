@@ -1823,6 +1823,26 @@ function dcIdentityHtml(dc) {
   return `<div style="min-width:0"><div title="${h(primary)}" style="${trunc};font-weight:600;color:var(--text)">${h(primary)}</div>` +
     (sec ? `<div title="${h(legal)}" style="${trunc};font-size:.74rem;color:var(--text-muted);font-weight:400">${sec}</div>` : '') + `</div>`;
 }
+// Multi-Site DC Bill-To / Ship-To block (instant fallback = don't show the split panel;
+// the compact identity line above is unaffected). Backed by the challan's dispatch snapshot.
+const DC_BILLTO_SHIPTO_V2 = true;
+function dcAddressBlock(dc) {
+  if (!DC_BILLTO_SHIPTO_V2 || !dc) return '';
+  const billName = String(dc.bill_to_name || '').trim();
+  const shipName = String(dc.ship_to_name || '').trim();
+  if (!billName && !shipName) return ''; // no snapshot yet (e.g. a pre-dispatch or legacy challan)
+  const panel = (label, name, addr, gstin, code) => `
+    <div style="flex:1;min-width:200px;border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--surface-2,rgba(128,128,128,.04))">
+      <div style="font-size:.62rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text-muted);margin-bottom:4px">${label}</div>
+      <div style="font-weight:700;font-size:.86rem;color:var(--navy,inherit)">${h(name || '—')}${code ? ` <span style="color:var(--text-muted);font-weight:600;font-size:.76rem">(${h(code)})</span>` : ''}</div>
+      ${addr ? `<div style="font-size:.78rem;color:var(--text-muted);margin-top:3px;white-space:pre-wrap">${h(addr)}</div>` : ''}
+      ${gstin ? `<div style="font-size:.72rem;color:var(--text-muted);margin-top:3px">GSTIN: ${h(gstin)}</div>` : ''}
+    </div>`;
+  return `<div style="display:flex;gap:10px;flex-wrap:wrap;margin:8px 0">
+    ${panel('Bill to', billName, dc.bill_to_address, dc.bill_to_gstin, '')}
+    ${panel('Ship to', shipName, dc.ship_to_address, dc.ship_to_gstin, dc.ship_to_code)}
+  </div>`;
+}
 // Item 3 feature flag (instant fallback = don't show the client short name · site line).
 const CLIENT_SHORTNAME_V2 = true;
 // "<short name> · <site>" for a client-facing order row/detail, e.g. "ServiceNow · FW".

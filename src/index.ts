@@ -4905,7 +4905,11 @@ async function fixCategoryNames(env: Env): Promise<void> {
     // Phase 3: returnable-sample lifecycle — stamped when the sample comes back.
     "sample_returned_at TEXT",
     // Cancellation (void) audit — set when a super admin cancels a pre-dispatch challan.
-    "cancel_reason TEXT", "cancelled_by TEXT", "cancelled_at TEXT"]) {
+    "cancel_reason TEXT", "cancelled_by TEXT", "cancelled_at TEXT",
+    // Multi-Site: Bill-To / Ship-To dispatch snapshot — frozen at dispatch so a later edit
+    // to the client/site master never rewrites a historical challan.
+    "ship_to_name TEXT", "ship_to_address TEXT", "ship_to_gstin TEXT", "ship_to_code TEXT",
+    "bill_to_name TEXT", "bill_to_address TEXT", "bill_to_gstin TEXT", "addr_snapshot_at TEXT"]) {
     try { await env.DB.prepare(`ALTER TABLE delivery_challans ADD COLUMN ${col}`).run(); } catch { /* exists */ }
   }
   try {
@@ -9955,7 +9959,9 @@ async function handleOrderDrilldown(request: Request, env: Env, path: string): P
     env.DB.prepare(`SELECT o.*,c.name as client_name,c.display_name as client_display_name FROM orders o LEFT JOIN clients c ON o.client_id=c.id WHERE o.id=?`).bind(id).first(),
     env.DB.prepare("SELECT * FROM order_items WHERE order_id=? ORDER BY name").bind(id).all(),
     env.DB.prepare(`SELECT dc.id, dc.status, dc.dc_number, dc.dispatched_at, dc.delivered_at,
-      dc.total_qty, dc.delivered_qty, dc.driver_name, dc.vehicle_no, dc.billed
+      dc.total_qty, dc.delivered_qty, dc.driver_name, dc.vehicle_no, dc.billed,
+      dc.ship_to_name, dc.ship_to_address, dc.ship_to_gstin, dc.ship_to_code,
+      dc.bill_to_name, dc.bill_to_address, dc.bill_to_gstin, dc.addr_snapshot_at
       FROM delivery_challans dc WHERE dc.order_id=?${dcStatusClause} ORDER BY dc.dispatched_at`).bind(id).all(),
   ]);
   if (!order) return json({error:"Not found"}, 404);
@@ -13505,6 +13511,34 @@ async function handleDeliverDC(request: Request, env: Env, path: string): Promis
   return applyDeliveryFinalize(env, id, body.items, user!, dc, dcItems);
 }
 
+// Multi-Site: freeze the Bill-To / Ship-To on a challan the first time it is issued
+// (dispatch or direct delivery), so a later edit to the client or site master never rewrites
+// a historical document. Ship-To = the order's ship-to site; Bill-To = the client's legal
+// entity (until R5 resolves a separate billing entity). Idempotent — set once, never
+// overwritten. Best-effort: a failure never blocks the dispatch/delivery.
+async function snapshotDcAddresses(env: Env, dcId: string): Promise<void> {
+  try {
+    const dc = await env.DB.prepare("SELECT order_id, addr_snapshot_at FROM delivery_challans WHERE id=?").bind(dcId).first() as { order_id?: string; addr_snapshot_at?: string } | null;
+    if (!dc || dc.addr_snapshot_at) return; // freeze once
+    if (!dc.order_id) return;
+    const order = await env.DB.prepare("SELECT client_id, location_id FROM orders WHERE id=?").bind(dc.order_id).first() as { client_id?: string; location_id?: string } | null;
+    if (!order?.client_id) return;
+    const client = await env.DB.prepare("SELECT name, legal_name, display_name, address, gstin FROM clients WHERE id=?").bind(order.client_id).first() as Record<string, string> | null;
+    if (!client) return;
+    let siteName = "", siteAddr = "", siteCode = "";
+    if (order.location_id) {
+      const loc = await env.DB.prepare("SELECT display_name, shipping_address, site_code FROM client_locations WHERE id=?").bind(order.location_id).first() as Record<string, string> | null;
+      if (loc) { siteName = loc.display_name || ""; siteAddr = loc.shipping_address || ""; siteCode = loc.site_code || ""; }
+    }
+    const billName = client.legal_name || client.name || "";
+    const shipName = siteName || client.display_name || client.name || "";
+    const shipAddr = siteAddr || client.address || "";
+    await env.DB.prepare(
+      "UPDATE delivery_challans SET ship_to_name=?, ship_to_address=?, ship_to_gstin=?, ship_to_code=?, bill_to_name=?, bill_to_address=?, bill_to_gstin=?, addr_snapshot_at=datetime('now') WHERE id=? AND addr_snapshot_at IS NULL"
+    ).bind(shipName, shipAddr, client.gstin || "", siteCode, billName, client.address || "", client.gstin || "", dcId).run();
+  } catch { /* snapshot is best-effort; never block the delivery flow */ }
+}
+
 // Apply and finalize a delivery: record the confirmed delivered qty (an over-pick
 // is kept in full, capped only by what this challan dispatched), deduct stock, mark
 // DELIVERED, spin up a follow-up DC for any shortfall against the order, close/
@@ -13560,6 +13594,8 @@ async function applyDeliveryFinalize(env: Env, id: string, requestedItems: {sku:
   // Mark this DC as delivered
   await env.DB.prepare("UPDATE delivery_challans SET status='DELIVERED',delivered_qty=?,delivered_at=datetime('now') WHERE id=?")
     .bind(totalDelivered, id).run();
+  // Freeze the Bill-To / Ship-To snapshot for a directly-delivered challan (no separate dispatch).
+  await snapshotDcAddresses(env, id);
 
   // Create follow-up DC only for items still OUTSTANDING against the order
   // (based on order remaining, so we never schedule more than was ordered).
@@ -13941,6 +13977,8 @@ async function handleDispatchDC(request: Request, env: Env, path: string): Promi
     await env.DB.prepare("UPDATE orders SET status='IN_SHIPMENT',updated_at=datetime('now') WHERE id=? AND status NOT IN ('CLOSED','CANCELLED','IN_SHIPMENT','PARTIALLY_CLOSED')")
       .bind(dc.order_id).run();
   }
+  // Freeze the Bill-To / Ship-To snapshot at gate-out so the challan document is historical.
+  await snapshotDcAddresses(env, id);
   await pushNotification(env, "client_admin", `${dc.dc_number||id} dispatched — vehicle ${body.vehicle_no||'TBD'}`);
   await audit(env, user, "DISPATCH", "delivery_challan", id, undefined, JSON.stringify({vehicle:body.vehicle_no,driver:body.driver_name}));
   return json({id, status:"IN_TRANSIT"});
