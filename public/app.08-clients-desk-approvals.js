@@ -263,7 +263,7 @@ async function clientLocations(id) {
       ${_clSuper() ? `<button class="btn btn-secondary btn-sm" ${dataAct('siteBilling', l.id, (l.display_name||''))} title="Billing entity & mode for this client / site" style="margin-left:4px">🧾</button>` : ''}
     </td>
     <td style="text-align:center"><input type="radio" name="cl-def" ${Number(l.is_default) === 1 ? 'checked' : ''} ${dataAct('clientLocDefault', id, l.id)}></td>
-    <td><button class="btn btn-secondary btn-sm" ${dataAct('clientLocSave', id, l.id)}>Save</button></td>
+    <td><div style="display:flex;gap:5px;flex-wrap:wrap"><button class="btn btn-secondary btn-sm" ${dataAct('clientLocSave', id, l.id)}>Save</button>${_clSuper() && Number(l.is_default) !== 1 ? `<button class="btn btn-danger btn-sm" title="Remove this site (refused if any orders are tagged to it)" ${dataAct('clientLocRemove', id, l.id, (l.display_name||''))}>Remove</button>` : ''}</div></td>
   </tr>`; }).join('');
   const t = (ov && ov.totals) || {};
   const overviewStrip = ov && !ov.error ? `
@@ -373,6 +373,15 @@ async function clientLocAdd(id) {
   if (!display_name.trim()) { showToast('Site name required', 'error'); return; }
   const r = await api('/clients/' + id + '/locations', { method: 'POST', body: JSON.stringify({ display_name, shipping_address, site_code, city }) }).catch(() => null);
   if (r && !r.error) { showToast('Site added'); clientLocations(id); } else showToast((r && r.error) || 'Add failed', 'error');
+}
+// Remove (deactivate) a site. Refused server-side if ANY order is tagged to it (re-tag first
+// via the Orders audit) or if it's the client's default. On success its user/approver links
+// are cleared too.
+async function clientLocRemove(id, locId, name) {
+  if (!confirm(`Remove site "${name || locId}"? It's refused if any orders are still tagged to it. This also clears its user and approver assignments.`)) return;
+  const r = await api('/clients/' + id + '/locations/' + locId + '/remove', { method: 'POST', body: '{}' }).catch(() => null);
+  if (r && r.ok) { showToast('Site removed'); clientLocations(id); }
+  else showToast((r && r.error) || 'Could not remove the site', 'error');
 }
 
 // R3: assign which client users may order to / see one site (the site→users inverse of the

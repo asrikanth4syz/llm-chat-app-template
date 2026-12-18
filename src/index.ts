@@ -8569,6 +8569,7 @@ export default {
       if (path==="/api/billing/my-tasks"                         && method==="GET")  return handleMyBillingTasks(request,env);
       if (path==="/api/billing/run-reminders"                    && method==="POST") return handleRunBillingReminders(request,env);
       if (path.match(/^\/api\/clients\/[^/]+\/locations$/) && method==="POST") return handleAddClientLocation(request,env,path);
+      if (path.match(/^\/api\/clients\/[^/]+\/locations\/[^/]+\/remove$/) && method==="POST") return handleRemoveClientLocation(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/locations\/[^/]+$/) && method==="PATCH") return handlePatchClientLocation(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/rename$/) && method==="POST") return handleRenameClient(request,env,path);
       if (path==="/api/client-sync/run"    && method==="POST") return handleClientSyncRun(request,env);
@@ -15631,6 +15632,34 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   if (fields.length) { vals.push(locId); await env.DB.prepare(`UPDATE client_locations SET ${fields.join(",")} WHERE id=?`).bind(...vals).run(); }
   await audit(env, user, "EDIT_LOCATION", "client", id, undefined, locId);
   return json({ id: locId });
+}
+
+// POST /api/clients/:id/locations/:locId/remove — remove (deactivate) a site, with a stricter
+// guard than the plain active→0 PATCH: it refuses if ANY order (open OR closed) is still tagged
+// to the site, so a duplicate/spurious site can only go once its orders are re-tagged elsewhere
+// (via the Orders audit). It also refuses the client's default site. On success it deactivates
+// the row and clears its user and approver assignments so nothing dangles. Super admin only.
+async function handleRemoveClientLocation(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may remove a site." }, 403);
+  await ensureClientLocationSchema(env); await ensureUserSitesSchema(env); await ensureSiteApproversSchema(env);
+  const parts = path.split("/"); // ['', 'api', 'clients', <id>, 'locations', <locId>, 'remove']
+  const id = parts[3], locId = parts[5];
+  const loc = await env.DB.prepare("SELECT id, display_name, is_default, active FROM client_locations WHERE id=? AND client_id=?").bind(locId, id).first() as { id?: string; display_name?: string; is_default?: number; active?: number } | null;
+  if (!loc?.id) return json({ error: "Site not found" }, 404);
+  if (Number(loc.is_default) === 1) return json({ error: "This is the client's default site — make another site the default before removing it.", code: "SITE_IS_DEFAULT" }, 409);
+  const tagged = await env.DB.prepare("SELECT COUNT(*) n FROM orders WHERE location_id=?").bind(locId).first() as { n?: number } | null;
+  const n = tagged?.n || 0;
+  if (n > 0) {
+    return json({ error: `${n} order${n === 1 ? "" : "s"} are still tagged to this site. Re-tag them to another site (Orders audit) before removing it.`, code: "SITE_HAS_ORDERS", orders: n }, 409);
+  }
+  // No orders reference it — safe to remove. Deactivate and clear its user / approver links.
+  await env.DB.prepare("UPDATE client_locations SET active=0, is_default=0 WHERE id=?").bind(locId).run();
+  await env.DB.prepare("DELETE FROM user_sites WHERE site_id=?").bind(locId).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM site_approvers WHERE site_id=?").bind(locId).run().catch(() => {});
+  await audit(env, user, "REMOVE_LOCATION", "client", id, String(loc.display_name || locId), "(removed; links cleared)");
+  return json({ ok: true, id: locId, removed: true });
 }
 
 // POST /api/clients/:id/rename — super admin; adopt a new (Zoho legal) name with an
