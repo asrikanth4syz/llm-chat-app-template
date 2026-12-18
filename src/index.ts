@@ -4092,6 +4092,47 @@ async function handleSiteCatalogFlag(request: Request, env: Env): Promise<Respon
   return json({ enabled: await siteCatalogScopeEnabled(env) });
 }
 
+// R5 Billing Entity flag. Default OFF → Bill-To resolves to the client legal entity (current
+// behaviour) and the billing-entity admin/queue are inert.
+async function billingEntitiesEnabled(env: Env): Promise<boolean> {
+  return (await getConfig(env, "billing_entities", "")) === "1";
+}
+// GET/PUT /api/admin/billing-entities-flag — read or flip billing_entities (super admin,
+// default off). Enabling it changes how a challan's Bill-To is resolved, so turning it ON
+// needs a recent step-up. Always audited.
+async function handleBillingEntitiesFlag(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (request.method === "PUT") {
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean };
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    if (body.enabled === true) { const su = await requireStepUp(env, user!); if (su) return su; }
+    await setConfig(env, "billing_entities", body.enabled ? "1" : "0", user!.sub);
+    await audit(env, user, "UPDATE", "feature_flag", "billing_entities", undefined, body.enabled ? "on" : "off");
+  }
+  return json({ enabled: await billingEntitiesEnabled(env) });
+}
+
+// R5: resolve the billing entity that should bill a site's deliveries. Central mode → the
+// client's default entity; separate mode → the site's mapped entity. Returns null when R5 is
+// off or no entity resolves (the caller then falls back to the client legal entity).
+async function resolveBillToEntity(env: Env, clientId: string, locationId: string | null): Promise<Record<string, string> | null> {
+  if (!(await billingEntitiesEnabled(env))) return null;
+  try {
+    const mode = (await env.DB.prepare("SELECT billing_mode FROM clients WHERE id=?").bind(clientId).first() as { billing_mode?: string } | null)?.billing_mode || "central";
+    let entityId: string | null = null;
+    if (mode === "separate" && locationId) {
+      entityId = (await env.DB.prepare("SELECT billing_entity_id FROM client_locations WHERE id=?").bind(locationId).first() as { billing_entity_id?: string } | null)?.billing_entity_id || null;
+    }
+    let ent = entityId
+      ? await env.DB.prepare("SELECT id, legal_name, gstin, address, zoho_contact_id FROM billing_entities WHERE id=? AND active=1").bind(entityId).first() as Record<string, string> | null
+      : null;
+    if (!ent) ent = await env.DB.prepare("SELECT id, legal_name, gstin, address, zoho_contact_id FROM billing_entities WHERE client_id=? AND active=1 ORDER BY is_default DESC, created_at ASC LIMIT 1").bind(clientId).first() as Record<string, string> | null;
+    return ent || null;
+  } catch { return null; }
+}
+
 // GET /api/admin/audit-verify — recompute the privileged-action hash chain (L1) and report
 // any row whose content was altered (self-hash mismatch) or whose predecessor is missing
 // (a deletion). Super admin only.
@@ -4909,9 +4950,16 @@ async function fixCategoryNames(env: Env): Promise<void> {
     // Multi-Site: Bill-To / Ship-To dispatch snapshot — frozen at dispatch so a later edit
     // to the client/site master never rewrites a historical challan.
     "ship_to_name TEXT", "ship_to_address TEXT", "ship_to_gstin TEXT", "ship_to_code TEXT",
-    "bill_to_name TEXT", "bill_to_address TEXT", "bill_to_gstin TEXT", "addr_snapshot_at TEXT"]) {
+    "bill_to_name TEXT", "bill_to_address TEXT", "bill_to_gstin TEXT", "addr_snapshot_at TEXT",
+    // R5: the resolved billing entity frozen onto the challan at snapshot time.
+    "bill_to_entity_id TEXT"]) {
     try { await env.DB.prepare(`ALTER TABLE delivery_challans ADD COLUMN ${col}`).run(); } catch { /* exists */ }
   }
+  // R5 Billing Entity: per-client billing entities, a site→entity mapping, and the client's
+  // billing mode (central = one entity bills every site; separate = each site bills its own).
+  try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS billing_entities ( id TEXT PRIMARY KEY, client_id TEXT NOT NULL, legal_name TEXT NOT NULL, gstin TEXT, address TEXT, zoho_contact_id TEXT, is_default INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_by TEXT, created_at TEXT DEFAULT (datetime('now')) )").run(); } catch { /* exists */ }
+  try { await env.DB.prepare("ALTER TABLE client_locations ADD COLUMN billing_entity_id TEXT").run(); } catch { /* exists */ }
+  try { await env.DB.prepare("ALTER TABLE clients ADD COLUMN billing_mode TEXT").run(); } catch { /* exists */ }
   try {
     await env.DB.prepare("ALTER TABLE delivery_challans ADD COLUMN scheduled_date TEXT").run();
   } catch { /* column already exists */ }
@@ -8302,6 +8350,7 @@ export default {
       if (path==="/api/admin/delivered-dc-flag"&& (method==="GET"||method==="PUT")) return handleDeliveredDcFlag(request,env);
       if (path==="/api/admin/client-admin-promotion-flag" && (method==="GET"||method==="PUT")) return handleClientAdminPromotionFlag(request,env);
       if (path==="/api/admin/site-catalog-flag" && (method==="GET"||method==="PUT")) return handleSiteCatalogFlag(request,env);
+      if (path==="/api/admin/billing-entities-flag" && (method==="GET"||method==="PUT")) return handleBillingEntitiesFlag(request,env);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);
@@ -8547,6 +8596,11 @@ export default {
       if (path.match(/^\/api\/sites\/[^/]+\/users$/)           && (method==="GET"||method==="PUT")) return handleSiteUsers(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/prices$/)          && (method==="GET"||method==="PUT")) return handleSitePrices(request,env,path);
       if (path.match(/^\/api\/sites\/[^/]+\/catalog$/)         && (method==="GET"||method==="PUT")) return handleSiteCatalog(request,env,path);
+      if (path.match(/^\/api\/sites\/[^/]+\/billing-entity$/)  && method==="PUT") return handleSiteBillingEntity(request,env,path);
+      if (path.match(/^\/api\/clients\/[^/]+\/billing-entities$/) && (method==="GET"||method==="POST")) return handleClientBillingEntities(request,env,path);
+      if (path.match(/^\/api\/clients\/[^/]+\/billing-mode$/)  && method==="PUT") return handleClientBillingMode(request,env,path);
+      if (path.match(/^\/api\/billing-entities\/[^/]+$/)       && (method==="PATCH"||method==="DELETE")) return handleBillingEntity(request,env,path);
+      if (path==="/api/billing/unmapped-dcs"                   && method==="GET") return handleUnmappedDCs(request,env);
       if (path.match(/^\/api\/users\/[^/]+$/)   && method==="PATCH") return handlePatchUser(request,env,path);
 
       // Profile (self)
@@ -13530,12 +13584,17 @@ async function snapshotDcAddresses(env: Env, dcId: string): Promise<void> {
       const loc = await env.DB.prepare("SELECT display_name, shipping_address, site_code FROM client_locations WHERE id=?").bind(order.location_id).first() as Record<string, string> | null;
       if (loc) { siteName = loc.display_name || ""; siteAddr = loc.shipping_address || ""; siteCode = loc.site_code || ""; }
     }
-    const billName = client.legal_name || client.name || "";
+    // R5: Bill-To resolves to the site's billing entity when enabled; else the client legal entity.
+    const entity = await resolveBillToEntity(env, order.client_id, order.location_id || null);
+    const billName = (entity && entity.legal_name) || client.legal_name || client.name || "";
+    const billAddr = (entity && entity.address) || client.address || "";
+    const billGstin = (entity && entity.gstin) || client.gstin || "";
+    const billEntityId = (entity && entity.id) || null;
     const shipName = siteName || client.display_name || client.name || "";
     const shipAddr = siteAddr || client.address || "";
     await env.DB.prepare(
-      "UPDATE delivery_challans SET ship_to_name=?, ship_to_address=?, ship_to_gstin=?, ship_to_code=?, bill_to_name=?, bill_to_address=?, bill_to_gstin=?, addr_snapshot_at=datetime('now') WHERE id=? AND addr_snapshot_at IS NULL"
-    ).bind(shipName, shipAddr, client.gstin || "", siteCode, billName, client.address || "", client.gstin || "", dcId).run();
+      "UPDATE delivery_challans SET ship_to_name=?, ship_to_address=?, ship_to_gstin=?, ship_to_code=?, bill_to_name=?, bill_to_address=?, bill_to_gstin=?, bill_to_entity_id=?, addr_snapshot_at=datetime('now') WHERE id=? AND addr_snapshot_at IS NULL"
+    ).bind(shipName, shipAddr, client.gstin || "", siteCode, billName, billAddr, billGstin, billEntityId, dcId).run();
   } catch { /* snapshot is best-effort; never block the delivery flow */ }
 }
 
@@ -15091,6 +15150,133 @@ async function handleSiteCatalog(request: Request, env: Env, path: string): Prom
   ).bind(site.client_id).all();
   const { results: ex } = await env.DB.prepare("SELECT sku FROM site_catalog_excludes WHERE site_id=?").bind(siteId).all() as { results: { sku: string }[] };
   return json({ site_id: siteId, client_id: site.client_id, display_name: site.display_name, catalog: cat, excluded: ex.map((r) => r.sku) });
+}
+
+// ── R5 Billing Entity admin ──────────────────────────────────────────────────
+// GET/POST /api/clients/:id/billing-entities — list or create a client's billing entities.
+// Super admin only. The first entity for a client is forced default; setting a new default
+// clears the others. Also returns the client's billing mode.
+async function handleClientBillingEntities(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may manage billing entities." }, 403);
+  await ensureFeatureTables(env);
+  const clientId = path.split("/")[3]; // /api/clients/:id/billing-entities
+  const client = await env.DB.prepare("SELECT id, name, legal_name, billing_mode FROM clients WHERE id=?").bind(clientId).first() as { id?: string; name?: string; legal_name?: string; billing_mode?: string } | null;
+  if (!client?.id) return json({ error: "Client not found" }, 404);
+  if (request.method === "POST") {
+    const su = await requireStepUp(env, user!); if (su) return su;
+    const body = await request.json().catch(() => ({})) as { legal_name?: string; gstin?: string; address?: string; zoho_contact_id?: string; is_default?: boolean };
+    const legal = String(body.legal_name || "").trim();
+    if (!legal) return json({ error: "legal_name is required", code: "E_VALIDATION" }, 400);
+    const have = await env.DB.prepare("SELECT COUNT(*) n FROM billing_entities WHERE client_id=? AND active=1").bind(clientId).first() as { n?: number } | null;
+    const isDefault = body.is_default || (have?.n || 0) === 0; // first entity is default
+    const id = "be" + uid().slice(0, 8);
+    if (isDefault) await env.DB.prepare("UPDATE billing_entities SET is_default=0 WHERE client_id=?").bind(clientId).run();
+    await env.DB.prepare("INSERT INTO billing_entities (id,client_id,legal_name,gstin,address,zoho_contact_id,is_default,created_by) VALUES (?,?,?,?,?,?,?,?)")
+      .bind(id, clientId, legal, String(body.gstin || "") || null, String(body.address || "") || null, String(body.zoho_contact_id || "") || null, isDefault ? 1 : 0, user!.sub).run();
+    await audit(env, user, "CREATE_BILLING_ENTITY", "client", clientId, undefined, `${legal}${isDefault ? " (default)" : ""}`);
+  }
+  const { results } = await env.DB.prepare("SELECT id, legal_name, gstin, address, zoho_contact_id, is_default, active FROM billing_entities WHERE client_id=? AND active=1 ORDER BY is_default DESC, created_at ASC").bind(clientId).all();
+  return json({ client_id: clientId, billing_mode: client.billing_mode || "central", entities: results });
+}
+
+// PATCH/DELETE /api/billing-entities/:id — edit or deactivate a billing entity (super admin).
+async function handleBillingEntity(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may manage billing entities." }, 403);
+  await ensureFeatureTables(env);
+  const id = path.split("/").pop()!;
+  const ent = await env.DB.prepare("SELECT id, client_id FROM billing_entities WHERE id=?").bind(id).first() as { id?: string; client_id?: string } | null;
+  if (!ent?.id) return json({ error: "Billing entity not found" }, 404);
+  if (request.method === "DELETE") {
+    const su = await requireStepUp(env, user!); if (su) return su;
+    // Don't orphan sites that bill to it; refuse while any active site maps to it.
+    const mapped = await env.DB.prepare("SELECT COUNT(*) n FROM client_locations WHERE billing_entity_id=? AND active=1").bind(id).first() as { n?: number } | null;
+    if ((mapped?.n || 0) > 0) return json({ error: "Sites still bill to this entity — reassign them before removing it.", code: "E_IN_USE" }, 409);
+    await env.DB.prepare("UPDATE billing_entities SET active=0, is_default=0 WHERE id=?").bind(id).run();
+    await audit(env, user, "DELETE_BILLING_ENTITY", "client", ent.client_id || "", id, "(deactivated)");
+    return json({ ok: true, id, active: 0 });
+  }
+  const body = await request.json().catch(() => ({})) as { legal_name?: string; gstin?: string; address?: string; zoho_contact_id?: string; is_default?: boolean };
+  const sets: string[] = [], vals: unknown[] = [];
+  if (body.legal_name !== undefined) { sets.push("legal_name=?"); vals.push(String(body.legal_name).trim()); }
+  if (body.gstin !== undefined) { sets.push("gstin=?"); vals.push(String(body.gstin || "") || null); }
+  if (body.address !== undefined) { sets.push("address=?"); vals.push(String(body.address || "") || null); }
+  if (body.zoho_contact_id !== undefined) { sets.push("zoho_contact_id=?"); vals.push(String(body.zoho_contact_id || "") || null); }
+  if (body.is_default === true) {
+    await env.DB.prepare("UPDATE billing_entities SET is_default=0 WHERE client_id=?").bind(ent.client_id).run();
+    sets.push("is_default=1");
+  }
+  if (sets.length) { vals.push(id); await env.DB.prepare(`UPDATE billing_entities SET ${sets.join(",")} WHERE id=?`).bind(...vals).run(); }
+  await audit(env, user, "UPDATE_BILLING_ENTITY", "client", ent.client_id || "", id, JSON.stringify({ ...body }));
+  return json({ ok: true, id });
+}
+
+// PUT /api/clients/:id/billing-mode { mode:'central'|'separate' } (super admin).
+async function handleClientBillingMode(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may change billing mode." }, 403);
+  await ensureFeatureTables(env);
+  const clientId = path.split("/")[3];
+  const body = await request.json().catch(() => ({})) as { mode?: string };
+  const mode = body.mode === "separate" ? "separate" : body.mode === "central" ? "central" : "";
+  if (!mode) return json({ error: "mode must be 'central' or 'separate'", code: "E_VALIDATION" }, 400);
+  const client = await env.DB.prepare("SELECT id FROM clients WHERE id=?").bind(clientId).first() as { id?: string } | null;
+  if (!client?.id) return json({ error: "Client not found" }, 404);
+  await env.DB.prepare("UPDATE clients SET billing_mode=? WHERE id=?").bind(mode, clientId).run();
+  await audit(env, user, "SET_BILLING_MODE", "client", clientId, undefined, mode);
+  return json({ ok: true, client_id: clientId, billing_mode: mode });
+}
+
+// PUT /api/sites/:id/billing-entity { billing_entity_id } — map a site to a billing entity
+// (super admin). Pass an empty id to clear the mapping.
+async function handleSiteBillingEntity(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may map a site's billing entity." }, 403);
+  await ensureFeatureTables(env);
+  const siteId = path.split("/")[3];
+  const site = await env.DB.prepare("SELECT id, client_id FROM client_locations WHERE id=?").bind(siteId).first() as { id?: string; client_id?: string } | null;
+  if (!site?.id) return json({ error: "Site not found" }, 404);
+  const body = await request.json().catch(() => ({})) as { billing_entity_id?: string };
+  const entId = String(body.billing_entity_id || "").trim();
+  if (entId) {
+    const ent = await env.DB.prepare("SELECT id FROM billing_entities WHERE id=? AND client_id=? AND active=1").bind(entId, site.client_id).first() as { id?: string } | null;
+    if (!ent?.id) return json({ error: "Billing entity not found for this client", code: "E_VALIDATION" }, 400);
+  }
+  await env.DB.prepare("UPDATE client_locations SET billing_entity_id=? WHERE id=?").bind(entId || null, siteId).run();
+  await audit(env, user, "MAP_SITE_BILLING_ENTITY", "site", siteId, undefined, entId || "(cleared)");
+  return json({ ok: true, site_id: siteId, billing_entity_id: entId || null });
+}
+
+// GET /api/billing/unmapped-dcs — challans that can't be billed because, under separate
+// billing, their ship-to site has no active billing entity. Finance/ops/super. Empty unless
+// the billing_entities flag is on.
+async function handleUnmappedDCs(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!["super_admin", "ops_admin", "finance_admin"].includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  if (!(await billingEntitiesEnabled(env))) return json({ rows: [] });
+  await ensureFeatureTables(env);
+  // Non-cancelled, issued challans for a separate-billing client whose ship-to site has no
+  // active mapped entity. (Central-billing clients always resolve to the default entity.)
+  const { results } = await env.DB.prepare(`
+    SELECT dc.id AS dc_id, dc.dc_number, dc.order_id, dc.status, dc.dispatched_at, dc.delivered_at,
+           o.client_id, c.display_name AS client_name, c.name AS client_legal,
+           cl.id AS site_id, cl.display_name AS site_name, cl.site_code
+      FROM delivery_challans dc
+      JOIN orders o ON o.id = dc.order_id
+      JOIN clients c ON c.id = o.client_id
+      LEFT JOIN client_locations cl ON cl.id = o.location_id
+     WHERE dc.status IN ('IN_TRANSIT','DELIVERED') AND COALESCE(c.billing_mode,'central')='separate'
+       AND dc.billed IS NOT 1
+       AND (o.location_id IS NULL OR cl.billing_entity_id IS NULL
+            OR cl.billing_entity_id NOT IN (SELECT id FROM billing_entities WHERE active=1))
+     ORDER BY dc.dispatched_at DESC LIMIT 500`).all();
+  return json({ rows: results });
 }
 
 // Non-destructive migration: seed a default ship-to location from the client's current

@@ -935,6 +935,7 @@ const SETTINGS_NAV = [
   { id:'delivered_dc',  icon:'🗑', label:'Edit Delivered DCs', desc:'Allow super-admin void/amend of delivered challans', superOnly:true },
   { id:'ca_promotion',  icon:'⬆', label:'Client Admin Promotion', desc:'Promote a Site Admin to Client Admin', superOnly:true },
   { id:'site_catalog',  icon:'🗂', label:'Site Catalogue Scope', desc:'Limit which items a site can order', superOnly:true },
+  { id:'billing_entities', icon:'🧾', label:'Billing Entities', desc:'Central vs separate billing + unmapped-DC queue', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
 
@@ -1454,6 +1455,10 @@ async function settingsTab(tab, btn) {
     await renderSiteCatalogTab(el);
   }
 
+  else if (tab === 'billing_entities') {
+    await renderBillingEntitiesTab(el);
+  }
+
   else if (tab === 'cleanup') {
     await renderOrderCleanupTab(el);
   }
@@ -1933,6 +1938,57 @@ async function toggleSiteCatalog(dir) {
   if (res && !res.error) {
     showToast(res.enabled ? 'Site catalogue scope is on' : 'Site catalogue scope turned off', res.enabled ? 'success' : 'info');
     renderSiteCatalogTab(document.getElementById('settings-content'));
+  } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+// R5: the billing_entities flag + the Unmapped-DC queue (challans that can't be billed because
+// their site has no billing entity under separate billing). Entities themselves are managed per
+// client from Clients → a client's Sites → 🧾.
+async function renderBillingEntitiesTab(el) {
+  if (APP.user?.role !== 'super_admin') {
+    el.innerHTML = `<div class="alert alert-warning">Billing entities are restricted to super admins.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div></div>`;
+  const r = await api('/admin/billing-entities-flag').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div class="alert alert-warning">Could not read the flag${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const on = !!r.enabled;
+  const q = on ? await api('/billing/unmapped-dcs').catch(() => null) : { rows: [] };
+  const rows = ((q && q.rows) || []);
+  const queueHtml = !on
+    ? `<div class="u-muted" style="font-size:.82rem">Turn the flag on to see challans that need a billing entity.</div>`
+    : rows.length
+      ? `<div style="overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:.83rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:6px 8px">Challan</th><th style="padding:6px 8px">Client</th><th style="padding:6px 8px">Site</th><th style="padding:6px 8px">Status</th></tr></thead><tbody>${rows.map(d => `<tr><td style="padding:6px 8px"><b>${h(d.dc_number || d.dc_id)}</b></td><td style="padding:6px 8px">${h(d.client_name || d.client_legal || '')}</td><td style="padding:6px 8px">${h(d.site_name || '—')}${d.site_code ? ' (' + h(d.site_code) + ')' : ''}</td><td style="padding:6px 8px">${h(d.status || '')}</td></tr>`).join('')}</tbody></table></div>`
+      : `<div class="u-muted" style="font-size:.82rem">✓ No unmapped challans — every separate-billing site has a billing entity.</div>`;
+  el.innerHTML = `<div class="card">
+    <div class="card-header"><span>Billing Entities</span>${on ? `<span class="badge badge-success">On</span>` : `<span class="badge badge-warning">Off</span>`}</div>
+    <div class="card-body" style="display:grid;gap:16px;padding:20px">
+      <div style="font-size:.9rem;line-height:1.55">Billing-entity resolution is <b>${on ? 'enabled' : 'off'}</b>.</div>
+      <div style="display:grid;gap:8px;padding:14px;background:var(--bg);border-radius:10px;border:1px solid var(--border);font-size:.84rem;color:var(--text-muted)">
+        <div><b>On</b> — a challan's Bill-To is resolved from the client's billing entity (central = the default entity; separate = the site's mapped entity) and frozen at dispatch. Manage entities, the central/separate mode and per-site mapping from Clients → a client's Sites → 🧾.</div>
+        <div><b>Off</b> — Bill-To is the client's legal entity (current behaviour).</div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        ${on
+          ? `<button class="btn btn-secondary" style="color:var(--danger);border-color:#fca5a5" ${dataAct('toggleBillingEntities', 'off')}>Turn off</button>`
+          : `<button class="btn btn-primary" ${dataAct('toggleBillingEntities', 'on')}>Turn on</button>`}
+        <span style="font-size:.78rem;color:var(--text-muted)">Turning it on will ask for your password. Every change is audited.</span>
+      </div>
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="font-weight:700;font-size:.86rem;color:var(--navy)">Unmapped challans</span>${on ? `<span class="badge badge-muted" style="font-size:.66rem">${rows.length}</span>` : ''}<div style="flex:1;height:1px;background:var(--border);margin-left:4px"></div></div>
+        ${queueHtml}
+      </div>
+    </div>
+  </div>`;
+}
+
+async function toggleBillingEntities(dir) {
+  const enable = dir === 'on';
+  if (enable && !confirm('Enable billing-entity resolution? Challans will resolve Bill-To from the client\'s billing entity instead of its legal entity.')) return;
+  const res = await api('/admin/billing-entities-flag', { method: 'PUT', body: JSON.stringify({ enabled: enable }) }).catch(() => null);
+  if (res && !res.error) {
+    showToast(res.enabled ? 'Billing entities on' : 'Billing entities off', res.enabled ? 'success' : 'info');
+    renderBillingEntitiesTab(document.getElementById('settings-content'));
   } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
 }
 

@@ -260,6 +260,7 @@ async function clientLocations(id) {
       <button class="btn btn-secondary btn-sm" ${dataAct('siteUsers', l.id, (l.display_name||''))} title="Assign which users may order to / see this site">${Number(m.users||0)} 👤</button>
       ${_clSuper() ? `<button class="btn btn-secondary btn-sm" ${dataAct('sitePrices', l.id, (l.display_name||''))} title="Set site-specific prices for this site" style="margin-left:4px">₹</button>` : ''}
       ${_clSuper() ? `<button class="btn btn-secondary btn-sm" ${dataAct('siteCatalog', l.id, (l.display_name||''))} title="Choose which catalogue items this site can order" style="margin-left:4px">🗂</button>` : ''}
+      ${_clSuper() ? `<button class="btn btn-secondary btn-sm" ${dataAct('siteBilling', l.id, (l.display_name||''))} title="Billing entity & mode for this client / site" style="margin-left:4px">🧾</button>` : ''}
     </td>
     <td style="text-align:center"><input type="radio" name="cl-def" ${Number(l.is_default) === 1 ? 'checked' : ''} ${dataAct('clientLocDefault', id, l.id)}></td>
     <td><button class="btn btn-secondary btn-sm" ${dataAct('clientLocSave', id, l.id)}>Save</button></td>
@@ -443,6 +444,78 @@ async function siteCatalogSave(siteId, siteName) {
   const r = await api('/sites/' + siteId + '/catalog', { method: 'PUT', body: JSON.stringify({ excluded }) }).catch(() => null);
   if (r && !r.error) { showToast('Site catalogue saved'); closeModal(); }
   else showToast((r && r.error) || 'Save failed', 'error');
+}
+
+// R5: billing entities + mode for the client, and which entity bills THIS site. One modal,
+// opened from a site row, covers the client-level setup and the per-site mapping.
+async function siteBilling(siteId, siteName) {
+  const clientId = (APP._clLoc || {}).id;
+  if (!clientId) { showToast('Open a client first', 'error'); return; }
+  openModal('Billing — ' + h(siteName || ''), `<div class="loading-state"><div class="spinner"></div><p>Loading billing setup…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  const [be, loc] = await Promise.all([
+    api('/clients/' + clientId + '/billing-entities').catch(() => null),
+    api('/sites/' + siteId + '/catalog').catch(() => null), // reuse to confirm site + get its id/name
+  ]);
+  if (!be || be.error) { openModal('Billing', `<div class="u-muted">${h((be && be.error) || 'Could not load billing entities.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  APP._siteBilling = { siteId, siteName, clientId };
+  const mode = be.billing_mode || 'central';
+  const entities = be.entities || [];
+  // Which entity this site currently maps to (from client_locations) — read via the sites-overview cache if present, else blank.
+  const siteRow = ((APP._clLoc && APP._clLoc.locations) || []).find(l => l.id === siteId) || {};
+  const mappedId = siteRow.billing_entity_id || '';
+  const entOpts = `<option value="">— use default —</option>` + entities.map(e => `<option value="${h(e.id)}" ${mappedId === e.id ? 'selected' : ''}>${h(e.legal_name)}${Number(e.is_default) === 1 ? ' (default)' : ''}</option>`).join('');
+  const entList = entities.length ? entities.map(e => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)">
+      <div><b>${h(e.legal_name)}</b>${Number(e.is_default) === 1 ? ' <span class="badge badge-muted" style="font-size:.64rem">default</span>' : ''}<div style="font-size:.72rem;color:var(--text-muted)">${h(e.gstin || 'no GSTIN')}${e.zoho_contact_id ? ' · Zoho ' + h(e.zoho_contact_id) : ''}</div></div>
+    </div>`).join('') : `<div class="u-muted" style="padding:8px 0">No billing entities yet — add the client's billing company below.</div>`;
+  openModal('Billing — ' + h(siteName || ''),
+    `<div style="font-size:.8rem;color:var(--text-muted);margin-bottom:10px">A billing entity is the legal company that invoices. <b>Central</b> = one entity bills every site; <b>Separate</b> = each site bills its own. The challan's Bill-To is frozen from here at dispatch.</div>
+     <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+       <span style="font-weight:700;font-size:.82rem">Billing mode</span>
+       <div style="display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden">
+         <button class="btn btn-sm ${mode === 'central' ? 'btn-primary' : 'btn-secondary'}" ${dataAct('setBillingMode', clientId, 'central')} style="border:none;border-radius:0">Central</button>
+         <button class="btn btn-sm ${mode === 'separate' ? 'btn-primary' : 'btn-secondary'}" ${dataAct('setBillingMode', clientId, 'separate')} style="border:none;border-radius:0">Separate</button>
+       </div>
+     </div>
+     <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px">
+       <div style="font-weight:700;font-size:.82rem;margin-bottom:6px">Billing entities</div>
+       ${entList}
+       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:10px">
+         <input id="be-name" type="text" placeholder="Legal name" style="flex:1;min-width:160px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
+         <input id="be-gstin" type="text" placeholder="GSTIN" style="width:150px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
+         <input id="be-zoho" type="text" placeholder="Zoho contact id" style="width:150px;padding:7px 9px;border:1px solid var(--border);border-radius:6px">
+         <button class="btn btn-primary btn-sm" ${dataAct('addBillingEntity', clientId)}>Add</button>
+       </div>
+       <input id="be-addr" type="text" placeholder="Billing address (optional)" style="width:100%;padding:7px 9px;border:1px solid var(--border);border-radius:6px;margin-top:6px">
+     </div>
+     <div style="border:1px dashed var(--border);border-radius:8px;padding:10px 12px">
+       <div style="font-weight:700;font-size:.82rem;margin-bottom:6px">This site bills to ${mode === 'central' ? '<span class="u-muted">(central — always the default entity)</span>' : ''}</div>
+       <div style="display:flex;gap:8px;align-items:center">
+         <select id="be-site-map" ${mode === 'central' ? 'disabled' : ''} style="flex:1;padding:7px 9px;border:1px solid var(--border);border-radius:6px">${entOpts}</select>
+         <button class="btn btn-primary btn-sm" ${mode === 'central' ? 'disabled' : ''} ${dataAct('saveSiteBillingEntity', siteId)}>Map</button>
+       </div>
+     </div>`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+}
+async function setBillingMode(clientId, mode) {
+  const r = await api('/clients/' + clientId + '/billing-mode', { method: 'PUT', body: JSON.stringify({ mode }) }).catch(() => null);
+  if (r && !r.error) { showToast('Billing mode: ' + mode); const s = APP._siteBilling; if (s) siteBilling(s.siteId, s.siteName); }
+  else showToast((r && r.error) || 'Could not change mode', 'error');
+}
+async function addBillingEntity(clientId) {
+  const legal_name = (document.getElementById('be-name') || {}).value || '';
+  const gstin = (document.getElementById('be-gstin') || {}).value || '';
+  const zoho_contact_id = (document.getElementById('be-zoho') || {}).value || '';
+  const address = (document.getElementById('be-addr') || {}).value || '';
+  if (!legal_name.trim()) { showToast('Enter the legal name', 'error'); return; }
+  const r = await api('/clients/' + clientId + '/billing-entities', { method: 'POST', body: JSON.stringify({ legal_name, gstin, zoho_contact_id, address }) }).catch(() => null);
+  if (r && !r.error) { showToast('Billing entity added'); const s = APP._siteBilling; if (s) siteBilling(s.siteId, s.siteName); }
+  else showToast((r && r.error) || 'Could not add entity', 'error');
+}
+async function saveSiteBillingEntity(siteId) {
+  const billing_entity_id = (document.getElementById('be-site-map') || {}).value || '';
+  const r = await api('/sites/' + siteId + '/billing-entity', { method: 'PUT', body: JSON.stringify({ billing_entity_id }) }).catch(() => null);
+  if (r && !r.error) { showToast('Site billing entity mapped'); }
+  else showToast((r && r.error) || 'Could not map', 'error');
 }
 function clientRenameModal(id) {
   openModal('Rename client (legal name)', `
