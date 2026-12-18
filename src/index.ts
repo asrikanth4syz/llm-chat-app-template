@@ -8514,6 +8514,7 @@ export default {
       if (path.match(/^\/api\/clients\/[^/]+\/locations$/) && method==="GET")  return handleListClientLocations(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/sites-overview$/) && method==="GET")  return handleSitesOverview(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/orders-site-audit$/) && method==="GET")  return handleClientOrdersSiteAudit(request,env,path);
+      if (path.match(/^\/api\/clients\/[^/]+\/retag-orders$/) && method==="POST") return handleRetagOrders(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/order-locations$/) && method==="GET") return handleOrderLocations(request,env,path);
       // Budget & PO (per client-location)
       if (path.match(/^\/api\/locations\/[^/]+\/budget$/)         && method==="GET")  return handleGetLocationBudget(request,env,path);
@@ -15088,6 +15089,36 @@ async function handleClientOrdersSiteAudit(request: Request, env: Env, path: str
     current_sites: (current as { results: unknown[] }).results,
     sample: orders.slice(0, 100),
   });
+}
+
+// POST /api/clients/:id/retag-orders { from, to, reason? } — move this client's orders from one
+// tagging bucket to one of its current sites. `from` is "__untagged__" (location_id NULL/empty)
+// or a specific (old/deleted) location_id; `to` must be an active site OF THIS CLIENT. Only
+// re-tags within the client — it never changes an order's client. Internal admins; audited.
+async function handleRetagOrders(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env);
+  const id = path.split("/").slice(-2)[0]; // /api/clients/:id/retag-orders
+  const body = await request.json().catch(() => ({})) as { from?: string; to?: string; reason?: string };
+  const from = String(body.from || "").trim();
+  const to = String(body.to || "").trim();
+  if (!from || !to) return json({ error: "from and to are required", code: "E_VALIDATION" }, 400);
+  if (from === to) return json({ error: "from and to are the same site", code: "E_VALIDATION" }, 400);
+  const client = await env.DB.prepare("SELECT id FROM clients WHERE id=?").bind(id).first() as { id?: string } | null;
+  if (!client?.id) return json({ error: "Client not found" }, 404);
+  const dest = await env.DB.prepare("SELECT id FROM client_locations WHERE id=? AND client_id=? AND active=1").bind(to, id).first() as { id?: string } | null;
+  if (!dest?.id) return json({ error: "Destination site not found for this client (must be an active site).", code: "E_BAD_DEST" }, 400);
+  let where: string, binds: unknown[];
+  if (from === "__untagged__") { where = "client_id=? AND (location_id IS NULL OR location_id='')"; binds = [id]; }
+  else { where = "client_id=? AND location_id=?"; binds = [id, from]; }
+  const before = await env.DB.prepare(`SELECT COUNT(*) n FROM orders WHERE ${where}`).bind(...binds).first() as { n?: number } | null;
+  const n = before?.n || 0;
+  if (n === 0) return json({ ok: true, moved: 0, to });
+  await env.DB.prepare(`UPDATE orders SET location_id=?, updated_at=datetime('now') WHERE ${where}`).bind(to, ...binds).run();
+  await audit(env, user, "RETAG_ORDERS", "client", id, from, `${n} orders → site ${to}${body.reason ? " · " + String(body.reason).slice(0, 160) : ""}`);
+  return json({ ok: true, moved: n, to });
 }
 
 // GET/PUT /api/sites/:id/users — R3: the site→users assignment (the inverse of

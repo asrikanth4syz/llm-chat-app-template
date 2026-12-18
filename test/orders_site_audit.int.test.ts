@@ -64,3 +64,32 @@ describe("orders-site audit", () => {
     expect(res.status).toBe(403);
   });
 });
+
+describe("re-tag orders", () => {
+  it("moves untagged orders onto a chosen site of the same client", async () => {
+    const r = await (await post("/api/clients/cAUD/retag-orders", { from: "__untagged__", to: "sFW" }, superTok)).json() as any;
+    expect(r.moved).toBe(2); // oB, oC
+    const cnt = await db().prepare("SELECT COUNT(*) n FROM orders WHERE client_id='cAUD' AND location_id='sFW'").first() as any;
+    expect(cnt.n).toBe(3); // oA already + oB + oC
+    const untag = await db().prepare("SELECT COUNT(*) n FROM orders WHERE client_id='cAUD' AND (location_id IS NULL OR location_id='')").first() as any;
+    expect(untag.n).toBe(0);
+  });
+
+  it("moves an old/deleted-site bucket onto a current site", async () => {
+    const r = await (await post("/api/clients/cAUD/retag-orders", { from: "locOLD", to: "sMW" }, superTok)).json() as any;
+    expect(r.moved).toBe(1); // oD
+    const cnt = await db().prepare("SELECT COUNT(*) n FROM orders WHERE client_id='cAUD' AND location_id='sMW'").first() as any;
+    expect(cnt.n).toBe(1);
+  });
+
+  it("refuses a destination that isn't an active site of the client", async () => {
+    const res = await post("/api/clients/cAUD/retag-orders", { from: "__untagged__", to: "not-a-site" }, superTok);
+    expect(res.status).toBe(400);
+    expect((await res.json() as any).code).toBe("E_BAD_DEST");
+  });
+
+  it("is forbidden to a client role", async () => {
+    const res = await post("/api/clients/cAUD/retag-orders", { from: "__untagged__", to: "sFW" }, clientTok);
+    expect(res.status).toBe(403);
+  });
+});

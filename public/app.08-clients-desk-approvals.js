@@ -313,19 +313,37 @@ async function clientOrdersAudit(id) {
   openModal('Orders by site — audit', `<div class="loading-state"><div class="spinner"></div><p>Checking order tagging…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
   const r = await api('/clients/' + id + '/orders-site-audit').catch(() => null);
   if (!r || r.error) { openModal('Orders by site — audit', `<div class="u-muted">${h((r && r.error) || 'Could not load the audit.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  APP._ordAudit = { clientId: id, sites: r.current_sites || [] };
   const kindTag = (k) => ({ ok: '#0C8E6D', untagged: '#c23b3b', missing: '#c23b3b', other_client: '#b45309', inactive: '#b45309' }[k] || 'var(--text-muted)');
-  const roll = (r.rollup || []).map(b => `<tr>
-      <td style="padding:6px 8px"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${kindTag(b.kind)};margin-right:6px"></span>${h(b.label)}</td>
-      <td style="padding:6px 8px;text-align:right;font-weight:700">${Number(b.count).toLocaleString('en-IN')}</td>
-    </tr>`).join('') || `<tr><td colspan="2" style="padding:10px;text-align:center;color:var(--text-muted)">This client has no orders.</td></tr>`;
+  const siteOpts = (r.current_sites || []).map(s => `<option value="${h(s.id)}">${h(s.display_name)}${s.site_code ? ' (' + h(s.site_code) + ')' : ''}</option>`).join('');
+  const roll = (r.rollup || []).map((b, i) => {
+    const fromKey = b.location_id ? b.location_id : '__untagged__';
+    const retag = (b.kind !== 'ok' && b.kind !== 'other_client' && siteOpts)
+      ? `<div style="display:flex;gap:6px;align-items:center;margin-top:5px">
+           <select id="retag-sel-${i}" style="padding:4px 6px;border:1px solid var(--border);border-radius:6px;font-size:.78rem">${siteOpts}</select>
+           <button class="btn btn-primary btn-sm" style="font-size:.7rem;padding:3px 8px" ${dataAct('retagOrdersBucket', h(fromKey), 'retag-sel-' + i)}>Re-tag these →</button>
+         </div>` : '';
+    return `<tr>
+      <td style="padding:6px 8px"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${kindTag(b.kind)};margin-right:6px"></span>${h(b.label)}${retag}</td>
+      <td style="padding:6px 8px;text-align:right;font-weight:700;vertical-align:top">${Number(b.count).toLocaleString('en-IN')}</td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="2" style="padding:10px;text-align:center;color:var(--text-muted)">This client has no orders.</td></tr>`;
   const sites = (r.current_sites || []).map(s => `${h(s.display_name)}${s.site_code ? ' (' + h(s.site_code) + ')' : ''}`).join(' · ') || '—';
   const anyBad = (r.rollup || []).some(b => b.kind !== 'ok');
   openModal('Orders by site — audit · ' + h(r.client?.display_name || r.client?.name || ''),
-    `<div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">${r.order_count} order${r.order_count === 1 ? '' : 's'} for this client, grouped by the site each is tagged to (<code>orders.location_id</code>). A red/amber dot means the order won't appear under any current site tile.</div>
-     <div style="overflow:auto;max-height:300px;border:1px solid var(--border);border-radius:8px;margin-bottom:10px"><table style="width:100%;border-collapse:collapse;font-size:.84rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:6px 8px">Tagged site</th><th style="padding:6px 8px;text-align:right">Orders</th></tr></thead><tbody>${roll}</tbody></table></div>
+    `<div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">${r.order_count} order${r.order_count === 1 ? '' : 's'} for this client, grouped by the site each is tagged to (<code>orders.location_id</code>). A red/amber dot means the order won't appear under any current site tile. Pick a site and <b>Re-tag these →</b> to move a bucket's orders onto one of this client's sites.</div>
+     <div style="overflow:auto;max-height:340px;border:1px solid var(--border);border-radius:8px;margin-bottom:10px"><table style="width:100%;border-collapse:collapse;font-size:.84rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:6px 8px">Tagged site</th><th style="padding:6px 8px;text-align:right">Orders</th></tr></thead><tbody>${roll}</tbody></table></div>
      <div style="font-size:.76rem;color:var(--text-muted)"><b>Current active sites:</b> ${sites}</div>
-     ${anyBad ? `<div class="alert alert-warning" style="font-size:.8rem;margin-top:10px">Orders on a red/amber row aren't linked to a current site, so they show as 0 on the site tiles. I can re-tag them to the right site — tell me which bucket maps to which site.</div>` : `<div style="font-size:.8rem;color:var(--success-strong,#0C8E6D);margin-top:10px">✓ Every order is tagged to a current, active site of this client.</div>`}`,
+     ${anyBad ? `<div class="alert alert-warning" style="font-size:.8rem;margin-top:10px">Re-tagging only moves orders between <b>this client's</b> sites — it never changes which client an order belongs to. An “another client” bucket can't be re-tagged here.</div>` : `<div style="font-size:.8rem;color:var(--success-strong,#0C8E6D);margin-top:10px">✓ Every order is tagged to a current, active site of this client.</div>`}`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+}
+async function retagOrdersBucket(fromKey, selId) {
+  const a = APP._ordAudit; if (!a) return;
+  const to = (document.getElementById(selId) || {}).value || '';
+  if (!to) { showToast('Pick a destination site', 'error'); return; }
+  const r = await api('/clients/' + a.clientId + '/retag-orders', { method: 'POST', body: JSON.stringify({ from: fromKey, to }) }).catch(() => null);
+  if (r && r.ok) { showToast(`Re-tagged ${r.moved} order${r.moved === 1 ? '' : 's'}`); clientOrdersAudit(a.clientId); }
+  else showToast((r && r.error) || 'Re-tag failed', 'error');
 }
 async function clientLocSave(id, locId) {
   const display_name = (document.getElementById('cl-nm-' + locId) || {}).value || '';
