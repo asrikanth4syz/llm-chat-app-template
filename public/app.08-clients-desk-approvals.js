@@ -281,7 +281,7 @@ async function clientLocations(id) {
         <label style="font-size:.76rem;color:var(--text-muted)">Display name</label>
         <input type="text" id="cl-display" value="${h(d.display_name || '')}" placeholder="${h(d.name || '')}" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px">
         <button class="btn btn-secondary btn-sm" ${dataAct('clientSaveDisplay', id)}>Save</button>
-        ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-secondary btn-sm" ${dataAct('clientOrdersAudit', id)} title="See where this client's orders are tagged vs its sites">🔎 Orders audit</button><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id)}>✎ Rename (legal)</button>` : ''}
+        ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-secondary btn-sm" ${dataAct('clientOrdersAudit', id)} title="See where this client's orders are tagged vs its sites">🔎 Orders audit</button><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id, (d.name||''))}>✎ Rename client</button>` : ''}
       </div>
     </div>
     ${overviewStrip}
@@ -564,13 +564,13 @@ async function saveSiteBillingEntity(siteId) {
   if (r && !r.error) { showToast('Site billing entity mapped'); }
   else showToast((r && r.error) || 'Could not map', 'error');
 }
-function clientRenameModal(id) {
-  openModal('Rename client (legal name)', `
-    <div class="u-muted" style="font-size:.82rem;margin-bottom:10px">Adopt the Zoho legal name. The previous name is preserved and the change is audited. The display name stays as-is.</div>
-    <div class="form-group"><label>New legal name</label><input type="text" id="cl-rn-name" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px"></div>
+function clientRenameModal(id, current) {
+  openModal('Rename client', `
+    <div class="u-muted" style="font-size:.82rem;margin-bottom:10px">Changes the client's <b>short name</b> — the one shown in the client list and on order rows. The previous name is preserved as the legal name (if none is set yet), every member's org label is updated to match, and the change is audited. The display name stays as-is.</div>
+    <div class="form-group"><label>New client name (short name shown in lists)</label><input type="text" id="cl-rn-name" value="${h(current || '')}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px"></div>
     <div class="form-group"><label>Reason (required)</label>
       <select id="cl-rn-reason" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px">
-        <option>Legal name correction</option><option>Standardize to Zoho master</option><option>Merge duplicate records</option><option>Other</option></select></div>`,
+        <option>Short-name cleanup after consolidation</option><option>Legal name correction</option><option>Standardize to Zoho master</option><option>Merge duplicate records</option><option>Other</option></select></div>`,
     `<button class="btn btn-secondary" ${dataAct('clientLocations', id)}>← Back</button><button class="btn btn-primary" ${dataAct('clientRenameSubmit', id)}>Rename</button>`);
 }
 async function clientRenameSubmit(id) {
