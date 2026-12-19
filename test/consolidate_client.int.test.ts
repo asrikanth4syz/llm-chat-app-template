@@ -92,7 +92,7 @@ describe("consolidate — preview (dry run)", () => {
 describe("consolidate — execute + undo", () => {
   it("folds records into one client, re-points orders & sites, then undoes", async () => {
     await seed();
-    const ex = await (await execute({ survivor_id: "cPV", member_ids: ["cPV", "cFW", "cMW"], survivor_display: "ServiceNow", reason: "same GSTIN" }, superTok)).json() as any;
+    const ex = await (await execute({ survivor_id: "cPV", member_ids: ["cPV", "cFW", "cMW"], survivor_display: "ServiceNow", site_names: { sFW: "FW Tower", sMW: "MoveWorks HQ" }, reason: "same GSTIN" }, superTok)).json() as any;
     expect(ex.ok).toBe(true);
     expect(ex.orders_moved).toBeGreaterThan(0);
     // All 6 orders now under cPV, none untagged.
@@ -112,6 +112,9 @@ describe("consolidate — execute + undo", () => {
     expect(fwUser.client_id).toBe('cPV');
     const disp = await db().prepare("SELECT display_name FROM clients WHERE id='cPV'").first() as any;
     expect(disp.display_name).toBe('ServiceNow');
+    // Each site name assigned during consolidation.
+    const fwName = await db().prepare("SELECT display_name FROM client_locations WHERE id='sFW'").first() as any;
+    expect(fwName.display_name).toBe('FW Tower');
 
     // Undo restores the three records.
     const un = await (await post(`/api/admin/consolidate-client/undo/${ex.log_id}`, {}, superTok)).json() as any;

@@ -15293,7 +15293,8 @@ async function handleConsolidateExecute(request: Request, env: Env): Promise<Res
   if (!plan.ok) return json({ error: "The plan has blocking issues — resolve them first.", code: "E_PLAN_BLOCKED", warnings: plan.warnings }, 409);
 
   // Reversal snapshot: record exactly what we change, so undo can put it back.
-  const snap: { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null } } = { orders: [], sites: [], users: [], billing: [], retired: [] };
+  const snap: { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null }; renamed_sites: { id: string; display_name: string | null }[] } = { orders: [], sites: [], users: [], billing: [], retired: [], renamed_sites: [] };
+  const siteNames = (body as { site_names?: Record<string, string> }).site_names || {};
 
   for (const m of plan.members) {
     // 1. Resolve this member's untagged orders to its primary site.
@@ -15338,6 +15339,15 @@ async function handleConsolidateExecute(request: Request, env: Env): Promise<Res
     await env.DB.prepare("UPDATE client_locations SET is_default=0 WHERE client_id=?").bind(survivorId).run();
     await env.DB.prepare("UPDATE client_locations SET is_default=1 WHERE id=?").bind(survMember.primary_site_id).run();
   }
+  // 5. Assign each site's name (optional) — all kept sites now belong to the survivor.
+  for (const [sid, nm] of Object.entries(siteNames)) {
+    const name = String(nm || "").trim().slice(0, 120);
+    if (!name) continue;
+    const row = await env.DB.prepare("SELECT display_name FROM client_locations WHERE id=? AND client_id=? AND active=1").bind(sid, survivorId).first() as { display_name?: string } | null;
+    if (!row) continue;
+    snap.renamed_sites.push({ id: sid, display_name: row.display_name ?? null });
+    await env.DB.prepare("UPDATE client_locations SET display_name=? WHERE id=?").bind(name, sid).run();
+  }
   const logId = "conso" + uid().slice(0, 8);
   await env.DB.prepare("INSERT INTO consolidation_log (id,survivor_id,members,snapshot,reason,created_by) VALUES (?,?,?,?,?,?)")
     .bind(logId, survivorId, JSON.stringify(body.member_ids), JSON.stringify(snap), reason, user!.sub).run();
@@ -15357,7 +15367,7 @@ async function handleConsolidateUndo(request: Request, env: Env, path: string): 
   const log = await env.DB.prepare("SELECT id, survivor_id, snapshot, created_at, undone_at FROM consolidation_log WHERE id=?").bind(logId).first() as { id?: string; survivor_id?: string; snapshot?: string; created_at?: string; undone_at?: string } | null;
   if (!log?.id) return json({ error: "Consolidation not found" }, 404);
   if (log.undone_at) return json({ error: "Already undone.", code: "E_ALREADY_UNDONE" }, 409);
-  const snap = JSON.parse(log.snapshot || "{}") as { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null } };
+  const snap = JSON.parse(log.snapshot || "{}") as { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null }; renamed_sites?: { id: string; display_name: string | null }[] };
   // Block undo once a new order has been placed under the survivor after consolidation.
   const movedIds = new Set((snap.orders || []).map(o => o.id));
   const { results: newish } = await env.DB.prepare("SELECT id FROM orders WHERE client_id=? AND created_at > ?").bind(log.survivor_id, log.created_at).all() as { results: { id: string }[] };
@@ -15366,6 +15376,7 @@ async function handleConsolidateUndo(request: Request, env: Env, path: string): 
   for (const s of snap.sites || []) await env.DB.prepare("UPDATE client_locations SET client_id=?, is_default=?, active=1 WHERE id=?").bind(s.client_id, s.is_default, s.id).run();
   for (const u of snap.users || []) await env.DB.prepare("UPDATE users SET client_id=? WHERE id=?").bind(u.client_id, u.id).run();
   for (const b of snap.billing || []) await env.DB.prepare("UPDATE billing_entities SET client_id=? WHERE id=?").bind(b.client_id, b.id).run().catch(() => {});
+  for (const s of snap.renamed_sites || []) await env.DB.prepare("UPDATE client_locations SET display_name=? WHERE id=?").bind(s.display_name, s.id).run();
   for (const cid of snap.retired || []) await env.DB.prepare("UPDATE clients SET active=1 WHERE id=?").bind(cid).run();
   if (snap.renamed) await env.DB.prepare("UPDATE clients SET legal_name=?, display_name=? WHERE id=?").bind(snap.renamed.legal, snap.renamed.display, log.survivor_id).run();
   await env.DB.prepare("UPDATE consolidation_log SET undone_at=datetime('now') WHERE id=?").bind(logId).run();

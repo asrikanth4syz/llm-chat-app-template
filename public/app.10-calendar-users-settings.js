@@ -2054,11 +2054,11 @@ async function consolidatePreview() {
   APP._conso.plan = r;
   const survOpts = (r.members || []).map(m => `<option value="${h(m.id)}" ${m.is_survivor ? 'selected' : ''}>${h(m.name)}</option>`).join('');
   const siteRows = (r.members || []).map(m => `<tr>
-      <td style="padding:5px 7px">${h(m.name)}${m.is_survivor ? ' <span class="badge badge-muted" style="font-size:.62rem">survivor</span>' : ''}</td>
-      <td style="padding:5px 7px">→ ${h(m.primary_site_label)}${m.keep_sites.length > 1 ? ` <span style="color:var(--text-muted)">+${m.keep_sites.length - 1} more</span>` : ''}</td>
-      <td style="padding:5px 7px;text-align:right">${m.orders}</td>
-      <td style="padding:5px 7px;text-align:right">${m.untagged}</td>
-      <td style="padding:5px 7px;text-align:right;color:var(--text-muted)">${m.drop_sites.length}</td>
+      <td style="padding:5px 7px;vertical-align:top">${h(m.name)}${m.is_survivor ? ' <span class="badge badge-muted" style="font-size:.62rem">survivor</span>' : ''}</td>
+      <td style="padding:5px 7px">${(m.keep_sites || []).map(k => `<div style="display:flex;gap:5px;align-items:center;margin:2px 0"><span style="color:var(--text-muted)">→</span><span style="font-family:monospace;font-size:.7rem;color:var(--text-muted);min-width:58px">${h(k.code || '')}</span><input type="text" data-conso-site="${h(k.id)}" value="${h(k.name || '')}" title="Site name" style="padding:4px 6px;border:1px solid var(--border);border-radius:5px;font-size:.8rem;width:150px"></div>`).join('') || '<span class="u-muted">— no site —</span>'}</td>
+      <td style="padding:5px 7px;text-align:right;vertical-align:top">${m.orders}</td>
+      <td style="padding:5px 7px;text-align:right;vertical-align:top">${m.untagged}</td>
+      <td style="padding:5px 7px;text-align:right;color:var(--text-muted);vertical-align:top">${m.drop_sites.length}</td>
     </tr>`).join('');
   const t = r.totals || {};
   const warn = (r.warnings || []).length ? `<div class="alert alert-warning" style="font-size:.8rem;margin-top:10px">${(r.warnings || []).map(w => h(w)).join('<br>')}</div>` : '';
@@ -2085,7 +2085,9 @@ async function consolidateExecute() {
   const reason = (document.getElementById('conso-reason') || {}).value || '';
   if (!reason.trim()) { showToast('Enter a reason', 'error'); return; }
   if (!confirm('Execute the consolidation now? This re-points orders and retires the other records. It can be undone until a new order is placed under the surviving client.')) return;
-  const body = { survivor_id: c.survivor, member_ids: c.members, survivor_name: (document.getElementById('conso-legal') || {}).value || undefined, survivor_display: (document.getElementById('conso-disp') || {}).value || undefined, reason };
+  const site_names = {};
+  document.querySelectorAll('[data-conso-site]').forEach(i => { const v = (i.value || '').trim(); if (v) site_names[i.getAttribute('data-conso-site')] = v; });
+  const body = { survivor_id: c.survivor, member_ids: c.members, survivor_name: (document.getElementById('conso-legal') || {}).value || undefined, survivor_display: (document.getElementById('conso-disp') || {}).value || undefined, site_names, reason };
   const r = await api('/admin/consolidate-client/execute', { method: 'POST', body: JSON.stringify(body) }).catch(() => null);
   if (r && r.ok) {
     closeModal();
