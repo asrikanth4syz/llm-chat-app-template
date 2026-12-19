@@ -3762,10 +3762,16 @@ function openOrderDelivery(id, view) {
 function oqClientCell(o) {
   const disp = (o.client_display_name || '').trim();
   const legal = (o.client_name || '').trim();
+  // Show the order's site under the client — after a consolidation many orders share one
+  // client, so the site is the only thing that tells them apart. Prefer the code, else name.
+  const site = (o.site_code || '').trim() || (o.site_name || '').trim();
+  const siteLine = site
+    ? `<div class="u-muted" style="font-size:.72rem" title="${h((o.site_name || o.site_code || '').trim())}">📍 ${h(site)}</div>`
+    : '';
   if (disp && disp !== legal) {
-    return `<div style="font-weight:700;color:var(--navy)">${h(disp)}</div><div class="u-muted" style="font-size:.74rem">${h(legal)}</div>`;
+    return `<div style="font-weight:700;color:var(--navy)">${h(disp)}</div><div class="u-muted" style="font-size:.74rem">${h(legal)}</div>${siteLine}`;
   }
-  return h(legal || '—');
+  return `${h(legal || '—')}${siteLine}`;
 }
 
 async function renderOrderQueue(el) {
