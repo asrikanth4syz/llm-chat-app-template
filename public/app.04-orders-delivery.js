@@ -2428,7 +2428,7 @@ async function renderClientOrder(el) {
         <button class="btn btn-secondary btn-sm" ${dataAct('clientOrderTicket', o.id, 'issue')}>Report an issue</button>
         <button class="btn btn-secondary btn-sm" ${dataAct('clientOrderTicket', o.id, 'support')}>Contact support</button>
       </div>
-      <div class="co-meta">${h(o.order_type || 'Regular')} · Placed ${fmtDate(o.created_at)}${period ? ' · ' + period : ''}${o.client_name ? ' · ' + clientLabel(o.client_name, o.client_display_name) : ''}${o.delivery_location && o.delivery_location.display_name ? ' · 📍 ' + h(o.delivery_location.display_name) : ''}${ref ? ' · Ref ' + ref : ''}</div>
+      <div class="co-meta">${h(o.order_type || 'Regular')} · Placed ${fmtDate(o.created_at)}${period ? ' · ' + period : ''}${(o.client_display_name || o.client_name) ? ' · ' + h(String(o.client_display_name || o.client_name).trim()) : ''}${o.delivery_location && o.delivery_location.display_name ? ' · 📍 ' + h(o.delivery_location.display_name) : ''}${ref ? ' · Ref ' + ref : ''}</div>
     </section>
 
     ${amendReviewHtml}

@@ -145,7 +145,7 @@ describe("consolidate — execute + undo", () => {
     await d.prepare("INSERT OR REPLACE INTO clients (id,name,display_name,legal_name,gstin,active) VALUES ('kB','B','Acme','Acme','99ZZZ',1)").run();
     // Survivor kA: active "HQ" + an inactive stray also named "HQ" squatting the slot.
     await d.prepare("INSERT OR REPLACE INTO client_locations (id,client_id,display_name,site_code,is_default,active) VALUES ('kAhq','kA','HQ','A-HQ',1,1)").run();
-    await d.prepare("INSERT OR REPLACE INTO client_locations (id,client_id,display_name,site_code,is_default,active) VALUES ('kAdead','kA','Zombie','A-Z',0,1)").run();
+    await d.prepare("INSERT OR REPLACE INTO client_locations (id,client_id,display_name,site_code,is_default,active) VALUES ('kAdead','kA','Zombie','DUP',0,1)").run();
     // Member kB: a kept site ALSO named "HQ" (same as survivor's) → collides on re-parent.
     await d.prepare("INSERT OR REPLACE INTO client_locations (id,client_id,display_name,site_code,is_default,active) VALUES ('kBhq','kB','HQ','B-HQ',1,1)").run();
     await d.prepare("INSERT OR REPLACE INTO orders (id,client_id,status,location_id,created_by,created_at) VALUES ('oA1','kA','APPROVED','kAhq','u','2026-12-01')").run();
@@ -161,5 +161,10 @@ describe("consolidate — execute + undo", () => {
     expect(names.n).toBe(0);                          // no duplicate active names under the survivor
     const under = await d.prepare("SELECT COUNT(*) n FROM orders WHERE client_id='kA'").first() as any;
     expect(under.n).toBe(2);
+    // The dropped stray ('kAdead') is now an inactive site still holding code 'DUP'. A deactivated
+    // site's code must NOT block an active site from using it — the "Another site already uses the
+    // code …" error the user hit when saving a site post-consolidation. PATCH must succeed (200).
+    const pr = await SELF.fetch(`${BASE}/api/clients/kA/locations/kBhq`, { method: 'PATCH', headers: hdr(superTok), body: JSON.stringify({ site_code: 'DUP' }) });
+    expect(pr.status).toBe(200);
   });
 });

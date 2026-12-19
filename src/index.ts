@@ -14642,7 +14642,7 @@ export function deriveSiteCode(name: string | null | undefined): string | null {
 // skips the row being edited.
 async function uniqueSiteCode(env: Env, clientId: string, candidate: string | null, excludeLocId?: string): Promise<string | null> {
   if (!candidate) return null;
-  const sql = "SELECT UPPER(site_code) AS c FROM client_locations WHERE client_id=? AND site_code IS NOT NULL AND site_code<>''" + (excludeLocId ? " AND id<>?" : "");
+  const sql = "SELECT UPPER(site_code) AS c FROM client_locations WHERE client_id=? AND active=1 AND site_code IS NOT NULL AND site_code<>''" + (excludeLocId ? " AND id<>?" : "");
   const binds = excludeLocId ? [clientId, excludeLocId] : [clientId];
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
   const taken = new Set((results as Array<{ c: string }>).map(r => String(r.c)));
@@ -15854,7 +15854,7 @@ async function handleAddClientLocation(request: Request, env: Env, path: string)
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
   const display = String(body.display_name || "").trim();
   if (!display) return json({ error: "A display name is required." }, 400);
-  const dup = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND lower(display_name)=lower(?)").bind(id, display).first() as { id?: string } | null;
+  const dup = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND active=1 AND lower(display_name)=lower(?)").bind(id, display).first() as { id?: string } | null;
   if (dup?.id) return json({ error: "Another location of this client already uses that display name." }, 409);
   const existing = await env.DB.prepare("SELECT COUNT(*) AS n FROM client_locations WHERE client_id=?").bind(id).first() as { n?: number } | null;
   const isDefault = (body.is_default === true || Number(body.is_default) === 1 || (existing?.n || 0) === 0) ? 1 : 0;
@@ -15866,7 +15866,7 @@ async function handleAddClientLocation(request: Request, env: Env, path: string)
   const explicitCode = normalizeSiteCode(body.site_code as string);
   let siteCode: string | null;
   if (explicitCode) {
-    const dupCode = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND UPPER(site_code)=?").bind(id, explicitCode).first() as { id?: string } | null;
+    const dupCode = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND active=1 AND UPPER(site_code)=?").bind(id, explicitCode).first() as { id?: string } | null;
     if (dupCode?.id) return json({ error: `Another site of this client already uses the code ${explicitCode}.`, code: "E_SITE_CODE_DUP" }, 409);
     siteCode = explicitCode;
   } else {
@@ -15920,7 +15920,7 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   if (body.display_name !== undefined) {
     const d = String(body.display_name || "").trim();
     if (!d) return json({ error: "Display name cannot be blank." }, 400);
-    const dup = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND lower(display_name)=lower(?) AND id<>?").bind(id, d, locId).first() as { id?: string } | null;
+    const dup = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND active=1 AND lower(display_name)=lower(?) AND id<>?").bind(id, d, locId).first() as { id?: string } | null;
     if (dup?.id) return json({ error: "Another location of this client already uses that display name." }, 409);
     fields.push("display_name=?"); vals.push(d);
   }
@@ -15931,7 +15931,7 @@ async function handlePatchClientLocation(request: Request, env: Env, path: strin
   if (body.site_code !== undefined) {
     const nc = normalizeSiteCode(body.site_code as string);
     if (nc) {
-      const dupCode = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND UPPER(site_code)=? AND id<>?").bind(id, nc, locId).first() as { id?: string } | null;
+      const dupCode = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND active=1 AND UPPER(site_code)=? AND id<>?").bind(id, nc, locId).first() as { id?: string } | null;
       if (dupCode?.id) return json({ error: `Another site of this client already uses the code ${nc}.`, code: "E_SITE_CODE_DUP" }, 409);
     }
     fields.push("site_code=?"); vals.push(nc);
