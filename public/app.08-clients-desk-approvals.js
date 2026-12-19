@@ -275,7 +275,7 @@ async function clientLocations(id) {
     </div>` : '';
   const body = `
     <div style="background:var(--surface-2,#f5f8fb);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px">
-      <div style="font-weight:800;color:var(--navy)">${h(d.name || d.account_label || '')}</div>
+      <div style="font-weight:800;color:var(--navy)">${h(d.display_name || d.name || d.account_label || '')}${d.display_name && d.name && d.display_name !== d.name ? ` <span class="u-muted" style="font-weight:600;font-size:.78rem">· ${h(d.name)}</span>` : ''}</div>
       <div style="font-size:.78rem;color:var(--text-muted);margin-top:3px">Billing (shared): ${h(d.billing_address || '—')}${d.gstin ? ' · GSTIN ' + h(d.gstin) : ''}</div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
         <label style="font-size:.76rem;color:var(--text-muted)">Display name</label>
@@ -300,7 +300,7 @@ async function clientLocations(id) {
       </div>
       <div style="font-size:.72rem;color:var(--text-muted);margin-top:6px">A short code is auto-derived from the name if you leave it blank (e.g. “Manyata EGL” → MAN).</div>
     </div>`;
-  openModal('Sites — ' + h(d.name || ''), body, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  openModal('Sites — ' + h(d.display_name || d.name || ''), body, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
 }
 async function clientSaveDisplay(id) {
   const v = (document.getElementById('cl-display') || {}).value || '';
@@ -689,8 +689,8 @@ async function renderClients(el) {
         <div style="display:flex;align-items:center;gap:12px">
           <div style="width:40px;height:40px;border-radius:50%;background:var(--navy);color:#fff;display:flex;align-items:center;justify-content:center;font-size:.82rem;font-weight:700;flex-shrink:0">${initials}</div>
           <div>
-            <div style="font-weight:800;font-size:.95rem;color:var(--navy)">${h(c.name)}</div>
-            ${c.display_name && c.display_name !== c.name ? `<div style="font-size:.74rem;color:var(--text-muted);font-weight:600">${h(c.display_name)}</div>` : ''}
+            <div style="font-weight:800;font-size:.95rem;color:var(--navy)">${h(c.display_name || c.name)}</div>
+            ${c.display_name && c.display_name !== c.name ? `<div style="font-size:.74rem;color:var(--text-muted);font-weight:600">${h(c.name)}</div>` : ''}
             <div style="display:flex;align-items:center;gap:6px;margin-top:3px">
               ${c.zone?`<span style="font-size:.68rem;font-weight:600;background:#e6f1fb;color:var(--blue);border-radius:4px;padding:1px 6px">${c.zone}</span>`:''}
               <span style="font-size:.72rem;color:${hColor};font-weight:700">★ ${c.health_score||0}/100</span>
