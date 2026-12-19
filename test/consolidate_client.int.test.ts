@@ -58,6 +58,8 @@ beforeAll(async () => {
   await d.prepare("ALTER TABLE clients ADD COLUMN gstin TEXT").run().catch(() => {});
   await d.prepare("CREATE TABLE IF NOT EXISTS client_locations ( id TEXT PRIMARY KEY, client_id TEXT NOT NULL, display_name TEXT NOT NULL, site_code TEXT, is_default INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT (datetime('now')) )").run();
   await d.prepare("ALTER TABLE client_locations ADD COLUMN site_code TEXT").run().catch(() => {});
+  // The production UNIQUE index that the collision test (and the real bug) depends on.
+  await d.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_client_locations_disp ON client_locations (client_id, display_name)").run().catch(() => {});
   await d.prepare("CREATE TABLE IF NOT EXISTS billing_entities ( id TEXT PRIMARY KEY, client_id TEXT NOT NULL, legal_name TEXT NOT NULL, gstin TEXT, address TEXT, zoho_contact_id TEXT, is_default INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_by TEXT, created_at TEXT DEFAULT (datetime('now')) )").run();
   await d.prepare("CREATE TABLE IF NOT EXISTS consolidation_log ( id TEXT PRIMARY KEY, survivor_id TEXT NOT NULL, members TEXT, snapshot TEXT, reason TEXT, created_by TEXT, created_at TEXT DEFAULT (datetime('now')), undone_at TEXT )").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('uCO','co@sp.test','SEED:pw','super_admin','CO','SP','CO',1,NULL)").run();
@@ -127,5 +129,32 @@ describe("consolidate — execute + undo", () => {
     expect(sFWback.client_id).toBe('cFW');
     const fwUserBack = await db().prepare("SELECT client_id FROM users WHERE id='uFWc'").first() as any;
     expect(fwUserBack.client_id).toBe('cFW');
+  });
+
+  // Reproduces the "Consolidation failed" bug: the UNIQUE (client_id, display_name) index
+  // collides when a member's kept site is re-parented under a survivor that already has a site
+  // of the same name (and when an inactive stray squats that name). Must succeed, not 500.
+  it("re-parents colliding site names without a UNIQUE violation", async () => {
+    const d = db();
+    await d.prepare("INSERT OR REPLACE INTO clients (id,name,display_name,legal_name,gstin,active) VALUES ('kA','A','Acme','Acme','99ZZZ',1)").run();
+    await d.prepare("INSERT OR REPLACE INTO clients (id,name,display_name,legal_name,gstin,active) VALUES ('kB','B','Acme','Acme','99ZZZ',1)").run();
+    // Survivor kA: active "HQ" + an inactive stray also named "HQ" squatting the slot.
+    await d.prepare("INSERT OR REPLACE INTO client_locations (id,client_id,display_name,site_code,is_default,active) VALUES ('kAhq','kA','HQ','A-HQ',1,1)").run();
+    await d.prepare("INSERT OR REPLACE INTO client_locations (id,client_id,display_name,site_code,is_default,active) VALUES ('kAdead','kA','Zombie','A-Z',0,1)").run();
+    // Member kB: a kept site ALSO named "HQ" (same as survivor's) → collides on re-parent.
+    await d.prepare("INSERT OR REPLACE INTO client_locations (id,client_id,display_name,site_code,is_default,active) VALUES ('kBhq','kB','HQ','B-HQ',1,1)").run();
+    await d.prepare("INSERT OR REPLACE INTO orders (id,client_id,status,location_id,created_by,created_at) VALUES ('oA1','kA','APPROVED','kAhq','u','2026-12-01')").run();
+    await d.prepare("INSERT OR REPLACE INTO orders (id,client_id,status,location_id,created_by,created_at) VALUES ('oB1','kB','APPROVED','kBhq','u','2026-12-01')").run();
+
+    const ex = await (await execute({ survivor_id: "kA", member_ids: ["kA", "kB"], reason: "dedupe" }, superTok)).json() as any;
+    expect(ex.ok).toBe(true);
+    // kB's "HQ" site is now under kA with a de-duplicated name; both orders under kA.
+    const moved = await d.prepare("SELECT client_id, display_name FROM client_locations WHERE id='kBhq'").first() as any;
+    expect(moved.client_id).toBe('kA');
+    expect(moved.display_name).not.toBe('HQ');       // suffixed to avoid the clash
+    const names = await d.prepare("SELECT COUNT(*) n FROM (SELECT display_name FROM client_locations WHERE client_id='kA' AND active=1 GROUP BY lower(display_name) HAVING COUNT(*)>1)").first() as any;
+    expect(names.n).toBe(0);                          // no duplicate active names under the survivor
+    const under = await d.prepare("SELECT COUNT(*) n FROM orders WHERE client_id='kA'").first() as any;
+    expect(under.n).toBe(2);
   });
 });

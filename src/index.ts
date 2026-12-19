@@ -15293,28 +15293,55 @@ async function handleConsolidateExecute(request: Request, env: Env): Promise<Res
   if (!plan.ok) return json({ error: "The plan has blocking issues — resolve them first.", code: "E_PLAN_BLOCKED", warnings: plan.warnings }, 409);
 
   // Reversal snapshot: record exactly what we change, so undo can put it back.
-  const snap: { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null }; renamed_sites: { id: string; display_name: string | null }[] } = { orders: [], sites: [], users: [], billing: [], retired: [], renamed_sites: [] };
+  const snap: { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number; active: number; display_name: string | null }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null } } = { orders: [], sites: [], users: [], billing: [], retired: [] };
   const siteNames = (body as { site_names?: Record<string, string> }).site_names || {};
+  // A display name unique under `clientId` (the client_locations(client_id,display_name) index
+  // counts inactive rows too), excluding one id. Suffixes " (2)", " (3)", … on collision.
+  const uniqueSiteName = async (clientId: string, desired: string, excludeId: string): Promise<string> => {
+    const base = (String(desired || "").trim().slice(0, 110)) || "Site";
+    let name = base;
+    for (let i = 2; i <= 60; i++) {
+      const dup = await env.DB.prepare("SELECT id FROM client_locations WHERE client_id=? AND lower(display_name)=lower(?) AND id<>?").bind(clientId, name, excludeId).first();
+      if (!dup) return name;
+      name = `${base} (${i})`;
+    }
+    return `${base} ${excludeId.slice(0, 5)}`;
+  };
+  const snapSite = async (id: string) => {
+    const r = await env.DB.prepare("SELECT client_id,is_default,active,display_name FROM client_locations WHERE id=?").bind(id).first() as { client_id?: string; is_default?: number; active?: number; display_name?: string } | null;
+    if (r) snap.sites.push({ id, client_id: String(r.client_id), is_default: Number(r.is_default) || 0, active: r.active == null ? 1 : Number(r.active), display_name: r.display_name ?? null });
+  };
 
+  // Pass 1 — resolve each member's untagged orders to its primary site.
   for (const m of plan.members) {
-    // 1. Resolve this member's untagged orders to its primary site.
     if (m.untagged > 0 && m.primary_site_id) {
       const { results: unt } = await env.DB.prepare("SELECT id FROM orders WHERE client_id=? AND (location_id IS NULL OR location_id='')").bind(m.id).all() as { results: { id: string }[] };
       for (const o of unt) snap.orders.push({ id: o.id, client_id: m.id, location_id: null });
       await env.DB.prepare("UPDATE orders SET location_id=? WHERE client_id=? AND (location_id IS NULL OR location_id='')").bind(m.primary_site_id, m.id).run();
     }
-    // 2. Drop this member's stray (0-order) sites.
+  }
+  // Pass 2 — drop stray (0-order) sites: deactivate AND rename to a unique sentinel so their
+  // (client_id, display_name) slot can't block a kept site that moves under the survivor.
+  for (const m of plan.members) {
     for (const d of m.drop_sites) {
-      snap.sites.push({ id: d.id, client_id: m.id, is_default: 0 });
-      await env.DB.prepare("UPDATE client_locations SET active=0, is_default=0 WHERE id=?").bind(d.id).run();
+      await snapSite(d.id);
+      const sentinel = await uniqueSiteName(m.id, `(removed) ${d.name || d.id}`, d.id);
+      await env.DB.prepare("UPDATE client_locations SET active=0, is_default=0, display_name=? WHERE id=?").bind(sentinel, d.id).run();
     }
-    if (m.is_survivor) continue;
-    // 3. Non-survivor: re-parent kept sites, re-point orders/users/billing, retire the record.
+  }
+  // Pass 3 — re-parent kept sites under the survivor and set each site's name, made unique
+  // under the survivor (survivor's own sites included). Survivor first so it claims its names.
+  for (const m of [...plan.members].sort((a, b) => (a.is_survivor ? -1 : 0) - (b.is_survivor ? -1 : 0))) {
     for (const k of m.keep_sites) {
-      const row = await env.DB.prepare("SELECT is_default FROM client_locations WHERE id=?").bind(k.id).first() as { is_default?: number } | null;
-      snap.sites.push({ id: k.id, client_id: m.id, is_default: Number(row?.is_default) || 0 });
-      await env.DB.prepare("UPDATE client_locations SET client_id=?, is_default=0 WHERE id=?").bind(survivorId, k.id).run();
+      await snapSite(k.id);
+      const desired = (String(siteNames[k.id] || "").trim()) || k.name;
+      const finalName = await uniqueSiteName(survivorId, desired, k.id);
+      await env.DB.prepare("UPDATE client_locations SET client_id=?, is_default=0, display_name=? WHERE id=?").bind(survivorId, finalName, k.id).run();
     }
+  }
+  // Pass 4 — re-point orders/users/billing to the survivor and retire the non-survivor records.
+  for (const m of plan.members) {
+    if (m.is_survivor) continue;
     const { results: mo } = await env.DB.prepare("SELECT id, location_id FROM orders WHERE client_id=?").bind(m.id).all() as { results: { id: string; location_id: string | null }[] };
     for (const o of mo) snap.orders.push({ id: o.id, client_id: m.id, location_id: o.location_id });
     await env.DB.prepare("UPDATE orders SET client_id=? WHERE client_id=?").bind(survivorId, m.id).run();
@@ -15327,7 +15354,7 @@ async function handleConsolidateExecute(request: Request, env: Env): Promise<Res
     snap.retired.push(m.id);
     await env.DB.prepare("UPDATE clients SET active=0 WHERE id=?").bind(m.id).run();
   }
-  // 4. Rename the survivor (optional) and guarantee exactly one default site (its primary).
+  // Pass 5 — rename the survivor client (optional) and set its primary site as the one default.
   if (body.survivor_name || body.survivor_display) {
     const cur = await env.DB.prepare("SELECT legal_name, display_name FROM clients WHERE id=?").bind(survivorId).first() as { legal_name?: string; display_name?: string } | null;
     snap.renamed = { legal: cur?.legal_name ?? null, display: cur?.display_name ?? null };
@@ -15338,15 +15365,6 @@ async function handleConsolidateExecute(request: Request, env: Env): Promise<Res
   if (survMember?.primary_site_id) {
     await env.DB.prepare("UPDATE client_locations SET is_default=0 WHERE client_id=?").bind(survivorId).run();
     await env.DB.prepare("UPDATE client_locations SET is_default=1 WHERE id=?").bind(survMember.primary_site_id).run();
-  }
-  // 5. Assign each site's name (optional) — all kept sites now belong to the survivor.
-  for (const [sid, nm] of Object.entries(siteNames)) {
-    const name = String(nm || "").trim().slice(0, 120);
-    if (!name) continue;
-    const row = await env.DB.prepare("SELECT display_name FROM client_locations WHERE id=? AND client_id=? AND active=1").bind(sid, survivorId).first() as { display_name?: string } | null;
-    if (!row) continue;
-    snap.renamed_sites.push({ id: sid, display_name: row.display_name ?? null });
-    await env.DB.prepare("UPDATE client_locations SET display_name=? WHERE id=?").bind(name, sid).run();
   }
   const logId = "conso" + uid().slice(0, 8);
   await env.DB.prepare("INSERT INTO consolidation_log (id,survivor_id,members,snapshot,reason,created_by) VALUES (?,?,?,?,?,?)")
@@ -15367,16 +15385,15 @@ async function handleConsolidateUndo(request: Request, env: Env, path: string): 
   const log = await env.DB.prepare("SELECT id, survivor_id, snapshot, created_at, undone_at FROM consolidation_log WHERE id=?").bind(logId).first() as { id?: string; survivor_id?: string; snapshot?: string; created_at?: string; undone_at?: string } | null;
   if (!log?.id) return json({ error: "Consolidation not found" }, 404);
   if (log.undone_at) return json({ error: "Already undone.", code: "E_ALREADY_UNDONE" }, 409);
-  const snap = JSON.parse(log.snapshot || "{}") as { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null }; renamed_sites?: { id: string; display_name: string | null }[] };
+  const snap = JSON.parse(log.snapshot || "{}") as { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number; active?: number; display_name?: string | null }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null } };
   // Block undo once a new order has been placed under the survivor after consolidation.
   const movedIds = new Set((snap.orders || []).map(o => o.id));
   const { results: newish } = await env.DB.prepare("SELECT id FROM orders WHERE client_id=? AND created_at > ?").bind(log.survivor_id, log.created_at).all() as { results: { id: string }[] };
   if (newish.some(o => !movedIds.has(o.id))) return json({ error: "A new order has been placed under the consolidated client, so it can no longer be auto-undone.", code: "E_HAS_NEW_TXN" }, 409);
   for (const o of snap.orders || []) await env.DB.prepare("UPDATE orders SET client_id=?, location_id=? WHERE id=?").bind(o.client_id, o.location_id, o.id).run();
-  for (const s of snap.sites || []) await env.DB.prepare("UPDATE client_locations SET client_id=?, is_default=?, active=1 WHERE id=?").bind(s.client_id, s.is_default, s.id).run();
+  for (const s of snap.sites || []) await env.DB.prepare("UPDATE client_locations SET client_id=?, is_default=?, active=?, display_name=? WHERE id=?").bind(s.client_id, s.is_default, s.active == null ? 1 : s.active, s.display_name ?? null, s.id).run();
   for (const u of snap.users || []) await env.DB.prepare("UPDATE users SET client_id=? WHERE id=?").bind(u.client_id, u.id).run();
   for (const b of snap.billing || []) await env.DB.prepare("UPDATE billing_entities SET client_id=? WHERE id=?").bind(b.client_id, b.id).run().catch(() => {});
-  for (const s of snap.renamed_sites || []) await env.DB.prepare("UPDATE client_locations SET display_name=? WHERE id=?").bind(s.display_name, s.id).run();
   for (const cid of snap.retired || []) await env.DB.prepare("UPDATE clients SET active=1 WHERE id=?").bind(cid).run();
   if (snap.renamed) await env.DB.prepare("UPDATE clients SET legal_name=?, display_name=? WHERE id=?").bind(snap.renamed.legal, snap.renamed.display, log.survivor_id).run();
   await env.DB.prepare("UPDATE consolidation_log SET undone_at=datetime('now') WHERE id=?").bind(logId).run();
