@@ -8351,6 +8351,7 @@ export default {
       if (path==="/api/admin/client-admin-promotion-flag" && (method==="GET"||method==="PUT")) return handleClientAdminPromotionFlag(request,env);
       if (path==="/api/admin/site-catalog-flag" && (method==="GET"||method==="PUT")) return handleSiteCatalogFlag(request,env);
       if (path==="/api/admin/billing-entities-flag" && (method==="GET"||method==="PUT")) return handleBillingEntitiesFlag(request,env);
+      if (path==="/api/admin/tagging-review" && method==="GET") return handleTaggingReview(request,env);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);
@@ -15089,6 +15090,103 @@ async function handleClientOrdersSiteAudit(request: Request, env: Env, path: str
     rollup,
     current_sites: (current as { results: unknown[] }).results,
     sample: orders.slice(0, 100),
+  });
+}
+
+// GET /api/admin/tagging-review — READ-ONLY tenant-wide health report for the client→site→order
+// tagging. Per client: active sites, orders, untagged orders, orders pointing at a missing/
+// other-client/inactive site, sites with zero orders, and duplicate site codes. Plus clusters
+// of client records that look like ONE organisation (shared PAN/GSTIN, Zoho id, email domain,
+// or a common leading name token) — i.e. every ServiceNow-style fragmentation case. No writes.
+function _normNameToken(s: string): string {
+  return String(s || "").toLowerCase()
+    .replace(/\b(private|pvt|limited|ltd|llp|inc|corp|co|company|india|technologies|technology|solutions|services|software|global|enterprises|retail|foods|beverages)\b/g, " ")
+    .replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/)[0] || "";
+}
+async function handleTaggingReview(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env);
+  const { results: clients } = await env.DB.prepare(
+    "SELECT id, name, display_name, legal_name, gstin, zoho_contact_id, contact_email FROM clients WHERE COALESCE(active,1)=1 ORDER BY name LIMIT 3000"
+  ).all() as { results: Record<string, string>[] };
+  // One aggregate pass over orders: total / untagged / pointing at a non-current site.
+  const { results: ordAgg } = await env.DB.prepare(
+    `SELECT o.client_id AS cid, COUNT(*) AS total,
+            SUM(CASE WHEN o.location_id IS NULL OR o.location_id='' THEN 1 ELSE 0 END) AS untagged,
+            SUM(CASE WHEN o.location_id IS NOT NULL AND o.location_id<>''
+                      AND NOT EXISTS (SELECT 1 FROM client_locations cl WHERE cl.id=o.location_id AND cl.client_id=o.client_id AND cl.active=1)
+                     THEN 1 ELSE 0 END) AS bad
+       FROM orders o GROUP BY o.client_id`
+  ).all() as { results: Record<string, number | string>[] };
+  const ordBy: Record<string, { total: number; untagged: number; bad: number }> = {};
+  for (const r of ordAgg) ordBy[String(r.cid)] = { total: Number(r.total) || 0, untagged: Number(r.untagged) || 0, bad: Number(r.bad) || 0 };
+  // Active sites per client, and sites with zero orders tagged.
+  const { results: siteAgg } = await env.DB.prepare(
+    `SELECT cl.client_id AS cid, COUNT(*) AS sites,
+            SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM orders o WHERE o.location_id=cl.id) THEN 1 ELSE 0 END) AS zero_order_sites
+       FROM client_locations cl WHERE cl.active=1 GROUP BY cl.client_id`
+  ).all() as { results: Record<string, number | string>[] };
+  const siteBy: Record<string, { sites: number; zero: number }> = {};
+  for (const r of siteAgg) siteBy[String(r.cid)] = { sites: Number(r.sites) || 0, zero: Number(r.zero_order_sites) || 0 };
+  // Duplicate site codes within a client (active sites).
+  const { results: dupCodes } = await env.DB.prepare(
+    "SELECT client_id AS cid, COUNT(*) n FROM (SELECT client_id, site_code FROM client_locations WHERE active=1 AND site_code IS NOT NULL AND site_code<>'' GROUP BY client_id, UPPER(site_code) HAVING COUNT(*)>1) GROUP BY client_id"
+  ).all() as { results: Record<string, number | string>[] };
+  const dupBy: Record<string, number> = {};
+  for (const r of dupCodes) dupBy[String(r.cid)] = Number(r.n) || 0;
+
+  // Union-find to cluster client records that look like one organisation.
+  const parent: Record<string, string> = {};
+  const find = (x: string): string => { while (parent[x] && parent[x] !== x) { parent[x] = parent[parent[x]] || parent[x]; x = parent[x]; } return x; };
+  for (const c of clients) parent[c.id] = c.id;
+  const union = (a: string, b: string) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[ra] = rb; };
+  const sig: Record<string, string[]> = {}; // signal key → client ids
+  const addSig = (key: string, cid: string) => { (sig[key] = sig[key] || []).push(cid); };
+  for (const c of clients) {
+    const pan = c.gstin ? String(c.gstin).slice(2, 12).toUpperCase() : "";
+    if (pan && pan.length === 10) addSig("pan:" + pan, c.id);
+    if (c.zoho_contact_id) addSig("zoho:" + c.zoho_contact_id, c.id);
+    const dom = c.contact_email && c.contact_email.includes("@") ? c.contact_email.split("@")[1].toLowerCase() : "";
+    if (dom && !/(gmail|yahoo|hotmail|outlook|rediff)\./.test(dom)) addSig("domain:" + dom, c.id);
+    const tok = _normNameToken(c.display_name || c.legal_name || c.name || "");
+    if (tok && tok.length >= 3) addSig("name:" + tok, c.id);
+  }
+  for (const key of Object.keys(sig)) { const ids = [...new Set(sig[key])]; for (let i = 1; i < ids.length; i++) union(ids[0], ids[i]); }
+  const byName = Object.fromEntries(clients.map(c => [c.id, c]));
+  const clusters: Record<string, { members: string[]; signals: Set<string> }> = {};
+  for (const c of clients) { const root = find(c.id); (clusters[root] = clusters[root] || { members: [], signals: new Set() }).members.push(c.id); }
+  for (const key of Object.keys(sig)) { const ids = [...new Set(sig[key])]; if (ids.length > 1) { const root = find(ids[0]); if (clusters[root]) clusters[root].signals.add(key); } }
+
+  const fragments = Object.values(clusters).filter(cl => cl.members.length > 1).map(cl => ({
+    signals: [...cl.signals],
+    members: cl.members.map(id => {
+      const c = byName[id]; const o = ordBy[id] || { total: 0, untagged: 0, bad: 0 }; const s = siteBy[id] || { sites: 0, zero: 0 };
+      return { id, name: c.display_name || c.name, legal_name: c.legal_name, gstin: c.gstin, orders: o.total, sites: s.sites };
+    }),
+  })).sort((a, b) => b.members.length - a.members.length);
+
+  const rows = clients.map(c => {
+    const o = ordBy[c.id] || { total: 0, untagged: 0, bad: 0 }; const s = siteBy[c.id] || { sites: 0, zero: 0 };
+    return {
+      id: c.id, name: c.display_name || c.name, legal_name: c.legal_name, gstin: c.gstin,
+      sites: s.sites, orders: o.total, untagged: o.untagged, bad_site: o.bad, zero_order_sites: s.zero, dup_site_codes: dupBy[c.id] || 0,
+      issues: (o.untagged > 0 ? 1 : 0) + (o.bad > 0 ? 1 : 0) + (dupBy[c.id] ? 1 : 0),
+    };
+  }).sort((a, b) => (b.untagged + b.bad_site) - (a.untagged + a.bad_site) || b.orders - a.orders);
+
+  return json({
+    generated_at: new Date().toISOString(),
+    client_count: clients.length,
+    totals: {
+      clients: clients.length,
+      fragmented_groups: fragments.length,
+      clients_with_untagged: rows.filter(r => r.untagged > 0).length,
+      clients_with_bad_site: rows.filter(r => r.bad_site > 0).length,
+    },
+    fragments,
+    clients: rows,
   });
 }
 

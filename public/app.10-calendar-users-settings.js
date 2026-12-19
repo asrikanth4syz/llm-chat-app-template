@@ -936,6 +936,7 @@ const SETTINGS_NAV = [
   { id:'ca_promotion',  icon:'⬆', label:'Client Admin Promotion', desc:'Promote a Site Admin to Client Admin', superOnly:true },
   { id:'site_catalog',  icon:'🗂', label:'Site Catalogue Scope', desc:'Limit which items a site can order', superOnly:true },
   { id:'billing_entities', icon:'🧾', label:'Billing Entities', desc:'Central vs separate billing + unmapped-DC queue', superOnly:true },
+  { id:'tagging_review', icon:'🩺', label:'Data Health', desc:'Client / site / order tagging review across the ERP', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
 
@@ -1457,6 +1458,10 @@ async function settingsTab(tab, btn) {
 
   else if (tab === 'billing_entities') {
     await renderBillingEntitiesTab(el);
+  }
+
+  else if (tab === 'tagging_review') {
+    await renderTaggingReviewTab(el);
   }
 
   else if (tab === 'cleanup') {
@@ -1991,6 +1996,51 @@ async function toggleBillingEntities(dir) {
     renderBillingEntitiesTab(document.getElementById('settings-content'));
   } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
 }
+
+// Read-only tenant-wide tagging health: fragmented client records (one org split into several)
+// and per-client order/site tagging issues. Pairs with the per-client 🔎 Orders audit + re-tag.
+async function renderTaggingReviewTab(el) {
+  if (APP.user?.role !== 'super_admin') { el.innerHTML = `<div class="alert alert-warning">Data Health is restricted to super admins.</div>`; return; }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div><p>Scanning clients, sites & orders…</p></div>`;
+  const r = await api('/admin/tagging-review').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div class="alert alert-warning">Could not load the review${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const t = r.totals || {};
+  const tile = (label, val, bad) => `<div class="card" style="padding:14px 16px;border-top:3px solid ${bad ? 'var(--danger)' : 'var(--primary)'}"><div style="font-size:.66rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)">${label}</div><div style="font-size:1.7rem;font-weight:800;color:${bad && val ? 'var(--danger)' : 'var(--navy)'};line-height:1;margin-top:5px">${val}</div></div>`;
+  const fragHtml = (r.fragments || []).length ? (r.fragments || []).map(f => `
+    <div style="border:1px solid var(--danger);border-radius:10px;padding:12px 14px;margin-bottom:10px;background:var(--danger-bg,#fef2f2)">
+      <div style="font-weight:800;color:var(--danger);font-size:.84rem">${f.members.length} client records look like one organisation</div>
+      <div style="font-size:.72rem;color:var(--text-muted);margin:3px 0 8px">Linked by: ${h((f.signals || []).join(', ') || '—')}</div>
+      <table style="width:100%;border-collapse:collapse;font-size:.82rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.7rem"><th style="padding:4px 6px">Client record</th><th style="padding:4px 6px">GSTIN</th><th style="padding:4px 6px;text-align:right">Sites</th><th style="padding:4px 6px;text-align:right">Orders</th></tr></thead><tbody>
+        ${f.members.map(m => `<tr><td style="padding:4px 6px"><b>${h(m.name || '')}</b>${m.legal_name && m.legal_name !== m.name ? `<div style="font-size:.7rem;color:var(--text-muted)">${h(m.legal_name)}</div>` : ''}</td><td style="padding:4px 6px;font-family:monospace;font-size:.76rem">${h(m.gstin || '—')}</td><td style="padding:4px 6px;text-align:right">${m.sites}</td><td style="padding:4px 6px;text-align:right;font-weight:700">${m.orders}</td></tr>`).join('')}
+      </tbody></table>
+    </div>`).join('') : `<div style="font-size:.82rem;color:var(--success-strong,#0C8E6D)">✓ No fragmented client records detected.</div>`;
+  const issueRows = (r.clients || []).filter(c => c.untagged > 0 || c.bad_site > 0 || c.dup_site_codes > 0);
+  const clientTable = (rows) => `<div style="overflow:auto;max-height:360px;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:.82rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.7rem;position:sticky;top:0;background:var(--surface)"><th style="padding:6px 8px">Client</th><th style="padding:6px 8px;text-align:right">Sites</th><th style="padding:6px 8px;text-align:right">Orders</th><th style="padding:6px 8px;text-align:right">Untagged</th><th style="padding:6px 8px;text-align:right">Bad site</th><th style="padding:6px 8px;text-align:right">0-order sites</th><th style="padding:6px 8px;text-align:right">Dup codes</th></tr></thead><tbody>
+    ${rows.length ? rows.map(c => `<tr>
+      <td style="padding:6px 8px"><b>${h(c.name || '')}</b></td>
+      <td style="padding:6px 8px;text-align:right">${c.sites}</td>
+      <td style="padding:6px 8px;text-align:right">${c.orders}</td>
+      <td style="padding:6px 8px;text-align:right;${c.untagged ? 'color:var(--danger);font-weight:700' : 'color:var(--text-muted)'}">${c.untagged}</td>
+      <td style="padding:6px 8px;text-align:right;${c.bad_site ? 'color:var(--danger);font-weight:700' : 'color:var(--text-muted)'}">${c.bad_site}</td>
+      <td style="padding:6px 8px;text-align:right;${c.zero_order_sites ? 'color:#b45309' : 'color:var(--text-muted)'}">${c.zero_order_sites}</td>
+      <td style="padding:6px 8px;text-align:right;${c.dup_site_codes ? 'color:#b45309;font-weight:700' : 'color:var(--text-muted)'}">${c.dup_site_codes}</td>
+    </tr>`).join('') : `<tr><td colspan="7" style="padding:10px;text-align:center;color:var(--text-muted)">None.</td></tr>`}
+  </tbody></table></div>`;
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+      <div><div style="font-size:1.1rem;font-weight:800;color:var(--navy)">Data Health — tagging review</div><div style="font-size:.76rem;color:var(--text-muted)">${r.client_count} clients scanned · fix per client via Clients → Sites → 🔎 Orders audit</div></div>
+      <button class="btn btn-secondary btn-sm" ${dataAct('refreshTaggingReview')}>↻ Rescan</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px">
+      ${tile('Clients', t.clients || 0, false)}${tile('Fragmented groups', t.fragmented_groups || 0, true)}${tile('With untagged orders', t.clients_with_untagged || 0, true)}${tile('With bad-site orders', t.clients_with_bad_site || 0, true)}
+    </div>
+    <div style="font-weight:700;font-size:.9rem;color:var(--navy);margin-bottom:8px">Possible duplicate client records</div>
+    ${fragHtml}
+    <div style="font-weight:700;font-size:.9rem;color:var(--navy);margin:18px 0 8px">Clients with tagging issues <span class="badge badge-muted" style="font-size:.66rem">${issueRows.length}</span></div>
+    ${clientTable(issueRows)}
+    <div style="font-size:.72rem;color:var(--text-muted);margin-top:8px">“Untagged” = orders with no site. “Bad site” = orders pointing at a deleted / inactive / other-client site. Both show as 0 on the site tiles until re-tagged.</div>`;
+}
+function refreshTaggingReview() { renderTaggingReviewTab(document.getElementById('settings-content')); }
 
 // ── Document Branding (super-admin) — letterhead on PDFs & CSV exports ─────
 async function renderBrandingTab(el) {
