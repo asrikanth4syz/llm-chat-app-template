@@ -4955,6 +4955,10 @@ async function fixCategoryNames(env: Env): Promise<void> {
     "bill_to_entity_id TEXT"]) {
     try { await env.DB.prepare(`ALTER TABLE delivery_challans ADD COLUMN ${col}`).run(); } catch { /* exists */ }
   }
+  // Client consolidation (same-GSTIN fragmented records → one client, many sites): a reversal
+  // log holding the before-state so an executed consolidation can be undone until the first new
+  // order lands under the survivor.
+  try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS consolidation_log ( id TEXT PRIMARY KEY, survivor_id TEXT NOT NULL, members TEXT, snapshot TEXT, reason TEXT, created_by TEXT, created_at TEXT DEFAULT (datetime('now')), undone_at TEXT )").run(); } catch { /* exists */ }
   // R5 Billing Entity: per-client billing entities, a site→entity mapping, and the client's
   // billing mode (central = one entity bills every site; separate = each site bills its own).
   try { await env.DB.prepare("CREATE TABLE IF NOT EXISTS billing_entities ( id TEXT PRIMARY KEY, client_id TEXT NOT NULL, legal_name TEXT NOT NULL, gstin TEXT, address TEXT, zoho_contact_id TEXT, is_default INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_by TEXT, created_at TEXT DEFAULT (datetime('now')) )").run(); } catch { /* exists */ }
@@ -8352,6 +8356,9 @@ export default {
       if (path==="/api/admin/site-catalog-flag" && (method==="GET"||method==="PUT")) return handleSiteCatalogFlag(request,env);
       if (path==="/api/admin/billing-entities-flag" && (method==="GET"||method==="PUT")) return handleBillingEntitiesFlag(request,env);
       if (path==="/api/admin/tagging-review" && method==="GET") return handleTaggingReview(request,env);
+      if (path==="/api/admin/consolidate-client/preview" && method==="POST") return handleConsolidatePreview(request,env);
+      if (path==="/api/admin/consolidate-client/execute" && method==="POST") return handleConsolidateExecute(request,env);
+      if (path.match(/^\/api\/admin\/consolidate-client\/undo\/[^/]+$/) && method==="POST") return handleConsolidateUndo(request,env,path);
       if (path==="/api/admin/test-email"       && method==="POST") return handleTestEmail(request,env);
       if (path==="/api/admin/audit-verify"     && method==="GET")  return handleAuditVerify(request,env);
       if (path==="/api/admin/grouping/candidates" && method==="GET")  return handleGroupingCandidates(request,env,url);
@@ -15188,6 +15195,182 @@ async function handleTaggingReview(request: Request, env: Env): Promise<Response
     fragments,
     clients: rows,
   });
+}
+
+// ── Client consolidation (fragmented same-entity records → one client, many sites) ──────────
+// Build the plan: fold each member client's own site into the survivor, re-point its orders by
+// client_id (site_id is preserved, so approver/users/prices/catalogue/billing stay with the
+// site and each site keeps being managed independently). Read-only — used by preview & execute.
+type ConsoMember = {
+  id: string; name: string; is_survivor: boolean; gstin: string;
+  orders: number; untagged: number; users: number; billing_entities: number;
+  primary_site_id: string | null; primary_site_label: string;
+  keep_sites: { id: string; code: string; name: string; orders: number }[];
+  drop_sites: { id: string; code: string; name: string }[];
+};
+async function buildConsolidationPlan(env: Env, survivorId: string, memberIds: string[]): Promise<{ ok: boolean; warnings: string[]; survivor: Record<string, unknown> | null; members: ConsoMember[]; totals: Record<string, number> }> {
+  const warnings: string[] = [];
+  const ids = [...new Set(memberIds.map(s => String(s || "").trim()).filter(Boolean))];
+  const survivor = await env.DB.prepare("SELECT id, name, display_name, legal_name, gstin FROM clients WHERE id=?").bind(survivorId).first() as Record<string, string> | null;
+  const members: ConsoMember[] = [];
+  const keptCodes: Record<string, string> = {}; // code → member id (collision detection)
+  let totOrders = 0, totUntagged = 0, totUsers = 0, totBE = 0;
+  const gstins = new Set<string>();
+  for (const cid of ids) {
+    const c = await env.DB.prepare("SELECT id, name, display_name, legal_name, gstin FROM clients WHERE id=?").bind(cid).first() as Record<string, string> | null;
+    if (!c) { warnings.push(`Client ${cid} not found — skipped.`); continue; }
+    if (c.gstin) gstins.add(String(c.gstin).toUpperCase());
+    const och = await env.DB.prepare("SELECT COUNT(*) total, SUM(CASE WHEN location_id IS NULL OR location_id='' THEN 1 ELSE 0 END) untagged FROM orders WHERE client_id=?").bind(cid).first() as { total?: number; untagged?: number } | null;
+    const orders = Number(och?.total) || 0, untagged = Number(och?.untagged) || 0;
+    const users = (await env.DB.prepare("SELECT COUNT(*) n FROM users WHERE client_id=? AND active=1").bind(cid).first() as { n?: number } | null)?.n || 0;
+    const be = (await env.DB.prepare("SELECT COUNT(*) n FROM billing_entities WHERE client_id=? AND active=1").bind(cid).first() as { n?: number } | null)?.n || 0;
+    const { results: sites } = await env.DB.prepare("SELECT id, site_code, display_name, is_default FROM client_locations WHERE client_id=? AND active=1").bind(cid).all() as { results: Record<string, unknown>[] };
+    // orders tagged per site for this member
+    const perSite: Record<string, number> = {};
+    const { results: ps } = await env.DB.prepare("SELECT location_id, COUNT(*) n FROM orders WHERE client_id=? AND location_id IS NOT NULL AND location_id<>'' GROUP BY location_id").bind(cid).all() as { results: Record<string, unknown>[] };
+    for (const r of ps) perSite[String(r.location_id)] = Number(r.n) || 0;
+    // primary = default site, else the one with most orders, else first
+    let primary = sites.find(s => Number(s.is_default) === 1) || null;
+    if (!primary && sites.length) primary = sites.slice().sort((a, b) => (perSite[String(b.id)] || 0) - (perSite[String(a.id)] || 0))[0];
+    const keep: ConsoMember["keep_sites"] = [], drop: ConsoMember["drop_sites"] = [];
+    for (const s of sites) {
+      const sid = String(s.id), n = perSite[sid] || 0, code = String(s.site_code || ""), name = String(s.display_name || "");
+      if (primary && sid === String(primary.id)) { keep.push({ id: sid, code, name, orders: n }); }
+      else if (n > 0) { keep.push({ id: sid, code, name, orders: n }); warnings.push(`${c.display_name || c.name}: extra site "${name}" has ${n} orders — it will be kept as its own site (not dropped).`); }
+      else { drop.push({ id: sid, code, name }); }
+    }
+    for (const k of keep) { if (k.code) { if (keptCodes[k.code] && keptCodes[k.code] !== cid) warnings.push(`Duplicate site code ${k.code} across records — resolve before consolidating.`); keptCodes[k.code] = cid; } }
+    members.push({
+      id: cid, name: c.display_name || c.name, is_survivor: cid === survivorId, gstin: c.gstin || "",
+      orders, untagged, users, billing_entities: be,
+      primary_site_id: primary ? String(primary.id) : null,
+      primary_site_label: primary ? `${primary.display_name}${primary.site_code ? " (" + primary.site_code + ")" : ""}` : "— none —",
+      keep_sites: keep, drop_sites: drop,
+    });
+    totOrders += orders; totUntagged += untagged; totUsers += users; totBE += be;
+    if (!primary) warnings.push(`${c.display_name || c.name} has no active site — it needs one before its orders can be folded in.`);
+  }
+  if (gstins.size > 1) warnings.push(`Records have different GSTINs (${[...gstins].join(", ")}) — confirm they're really one legal entity.`);
+  if (!survivor) warnings.push("Survivor client not found.");
+  if (!ids.includes(survivorId)) warnings.push("Survivor must be one of the selected records.");
+  const ok = !!survivor && ids.includes(survivorId) && ids.length >= 2 && members.every(m => m.primary_site_id) &&
+    !warnings.some(w => w.includes("Duplicate site code") || w.includes("different GSTINs"));
+  return {
+    ok, warnings, survivor,
+    members,
+    totals: { records: members.length, orders: totOrders, untagged: totUntagged, users: totUsers, billing_entities: totBE, sites_after: members.reduce((s, m) => s + m.keep_sites.length, 0), retired: members.filter(m => !m.is_survivor).length },
+  };
+}
+
+// POST /api/admin/consolidate-client/preview { survivor_id, member_ids } — READ-ONLY dry run.
+async function handleConsolidatePreview(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  await ensureFeatureTables(env);
+  const body = await request.json().catch(() => ({})) as { survivor_id?: string; member_ids?: string[] };
+  if (!body.survivor_id || !Array.isArray(body.member_ids) || body.member_ids.length < 2) return json({ error: "survivor_id and >=2 member_ids required", code: "E_VALIDATION" }, 400);
+  const plan = await buildConsolidationPlan(env, String(body.survivor_id), body.member_ids.map(String));
+  return json({ dry_run: true, ...plan });
+}
+
+// POST /api/admin/consolidate-client/execute { survivor_id, member_ids, survivor_name?,
+// survivor_display?, reason } — fold the members into the survivor. Super admin + step-up +
+// reason; audited; writes a reversal snapshot for undo. Re-parents sites and re-points orders
+// by client_id (site_id preserved → each site stays independently managed).
+async function handleConsolidateExecute(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may consolidate clients." }, 403);
+  const su = await requireStepUp(env, user!); if (su) return su;
+  await ensureFeatureTables(env);
+  const body = await request.json().catch(() => ({})) as { survivor_id?: string; member_ids?: string[]; survivor_name?: string; survivor_display?: string; reason?: string };
+  const reason = String(body.reason || "").trim().slice(0, 300);
+  if (!reason) return json({ error: "A written reason is required", code: "REASON_REQUIRED" }, 400);
+  if (!body.survivor_id || !Array.isArray(body.member_ids) || body.member_ids.length < 2) return json({ error: "survivor_id and >=2 member_ids required", code: "E_VALIDATION" }, 400);
+  const survivorId = String(body.survivor_id);
+  const plan = await buildConsolidationPlan(env, survivorId, body.member_ids.map(String));
+  if (!plan.ok) return json({ error: "The plan has blocking issues — resolve them first.", code: "E_PLAN_BLOCKED", warnings: plan.warnings }, 409);
+
+  // Reversal snapshot: record exactly what we change, so undo can put it back.
+  const snap: { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null } } = { orders: [], sites: [], users: [], billing: [], retired: [] };
+
+  for (const m of plan.members) {
+    // 1. Resolve this member's untagged orders to its primary site.
+    if (m.untagged > 0 && m.primary_site_id) {
+      const { results: unt } = await env.DB.prepare("SELECT id FROM orders WHERE client_id=? AND (location_id IS NULL OR location_id='')").bind(m.id).all() as { results: { id: string }[] };
+      for (const o of unt) snap.orders.push({ id: o.id, client_id: m.id, location_id: null });
+      await env.DB.prepare("UPDATE orders SET location_id=? WHERE client_id=? AND (location_id IS NULL OR location_id='')").bind(m.primary_site_id, m.id).run();
+    }
+    // 2. Drop this member's stray (0-order) sites.
+    for (const d of m.drop_sites) {
+      snap.sites.push({ id: d.id, client_id: m.id, is_default: 0 });
+      await env.DB.prepare("UPDATE client_locations SET active=0, is_default=0 WHERE id=?").bind(d.id).run();
+    }
+    if (m.is_survivor) continue;
+    // 3. Non-survivor: re-parent kept sites, re-point orders/users/billing, retire the record.
+    for (const k of m.keep_sites) {
+      const row = await env.DB.prepare("SELECT is_default FROM client_locations WHERE id=?").bind(k.id).first() as { is_default?: number } | null;
+      snap.sites.push({ id: k.id, client_id: m.id, is_default: Number(row?.is_default) || 0 });
+      await env.DB.prepare("UPDATE client_locations SET client_id=?, is_default=0 WHERE id=?").bind(survivorId, k.id).run();
+    }
+    const { results: mo } = await env.DB.prepare("SELECT id, location_id FROM orders WHERE client_id=?").bind(m.id).all() as { results: { id: string; location_id: string | null }[] };
+    for (const o of mo) snap.orders.push({ id: o.id, client_id: m.id, location_id: o.location_id });
+    await env.DB.prepare("UPDATE orders SET client_id=? WHERE client_id=?").bind(survivorId, m.id).run();
+    const { results: mu } = await env.DB.prepare("SELECT id FROM users WHERE client_id=?").bind(m.id).all() as { results: { id: string }[] };
+    for (const u of mu) snap.users.push({ id: u.id, client_id: m.id });
+    await env.DB.prepare("UPDATE users SET client_id=? WHERE client_id=?").bind(survivorId, m.id).run();
+    const { results: mb } = await env.DB.prepare("SELECT id FROM billing_entities WHERE client_id=?").bind(m.id).all().catch(() => ({ results: [] })) as { results: { id: string }[] };
+    for (const b of mb) snap.billing.push({ id: b.id, client_id: m.id });
+    await env.DB.prepare("UPDATE billing_entities SET client_id=? WHERE client_id=?").bind(survivorId, m.id).run().catch(() => {});
+    snap.retired.push(m.id);
+    await env.DB.prepare("UPDATE clients SET active=0 WHERE id=?").bind(m.id).run();
+  }
+  // 4. Rename the survivor (optional) and guarantee exactly one default site (its primary).
+  if (body.survivor_name || body.survivor_display) {
+    const cur = await env.DB.prepare("SELECT legal_name, display_name FROM clients WHERE id=?").bind(survivorId).first() as { legal_name?: string; display_name?: string } | null;
+    snap.renamed = { legal: cur?.legal_name ?? null, display: cur?.display_name ?? null };
+    if (body.survivor_name) await env.DB.prepare("UPDATE clients SET legal_name=?, name=? WHERE id=?").bind(String(body.survivor_name).slice(0, 160), String(body.survivor_name).slice(0, 160), survivorId).run();
+    if (body.survivor_display) await env.DB.prepare("UPDATE clients SET display_name=? WHERE id=?").bind(String(body.survivor_display).slice(0, 120), survivorId).run();
+  }
+  const survMember = plan.members.find(m => m.is_survivor);
+  if (survMember?.primary_site_id) {
+    await env.DB.prepare("UPDATE client_locations SET is_default=0 WHERE client_id=?").bind(survivorId).run();
+    await env.DB.prepare("UPDATE client_locations SET is_default=1 WHERE id=?").bind(survMember.primary_site_id).run();
+  }
+  const logId = "conso" + uid().slice(0, 8);
+  await env.DB.prepare("INSERT INTO consolidation_log (id,survivor_id,members,snapshot,reason,created_by) VALUES (?,?,?,?,?,?)")
+    .bind(logId, survivorId, JSON.stringify(body.member_ids), JSON.stringify(snap), reason, user!.sub).run();
+  await audit(env, user, "CONSOLIDATE_CLIENT", "client", survivorId, JSON.stringify(body.member_ids), `${snap.orders.length} orders, ${snap.sites.length} sites, retired ${snap.retired.length} · ${reason}`);
+  return json({ ok: true, log_id: logId, survivor_id: survivorId, orders_moved: snap.orders.length, sites_reparented: snap.sites.length, retired: snap.retired });
+}
+
+// POST /api/admin/consolidate-client/undo/:logId — reverse a consolidation, allowed until the
+// first NEW order is placed under the survivor after it ran. Super admin + step-up + audited.
+async function handleConsolidateUndo(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Only a super admin may undo a consolidation." }, 403);
+  const su = await requireStepUp(env, user!); if (su) return su;
+  await ensureFeatureTables(env);
+  const logId = path.split("/").pop()!;
+  const log = await env.DB.prepare("SELECT id, survivor_id, snapshot, created_at, undone_at FROM consolidation_log WHERE id=?").bind(logId).first() as { id?: string; survivor_id?: string; snapshot?: string; created_at?: string; undone_at?: string } | null;
+  if (!log?.id) return json({ error: "Consolidation not found" }, 404);
+  if (log.undone_at) return json({ error: "Already undone.", code: "E_ALREADY_UNDONE" }, 409);
+  const snap = JSON.parse(log.snapshot || "{}") as { orders: { id: string; client_id: string; location_id: string | null }[]; sites: { id: string; client_id: string; is_default: number }[]; users: { id: string; client_id: string }[]; billing: { id: string; client_id: string }[]; retired: string[]; renamed?: { legal: string | null; display: string | null } };
+  // Block undo once a new order has been placed under the survivor after consolidation.
+  const movedIds = new Set((snap.orders || []).map(o => o.id));
+  const { results: newish } = await env.DB.prepare("SELECT id FROM orders WHERE client_id=? AND created_at > ?").bind(log.survivor_id, log.created_at).all() as { results: { id: string }[] };
+  if (newish.some(o => !movedIds.has(o.id))) return json({ error: "A new order has been placed under the consolidated client, so it can no longer be auto-undone.", code: "E_HAS_NEW_TXN" }, 409);
+  for (const o of snap.orders || []) await env.DB.prepare("UPDATE orders SET client_id=?, location_id=? WHERE id=?").bind(o.client_id, o.location_id, o.id).run();
+  for (const s of snap.sites || []) await env.DB.prepare("UPDATE client_locations SET client_id=?, is_default=?, active=1 WHERE id=?").bind(s.client_id, s.is_default, s.id).run();
+  for (const u of snap.users || []) await env.DB.prepare("UPDATE users SET client_id=? WHERE id=?").bind(u.client_id, u.id).run();
+  for (const b of snap.billing || []) await env.DB.prepare("UPDATE billing_entities SET client_id=? WHERE id=?").bind(b.client_id, b.id).run().catch(() => {});
+  for (const cid of snap.retired || []) await env.DB.prepare("UPDATE clients SET active=1 WHERE id=?").bind(cid).run();
+  if (snap.renamed) await env.DB.prepare("UPDATE clients SET legal_name=?, display_name=? WHERE id=?").bind(snap.renamed.legal, snap.renamed.display, log.survivor_id).run();
+  await env.DB.prepare("UPDATE consolidation_log SET undone_at=datetime('now') WHERE id=?").bind(logId).run();
+  await audit(env, user, "CONSOLIDATE_UNDO", "client", String(log.survivor_id), logId, "reversed");
+  return json({ ok: true, undone: true });
 }
 
 // POST /api/clients/:id/retag-orders { from, to, reason? } — move this client's orders from one

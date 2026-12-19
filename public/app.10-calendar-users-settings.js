@@ -2013,6 +2013,7 @@ async function renderTaggingReviewTab(el) {
       <table style="width:100%;border-collapse:collapse;font-size:.82rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.7rem"><th style="padding:4px 6px">Client record</th><th style="padding:4px 6px">GSTIN</th><th style="padding:4px 6px;text-align:right">Sites</th><th style="padding:4px 6px;text-align:right">Orders</th></tr></thead><tbody>
         ${f.members.map(m => `<tr><td style="padding:4px 6px"><b>${h(m.name || '')}</b>${m.legal_name && m.legal_name !== m.name ? `<div style="font-size:.7rem;color:var(--text-muted)">${h(m.legal_name)}</div>` : ''}</td><td style="padding:4px 6px;font-family:monospace;font-size:.76rem">${h(m.gstin || '—')}</td><td style="padding:4px 6px;text-align:right">${m.sites}</td><td style="padding:4px 6px;text-align:right;font-weight:700">${m.orders}</td></tr>`).join('')}
       </tbody></table>
+      <div style="margin-top:8px"><button class="btn btn-primary btn-sm" ${dataAct('consolidateStart', f.members.map(m => m.id))}>Review &amp; consolidate →</button></div>
     </div>`).join('') : `<div style="font-size:.82rem;color:var(--success-strong,#0C8E6D)">✓ No fragmented client records detected.</div>`;
   const issueRows = (r.clients || []).filter(c => c.untagged > 0 || c.bad_site > 0 || c.dup_site_codes > 0);
   const clientTable = (rows) => `<div style="overflow:auto;max-height:360px;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:.82rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.7rem;position:sticky;top:0;background:var(--surface)"><th style="padding:6px 8px">Client</th><th style="padding:6px 8px;text-align:right">Sites</th><th style="padding:6px 8px;text-align:right">Orders</th><th style="padding:6px 8px;text-align:right">Untagged</th><th style="padding:6px 8px;text-align:right">Bad site</th><th style="padding:6px 8px;text-align:right">0-order sites</th><th style="padding:6px 8px;text-align:right">Dup codes</th></tr></thead><tbody>
@@ -2041,6 +2042,57 @@ async function renderTaggingReviewTab(el) {
     <div style="font-size:.72rem;color:var(--text-muted);margin-top:8px">“Untagged” = orders with no site. “Bad site” = orders pointing at a deleted / inactive / other-client site. Both show as 0 on the site tiles until re-tagged.</div>`;
 }
 function refreshTaggingReview() { renderTaggingReviewTab(document.getElementById('settings-content')); }
+
+// ── Client consolidation (fragmented same-entity records → one client, many sites) ──────────
+function consolidateStart(memberIds) { APP._conso = { members: memberIds, survivor: memberIds[0] }; consolidatePreview(); }
+function consolidateSetSurvivor(id) { if (APP._conso) { APP._conso.survivor = id; consolidatePreview(); } }
+async function consolidatePreview() {
+  const c = APP._conso; if (!c) return;
+  openModal('Consolidate — dry run', `<div class="loading-state"><div class="spinner"></div><p>Building plan…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  const r = await api('/admin/consolidate-client/preview', { method: 'POST', body: JSON.stringify({ survivor_id: c.survivor, member_ids: c.members }) }).catch(() => null);
+  if (!r || r.error) { openModal('Consolidate', `<div class="u-muted">${h((r && r.error) || 'Could not build the plan.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  APP._conso.plan = r;
+  const survOpts = (r.members || []).map(m => `<option value="${h(m.id)}" ${m.is_survivor ? 'selected' : ''}>${h(m.name)}</option>`).join('');
+  const siteRows = (r.members || []).map(m => `<tr>
+      <td style="padding:5px 7px">${h(m.name)}${m.is_survivor ? ' <span class="badge badge-muted" style="font-size:.62rem">survivor</span>' : ''}</td>
+      <td style="padding:5px 7px">→ ${h(m.primary_site_label)}${m.keep_sites.length > 1 ? ` <span style="color:var(--text-muted)">+${m.keep_sites.length - 1} more</span>` : ''}</td>
+      <td style="padding:5px 7px;text-align:right">${m.orders}</td>
+      <td style="padding:5px 7px;text-align:right">${m.untagged}</td>
+      <td style="padding:5px 7px;text-align:right;color:var(--text-muted)">${m.drop_sites.length}</td>
+    </tr>`).join('');
+  const t = r.totals || {};
+  const warn = (r.warnings || []).length ? `<div class="alert alert-warning" style="font-size:.8rem;margin-top:10px">${(r.warnings || []).map(w => h(w)).join('<br>')}</div>` : '';
+  const sv = (r.members || []).find(m => m.is_survivor) || {};
+  openModal('Consolidate — dry run',
+    `<div style="background:var(--amber-bg,#fef3c7);border:1px solid var(--amber,#b45309);color:var(--amber,#b45309);border-radius:8px;padding:9px 12px;font-size:.82rem;margin-bottom:12px"><b>Dry run.</b> Nothing changes until you press Execute.</div>
+     <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
+       <span style="font-weight:700;font-size:.82rem">Survivor (kept) record</span>
+       <select ${dataChangeVal('consolidateSetSurvivor')} style="padding:6px 8px;border:1px solid var(--border);border-radius:6px">${survOpts}</select>
+     </div>
+     <div style="overflow:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:10px"><table style="width:100%;border-collapse:collapse;font-size:.82rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.68rem"><th style="padding:5px 7px">Record</th><th style="padding:5px 7px">Becomes site</th><th style="padding:5px 7px;text-align:right">Orders</th><th style="padding:5px 7px;text-align:right">Untagged→site</th><th style="padding:5px 7px;text-align:right">Stray dropped</th></tr></thead><tbody>${siteRows}</tbody></table></div>
+     <div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">Result: <b>${t.orders || 0}</b> orders under one client · <b>${t.sites_after || 0}</b> sites · <b>${t.untagged || 0}</b> untagged resolved · <b>${t.retired || 0}</b> records retired. Each site stays managed independently.</div>
+     <div style="display:grid;gap:8px;margin-bottom:6px">
+       <label style="font-size:.78rem;font-weight:600">Surviving client — legal name<input id="conso-legal" type="text" value="${h(sv.legal_name || sv.name || '')}" style="width:100%;padding:7px 9px;border:1px solid var(--border);border-radius:6px;margin-top:3px"></label>
+       <label style="font-size:.78rem;font-weight:600">Display name<input id="conso-disp" type="text" value="${h(sv.display_name || sv.name || '')}" style="width:100%;padding:7px 9px;border:1px solid var(--border);border-radius:6px;margin-top:3px"></label>
+       <label style="font-size:.78rem;font-weight:600">Reason (required)<textarea id="conso-reason" rows="2" style="width:100%;padding:7px 9px;border:1px solid var(--border);border-radius:6px;margin-top:3px" placeholder="e.g. same GSTIN — ServiceNow is one entity with 3 sites"></textarea></label>
+     </div>
+     ${warn}`,
+    `<button class="btn btn-secondary" ${dataAct('closeModal')}>Cancel</button>
+     ${r.ok ? `<button class="btn btn-primary" ${dataAct('consolidateExecute')}>Execute consolidation</button>` : `<span style="font-size:.78rem;color:var(--danger)">Resolve the warnings above to enable Execute.</span>`}`);
+}
+async function consolidateExecute() {
+  const c = APP._conso; if (!c || !c.plan) return;
+  const reason = (document.getElementById('conso-reason') || {}).value || '';
+  if (!reason.trim()) { showToast('Enter a reason', 'error'); return; }
+  if (!confirm('Execute the consolidation now? This re-points orders and retires the other records. It can be undone until a new order is placed under the surviving client.')) return;
+  const body = { survivor_id: c.survivor, member_ids: c.members, survivor_name: (document.getElementById('conso-legal') || {}).value || undefined, survivor_display: (document.getElementById('conso-disp') || {}).value || undefined, reason };
+  const r = await api('/admin/consolidate-client/execute', { method: 'POST', body: JSON.stringify(body) }).catch(() => null);
+  if (r && r.ok) {
+    closeModal();
+    showToast(`Consolidated — ${r.orders_moved} orders moved, ${r.retired.length} records retired`, 'success');
+    renderTaggingReviewTab(document.getElementById('settings-content'));
+  } else showToast((r && r.error) || (r && r.warnings && r.warnings[0]) || 'Consolidation failed', 'error');
+}
 
 // ── Document Branding (super-admin) — letterhead on PDFs & CSV exports ─────
 async function renderBrandingTab(el) {
