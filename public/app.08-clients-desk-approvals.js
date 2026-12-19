@@ -356,13 +356,15 @@ async function siteAccessReview(id) {
       <td style="padding:6px 8px">${seesBadge(u.sees)}</td>
       <td style="padding:6px 8px;font-size:.78rem;color:var(--text-muted)">${(u.assigned_site_labels || []).map(h).join(', ') || (u.restricted ? '<span style="color:#c23b3b">— none assigned —</span>' : '—')}</td>
     </tr>`).join('') || `<tr><td colspan="4" style="padding:10px;text-align:center;color:var(--text-muted)">This client has no active users.</td></tr>`;
+  const scopedList = (r.scoped_roles || []).map(roleLabel).join(', ') || 'none';
+  const scopableList = (r.scopable_roles || []).map(roleLabel).join(', ');
   const flagLine = r.r2_enabled
-    ? `<span style="color:var(--success-strong,#0C8E6D);font-weight:600">Multi-Site R2 is ON</span> — Site-Admins / Client-Users are limited to their assigned sites.`
-    : `<span style="color:#b45309;font-weight:600">Multi-Site R2 is OFF</span> — every user currently sees all of this client's orders, whatever their site assignment.`;
+    ? `<span style="color:var(--success-strong,#0C8E6D);font-weight:600">Site scoping is ON</span> — these roles are limited to their assigned site(s): <b>${h(scopedList)}</b>.`
+    : `<span style="color:#b45309;font-weight:600">Site scoping is OFF</span> — every user currently sees all of this client's orders, whatever their site assignment.`;
   openModal('Site access review · ' + h(r.client?.display_name || r.client?.name || ''),
-    `<div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">${flagLine} Client-Admins and Client-Approvers always see every site by design; only <b>Site Admin</b> and <b>Client User</b> roles can be scoped to a site.</div>
+    `<div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">${flagLine} Client Admins and internal roles always see every site. Roles that can be scoped: <b>${h(scopableList)}</b> — choose which, and turn scoping on, in <b>Settings → Site Visibility</b>.</div>
      <div style="overflow:auto;max-height:360px;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:.84rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:6px 8px">User</th><th style="padding:6px 8px">Role</th><th style="padding:6px 8px">Sees</th><th style="padding:6px 8px">Assigned sites</th></tr></thead><tbody>${rows}</tbody></table></div>
-     <div style="font-size:.76rem;color:var(--text-muted);margin-top:10px">To scope a user to one site: make their role <b>Site Admin</b> or <b>Client User</b>, assign the site via the 👤 button on the site's row, then enable Multi-Site R2. A restricted user with no assignment sees nothing, so assign first.</div>`,
+     <div style="font-size:.76rem;color:var(--text-muted);margin-top:10px">To scope a user to one site: (1) set their role to a scopable one, (2) assign the site via the 👤 button on the site's row, (3) in <b>Settings → Site Visibility</b> tick their role and turn scoping on. A scoped user with no assignment sees nothing, so assign first.</div>`,
     `<button class="btn btn-secondary" ${dataAct('clientLocations', id)}>← Back to sites</button><button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
 }
 async function retagOrdersBucket(fromKey, selId) {
