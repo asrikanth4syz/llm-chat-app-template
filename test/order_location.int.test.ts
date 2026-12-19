@@ -72,6 +72,8 @@ describe("order-locations endpoint (P2c)", () => {
     expect(r.locations[0].id).toBe("locEGL");       // default ordered first
     expect(r.locations[0].is_default).toBe(1);
     expect(r.locations[0].site_code).toBe("EGL");   // R1 item #5: code shown in the order picker
+    expect(r).toHaveProperty("client_name");         // order UI shows "<client> · <site>" for all clients
+    expect(r).toHaveProperty("client_display_name");
   });
   it("a client user may read their own client's locations", async () => {
     const res = await get("/api/clients/cM/order-locations", cliTok);

@@ -20,13 +20,24 @@ async function renderPlaceOrder(el) {
 
   const last3 = (recentOrders||[]).slice(0,3);
 
+  // Order context banner (all clients): who the order is for and — for a single-site client —
+  // which site. A multi-site client chooses the site at checkout, so we say so here.
+  const isClientRole = ['client_admin','client_user','client_approver','site_admin'].includes(APP.user?.role);
+  let ctxLine = 'Browse the catalogue and add items to your cart';
+  if (isClientRole && APP.user?.client_id) {
+    const locs = await loadOrderLocations(APP.user.client_id);
+    const client = orderClientLabel(APP.user.client_id);
+    const site = locs.length === 1 ? orderSiteLabel(locs[0]) : '';
+    ctxLine = `🏢 ${h(client)}` + (site ? ` · 📍 ${h(site)}` : (locs.length > 1 ? ' · 📍 choose delivery site at checkout' : ''));
+  }
+
   el.innerHTML = `
   <!-- STEP 1: BROWSE CATALOGUE -->
   <div id="order-step-catalogue">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
       <div>
         <div style="font-size:1.2rem;font-weight:800;color:var(--navy)">Place Order</div>
-        <div style="font-size:.82rem;color:var(--text-muted);margin-top:2px">Browse the catalogue and add items to your cart</div>
+        <div style="font-size:.82rem;color:var(--text-muted);margin-top:2px">${ctxLine}</div>
       </div>
       <div style="display:flex;gap:8px">
         <button class="btn btn-gold btn-sm" ${dataAct('showAdhocOrderModal')}>⚡ Quick / Ad-hoc Request</button>
@@ -1186,11 +1197,25 @@ function setOrderType(type, btn) {
 async function loadOrderLocations(clientId) {
   if (!clientId || clientId === '__self__') return [];
   APP._orderLocCache = APP._orderLocCache || {};
+  APP._orderLocMeta = APP._orderLocMeta || {};
   if (APP._orderLocCache[clientId]) return APP._orderLocCache[clientId];
   const r = await api(`/clients/${clientId}/order-locations`).catch(() => null);
   const locs = (r && r.locations) || [];
   APP._orderLocCache[clientId] = locs;
+  // Stash the client's label so the order UI can show "<client> · <site>" for any client.
+  APP._orderLocMeta[clientId] = { name: (r && r.client_name) || '', display_name: (r && r.client_display_name) || '' };
   return locs;
+}
+// The display label + site-label helpers used by the order-context banners (all clients).
+function orderClientLabel(clientId) {
+  const m = (APP._orderLocMeta || {})[clientId] || {};
+  return (m.display_name || '').trim() || (m.name || '').trim() || (APP.user && APP.user.org) || 'your account';
+}
+function orderSiteLabel(loc) {
+  if (!loc) return '';
+  const nm = (loc.display_name || '').trim();
+  const code = (loc.site_code || '').trim();
+  return nm ? (code ? `${nm} (${code})` : nm) : (code || '');
 }
 // Render a "Deliver to" picker — only when the client has more than one location
 // (a single-location client resolves server-side, so no choice is needed).
@@ -1261,7 +1286,16 @@ function poRecompute() {
   if (w.length) { wEl.innerHTML = `<div style="background:var(--warning-bg,#fdefd4);color:#7a4a00;border-radius:8px;padding:9px 11px;font-size:.8rem;margin:0 0 10px"><b>Warns (won’t block):</b><ul style="margin:4px 0 0;padding-left:18px">${w.map(x => '<li>' + h(x) + '</li>').join('')}</ul></div>`; if (ovf) ovf.style.display = ''; }
   else { wEl.innerHTML = ''; if (ovf) { ovf.style.display = 'none'; const s = document.getElementById('po-ov'); if (s) s.value = ''; } }
 }
-function onOrderLocationChange(el) { loadPoCtx(el.value, 'po-wrap'); }
+function onOrderLocationChange(el) {
+  // Keep the "Delivering to" banner in step with the picker.
+  const lab = document.getElementById('order-site-label');
+  if (lab) {
+    const locs = (APP._orderLocCache || {})[APP.user && APP.user.client_id] || [];
+    const loc = locs.find(l => String(l.id) === String(el.value));
+    if (loc) lab.textContent = orderSiteLabel(loc);
+  }
+  loadPoCtx(el.value, 'po-wrap');
+}
 function onAdhocLocationChange(el) { loadPoCtx(el.value, 'po-wrap', { adhoc: true }); }
 // Collect the chosen PO + override for an order submit; returns {ok, po_id, override} or
 // {ok:false} after showing the blocking-reason toast (mandatory PO / missing override).
@@ -1289,13 +1323,22 @@ async function submitOrder() {
   if (isClientRole) {
     // Client users order for their own account — no client dropdown, but a
     // multi-location account still chooses the ship-to location.
-    const clientName = APP.user.org || 'your account';
     const locs = await loadOrderLocations(APP.user.client_id);
+    const clientName = orderClientLabel(APP.user.client_id);
     const picker = orderLocationPickerHTML(locs, 'order-location', 'onOrderLocationChange');
+    const effLoc = locs.find(l => String(l.id) === effectiveOrderLoc(locs)) || locs.find(l => l.is_default) || locs[0] || null;
+    const siteLabel = orderSiteLabel(effLoc);
+    // A clear "delivering to" line that is always shown (even for single-site clients, which
+    // have no picker). It updates live when a multi-site client changes the picker.
+    const siteBlock = siteLabel
+      ? `<div style="font-size:.8rem;color:var(--text-muted);margin-top:8px">📍 Delivering to</div>
+         <div id="order-site-label" style="font-weight:700;font-size:.95rem">${h(siteLabel)}</div>`
+      : '';
     openModal('Confirm Order',
       `<div style="margin-bottom:16px;padding:12px;background:var(--bg);border-radius:8px;border:1px solid var(--border)">
         <div style="font-size:.8rem;color:var(--text-muted);margin-bottom:2px">Ordering for</div>
-        <div style="font-weight:700;font-size:1rem">${h(clientName)}</div>
+        <div style="font-weight:700;font-size:1rem">🏢 ${h(clientName)}</div>
+        ${siteBlock}
       </div>
       ${picker}
       <div id="po-wrap"></div>

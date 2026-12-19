@@ -15825,7 +15825,12 @@ async function handleOrderLocations(request: Request, env: Env, path: string): P
     const scope = await userSiteIds(env, user!);
     if (scope !== null) locs = locs.filter(l => scope.includes(String(l.id)));
   }
-  return json({ client_id: id, locations: locs });
+  return json({
+    client_id: id,
+    client_name: client.name || null,
+    client_display_name: client.display_name || null,
+    locations: locs,
+  });
 }
 
 // GET /api/client-locations — every active location across active clients, each with
