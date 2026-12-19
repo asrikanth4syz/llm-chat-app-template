@@ -8521,6 +8521,7 @@ export default {
       if (path.match(/^\/api\/clients\/[^/]+\/catalog$/) && method==="GET")    return handleGetClientCatalog(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/locations$/) && method==="GET")  return handleListClientLocations(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/sites-overview$/) && method==="GET")  return handleSitesOverview(request,env,path);
+      if (path.match(/^\/api\/clients\/[^/]+\/site-access-review$/) && method==="GET")  return handleSiteAccessReview(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/orders-site-audit$/) && method==="GET")  return handleClientOrdersSiteAudit(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/retag-orders$/) && method==="POST") return handleRetagOrders(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/order-locations$/) && method==="GET") return handleOrderLocations(request,env,path);
@@ -15054,6 +15055,50 @@ async function handleSitesOverview(request: Request, env: Env, path: string): Pr
     client: { id: client.id, name: client.name, display_name: client.display_name, legal_name: client.legal_name },
     sites,
     totals: { sites: sites.length, open_orders: totOpen, awaiting_approval: totAwait, spend_mtd: totSpend },
+  });
+}
+
+// GET /api/clients/:id/site-access-review — READ-ONLY. For each active user of the client:
+// their role, whether the role is site-restricted, the sites they're assigned, and what they
+// can actually SEE today given the tenant-wide Multi-Site R2 flag. Lets an admin decide whether
+// to isolate order visibility per site before flipping anything. Internal admins only; no writes.
+async function handleSiteAccessReview(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env); await ensureUserSitesSchema(env);
+  const id = path.split("/").slice(-2)[0];
+  const client = await env.DB.prepare("SELECT id, name, display_name FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!client) return json({ error: "Client not found" }, 404);
+  const r2 = await multisiteR2Enabled(env);
+  const { results: siteRows } = await env.DB.prepare(
+    "SELECT id, display_name, site_code FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, display_name"
+  ).bind(id).all() as { results: Array<{ id: string; display_name: string; site_code: string | null }> };
+  const siteLabel = (sid: string) => {
+    const s = siteRows.find(r => String(r.id) === String(sid));
+    return s ? `${s.display_name}${s.site_code ? ` (${s.site_code})` : ""}` : "(old / removed site)";
+  };
+  const { results: userRows } = await env.DB.prepare(
+    "SELECT id, name, role FROM users WHERE client_id=? AND active=1 ORDER BY name COLLATE NOCASE"
+  ).bind(id).all() as { results: Array<{ id: string; name: string; role: string }> };
+  const users = [] as Array<Record<string, unknown>>;
+  for (const u of userRows) {
+    const restricted = SITE_RESTRICTED_ROLES.has(String(u.role));
+    const { results: asg } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(u.id).all() as { results: Array<{ site_id: string }> };
+    const siteIds = asg.map(a => String(a.site_id));
+    // Effective visibility: unrestricted roles always see all; a restricted role sees all only
+    // while R2 is off — once on, it sees its assigned sites (or NOTHING if assigned none).
+    let sees: "all" | "assigned" | "none";
+    if (!restricted) sees = "all";
+    else if (!r2) sees = "all";
+    else sees = siteIds.length ? "assigned" : "none";
+    users.push({ id: u.id, name: u.name, role: u.role, restricted, assigned_site_ids: siteIds, assigned_site_labels: siteIds.map(siteLabel), sees });
+  }
+  return json({
+    r2_enabled: r2,
+    client: { id: client.id, name: client.name, display_name: client.display_name },
+    sites: siteRows.map(s => ({ id: s.id, display_name: s.display_name, site_code: s.site_code, label: siteLabel(String(s.id)) })),
+    users,
   });
 }
 

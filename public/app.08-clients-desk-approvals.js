@@ -281,7 +281,7 @@ async function clientLocations(id) {
         <label style="font-size:.76rem;color:var(--text-muted)">Display name</label>
         <input type="text" id="cl-display" value="${h(d.display_name || '')}" placeholder="${h(d.name || '')}" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px">
         <button class="btn btn-secondary btn-sm" ${dataAct('clientSaveDisplay', id)}>Save</button>
-        ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-secondary btn-sm" ${dataAct('clientOrdersAudit', id)} title="See where this client's orders are tagged vs its sites">🔎 Orders audit</button><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id, (d.name||''))}>✎ Rename client</button>` : ''}
+        ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-secondary btn-sm" ${dataAct('clientOrdersAudit', id)} title="See where this client's orders are tagged vs its sites">🔎 Orders audit</button><button class="btn btn-secondary btn-sm" ${dataAct('siteAccessReview', id)} title="See which users can view which sites' orders">👁 Site access</button><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id, (d.name||''))}>✎ Rename client</button>` : ''}
       </div>
     </div>
     ${overviewStrip}
@@ -336,6 +336,34 @@ async function clientOrdersAudit(id) {
      <div style="font-size:.76rem;color:var(--text-muted)"><b>Current active sites:</b> ${sites}</div>
      ${anyBad ? `<div class="alert alert-warning" style="font-size:.8rem;margin-top:10px">Re-tagging only moves orders between <b>this client's</b> sites — it never changes which client an order belongs to. An “another client” bucket can't be re-tagged here.</div>` : `<div style="font-size:.8rem;color:var(--success-strong,#0C8E6D);margin-top:10px">✓ Every order is tagged to a current, active site of this client.</div>`}`,
     `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+}
+// Read-only: who can see which sites' orders for this client. Shows each active user's role,
+// whether it's site-restricted, their assigned sites, and effective visibility given the
+// tenant-wide Multi-Site R2 flag — the picture to decide before isolating order visibility.
+async function siteAccessReview(id) {
+  openModal('Site access review', `<div class="loading-state"><div class="spinner"></div><p>Checking who sees what…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  const r = await api('/clients/' + id + '/site-access-review').catch(() => null);
+  if (!r || r.error) { openModal('Site access review', `<div class="u-muted">${h((r && r.error) || 'Could not load the review.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  const roleLabel = (role) => (typeof ROLES !== 'undefined' && ROLES[role] && ROLES[role].label) || role;
+  const seesBadge = (s) => s === 'all'
+    ? `<span class="badge" style="background:#eef2f6;color:#475569;font-size:.68rem">All sites</span>`
+    : s === 'assigned'
+      ? `<span class="badge" style="background:#e7f6ef;color:#0C8E6D;font-size:.68rem">Assigned only</span>`
+      : `<span class="badge" style="background:#fdeaea;color:#c23b3b;font-size:.68rem">Nothing</span>`;
+  const rows = (r.users || []).map(u => `<tr>
+      <td style="padding:6px 8px"><b>${h(u.name || u.id)}</b></td>
+      <td style="padding:6px 8px">${h(roleLabel(u.role))}${u.restricted ? '' : ' <span class="u-muted" style="font-size:.68rem">· sees all by role</span>'}</td>
+      <td style="padding:6px 8px">${seesBadge(u.sees)}</td>
+      <td style="padding:6px 8px;font-size:.78rem;color:var(--text-muted)">${(u.assigned_site_labels || []).map(h).join(', ') || (u.restricted ? '<span style="color:#c23b3b">— none assigned —</span>' : '—')}</td>
+    </tr>`).join('') || `<tr><td colspan="4" style="padding:10px;text-align:center;color:var(--text-muted)">This client has no active users.</td></tr>`;
+  const flagLine = r.r2_enabled
+    ? `<span style="color:var(--success-strong,#0C8E6D);font-weight:600">Multi-Site R2 is ON</span> — Site-Admins / Client-Users are limited to their assigned sites.`
+    : `<span style="color:#b45309;font-weight:600">Multi-Site R2 is OFF</span> — every user currently sees all of this client's orders, whatever their site assignment.`;
+  openModal('Site access review · ' + h(r.client?.display_name || r.client?.name || ''),
+    `<div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">${flagLine} Client-Admins and Client-Approvers always see every site by design; only <b>Site Admin</b> and <b>Client User</b> roles can be scoped to a site.</div>
+     <div style="overflow:auto;max-height:360px;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:.84rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:6px 8px">User</th><th style="padding:6px 8px">Role</th><th style="padding:6px 8px">Sees</th><th style="padding:6px 8px">Assigned sites</th></tr></thead><tbody>${rows}</tbody></table></div>
+     <div style="font-size:.76rem;color:var(--text-muted);margin-top:10px">To scope a user to one site: make their role <b>Site Admin</b> or <b>Client User</b>, assign the site via the 👤 button on the site's row, then enable Multi-Site R2. A restricted user with no assignment sees nothing, so assign first.</div>`,
+    `<button class="btn btn-secondary" ${dataAct('clientLocations', id)}>← Back to sites</button><button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
 }
 async function retagOrdersBucket(fromKey, selId) {
   const a = APP._ordAudit; if (!a) return;
