@@ -28,7 +28,9 @@ async function renderPlaceOrder(el) {
     const locs = await loadOrderLocations(APP.user.client_id);
     const client = orderClientLabel(APP.user.client_id);
     const site = locs.length === 1 ? orderSiteLabel(locs[0]) : '';
-    ctxLine = `🏢 ${h(client)}` + (site ? ` · 📍 ${h(site)}` : (locs.length > 1 ? ' · 📍 choose delivery site at checkout' : ''));
+    const siteChip = (t) => `<span style="display:inline-block;background:var(--navy);color:#fff;font-weight:700;border-radius:999px;padding:2px 10px">📍 ${h(t)}</span>`;
+    const chooseChip = `<span style="display:inline-block;background:var(--warning-bg,#fdefd4);color:#7a4a00;font-weight:600;border-radius:999px;padding:2px 10px">📍 choose site at checkout</span>`;
+    ctxLine = `<span style="font-weight:700;color:var(--navy)">🏢 ${h(client)}</span>` + (site ? ` &nbsp;·&nbsp; ${siteChip(site)}` : (locs.length > 1 ? ` &nbsp;·&nbsp; ${chooseChip}` : ''));
   }
 
   el.innerHTML = `
@@ -1292,7 +1294,7 @@ function onOrderLocationChange(el) {
   if (lab) {
     const locs = (APP._orderLocCache || {})[APP.user && APP.user.client_id] || [];
     const loc = locs.find(l => String(l.id) === String(el.value));
-    if (loc) lab.textContent = orderSiteLabel(loc);
+    if (loc) lab.textContent = '📍 ' + orderSiteLabel(loc);
   }
   loadPoCtx(el.value, 'po-wrap');
 }
@@ -1331,8 +1333,8 @@ async function submitOrder() {
     // A clear "delivering to" line that is always shown (even for single-site clients, which
     // have no picker). It updates live when a multi-site client changes the picker.
     const siteBlock = siteLabel
-      ? `<div style="font-size:.8rem;color:var(--text-muted);margin-top:8px">📍 Delivering to</div>
-         <div id="order-site-label" style="font-weight:700;font-size:.95rem">${h(siteLabel)}</div>`
+      ? `<div style="font-size:.8rem;color:var(--text-muted);margin-top:8px">Delivering to</div>
+         <div style="margin-top:3px"><span id="order-site-label" style="display:inline-block;background:var(--navy);color:#fff;font-weight:700;font-size:.9rem;border-radius:999px;padding:3px 12px">📍 ${h(siteLabel)}</span></div>`
       : '';
     openModal('Confirm Order',
       `<div style="margin-bottom:16px;padding:12px;background:var(--bg);border-radius:8px;border:1px solid var(--border)">

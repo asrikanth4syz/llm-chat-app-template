@@ -129,3 +129,29 @@ describe("site-visibility policy endpoint", () => {
     await r2(false); await setScopedRoles("");         // restore for other suites
   });
 });
+
+describe("site-visibility tenant review", () => {
+  it("flags scoped users with no site assigned as 'see nothing'; client role is 403", async () => {
+    await r2(true); await setScopedRoles("client_approver,site_admin,client_user");
+    const r = await (await get("/api/admin/site-visibility/review", superTok)).json() as any;
+    expect(r.enabled).toBe(true);
+    expect(r.totals.sees_nothing).toBeGreaterThanOrEqual(1);
+    // Keerthana (client_user, cR) has no site assigned → at risk.
+    const risk = (r.at_risk || []).find((u: any) => u.user_id === "uUser");
+    expect(risk).toBeTruthy();
+    expect(risk.role).toBe("client_user");
+    // Lava (site_admin, assigned sR1) and Priya (approver, assigned sR2) are NOT at risk.
+    expect((r.at_risk || []).some((u: any) => u.user_id === "uSite")).toBe(false);
+    expect((r.at_risk || []).some((u: any) => u.user_id === "uApp")).toBe(false);
+    expect((await get("/api/admin/site-visibility/review", cliTok)).status).toBe(403);
+    await r2(false); await setScopedRoles("");
+  });
+
+  it("with scoping OFF, nobody is at risk (everyone sees all)", async () => {
+    await r2(false); await setScopedRoles("");
+    const r = await (await get("/api/admin/site-visibility/review", superTok)).json() as any;
+    expect(r.enabled).toBe(false);
+    expect(r.totals.sees_nothing).toBe(0);
+    expect((r.at_risk || []).length).toBe(0);
+  });
+});

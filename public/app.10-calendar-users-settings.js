@@ -1902,7 +1902,51 @@ async function renderSiteVisibilityTab(el) {
         <span style="font-size:.78rem;color:var(--text-muted)">Saving asks for your password (step-up). Every change is audited.</span>
       </div>
     </div>
+  </div>
+  <div id="sv-review"><div class="loading-state"><div class="spinner"></div><p>Loading access review…</p></div></div>`;
+  loadSiteVisibilityReview();
+}
+
+// Tenant-wide governance review: counts every client user by effective visibility and lists the
+// ones who would see NOTHING (a scoped role with no site assigned) — the misconfiguration to fix.
+async function loadSiteVisibilityReview() {
+  const box = document.getElementById('sv-review');
+  if (!box) return;
+  const r = await api('/admin/site-visibility/review').catch(() => null);
+  if (!r || r.error) { box.innerHTML = `<div class="alert alert-warning" style="margin-top:14px">Could not load the access review${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const t = r.totals || {};
+  const tile = (label, n, color) => `<div class="card" style="padding:10px 14px;border-top:3px solid ${color};margin:0;min-width:110px">
+      <div style="font-size:.66rem;font-weight:700;text-transform:uppercase;color:var(--text-muted)">${label}</div>
+      <div style="font-size:1.4rem;font-weight:800;color:${color}">${Number(n || 0).toLocaleString('en-IN')}</div></div>`;
+  const riskRows = (r.at_risk || []).map(u => `<tr>
+      <td style="padding:6px 8px"><b>${h(u.user_name || u.user_id)}</b></td>
+      <td style="padding:6px 8px">${h((typeof ROLES !== 'undefined' && ROLES[u.role] && ROLES[u.role].label) || u.role)}</td>
+      <td style="padding:6px 8px">${h(u.client_label)}</td>
+    </tr>`).join('');
+  const riskTable = (r.at_risk || []).length
+    ? `<div class="alert alert-warning" style="margin:12px 0 8px;font-size:.84rem"><b>${r.at_risk.length} user${r.at_risk.length === 1 ? '' : 's'} would see no orders</b> — a scoped role with no site assigned. Assign each to a site (Clients → Sites → 👤) or change their role.</div>
+       <div style="overflow:auto;max-height:260px;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:.84rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:6px 8px">User</th><th style="padding:6px 8px">Role</th><th style="padding:6px 8px">Client</th></tr></thead><tbody>${riskRows}</tbody></table></div>`
+    : `<div style="font-size:.84rem;color:var(--success-strong,#0C8E6D);margin:12px 0 4px">✓ No at-risk users — every scoped user has at least one site assigned.</div>`;
+  box.innerHTML = `<div class="card" style="margin-top:14px">
+    <div class="card-header"><span>Access review — all clients</span>
+      <span class="badge ${r.enabled ? 'badge-success' : 'badge-warning'}">${r.enabled ? 'Scoping ON' : 'Scoping OFF'}</span></div>
+    <div class="card-body" style="padding:18px;display:grid;gap:12px">
+      <div style="font-size:.84rem;color:var(--text-muted)">Across <b>${Number(t.clients || 0)}</b> active client${t.clients === 1 ? '' : 's'}, effective order visibility for <b>${Number(t.users || 0)}</b> client user${t.users === 1 ? '' : 's'} under the current policy.</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        ${tile('See all sites', t.sees_all, 'var(--navy)')}
+        ${tile('Assigned only', t.sees_assigned, '#0C8E6D')}
+        ${tile('See nothing', t.sees_nothing, 'var(--danger)')}
+      </div>
+      ${riskTable}
+      <div style="display:flex;gap:10px;align-items:center"><button class="btn btn-secondary btn-sm" ${dataAct('reloadSvReview')}>↻ Refresh</button>
+        <span style="font-size:.74rem;color:var(--text-muted)">Read-only. "See nothing" counts only scoped roles; Client Admins and internal roles always see all.</span></div>
+    </div>
   </div>`;
+}
+function reloadSvReview() {
+  const box = document.getElementById('sv-review');
+  if (box) box.innerHTML = `<div class="loading-state"><div class="spinner"></div><p>Refreshing…</p></div>`;
+  loadSiteVisibilityReview();
 }
 
 async function saveSiteVisibility() {

@@ -4006,6 +4006,51 @@ async function handleSiteVisibilityPolicy(request: Request, env: Env): Promise<R
   return json({ enabled: await multisiteR2Enabled(env), scoped_roles: [...await siteScopedRoles(env)], scopable_roles: SCOPABLE_CLIENT_ROLES });
 }
 
+// GET /api/admin/site-visibility/review — READ-ONLY tenant-wide governance view of the policy:
+// the effective visibility of every client user across all active clients, and (the ERP point)
+// the users who would see NOTHING — a scoped role with no site assigned. Super admin only.
+async function handleSiteVisibilityReview(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env); await ensureUserSitesSchema(env);
+  const enabled = await multisiteR2Enabled(env);
+  const scoped = await siteScopedRoles(env);
+  const scopedArr = [...scoped];
+  // Every active client user, with their client label and how many sites they're assigned.
+  const { results } = await env.DB.prepare(
+    `SELECT u.id, u.name, u.role, u.client_id,
+            c.name AS cname, c.display_name AS cdisp,
+            (SELECT COUNT(*) FROM user_sites us WHERE us.user_id = u.id) AS nsites
+       FROM users u JOIN clients c ON c.id = u.client_id
+      WHERE u.active = 1 AND c.active = 1 AND u.role IN ('client_admin','client_approver','site_admin','client_user')
+      ORDER BY COALESCE(NULLIF(c.display_name,''), c.name) COLLATE NOCASE, u.name COLLATE NOCASE`
+  ).all() as { results: Array<{ id: string; name: string; role: string; client_id: string; cname: string; cdisp: string | null; nsites: number }> };
+  let seesAll = 0, seesAssigned = 0, seesNothing = 0;
+  const atRisk: Array<Record<string, unknown>> = [];
+  const perClient: Record<string, { client_id: string; client_label: string; all: number; assigned: number; nothing: number }> = {};
+  for (const u of results) {
+    const label = (String(u.cdisp || "").trim() || String(u.cname || "").trim() || u.client_id);
+    const pc = perClient[u.client_id] || (perClient[u.client_id] = { client_id: u.client_id, client_label: label, all: 0, assigned: 0, nothing: 0 });
+    const isScoped = scoped.has(String(u.role));
+    let sees: "all" | "assigned" | "none";
+    if (!isScoped || !enabled) sees = "all";
+    else sees = Number(u.nsites) > 0 ? "assigned" : "none";
+    if (sees === "all") { seesAll++; pc.all++; }
+    else if (sees === "assigned") { seesAssigned++; pc.assigned++; }
+    else {
+      seesNothing++; pc.nothing++;
+      atRisk.push({ client_id: u.client_id, client_label: label, user_id: u.id, user_name: u.name, role: u.role });
+    }
+  }
+  return json({
+    enabled, scoped_roles: scopedArr, scopable_roles: SCOPABLE_CLIENT_ROLES,
+    totals: { users: results.length, sees_all: seesAll, sees_assigned: seesAssigned, sees_nothing: seesNothing, clients: Object.keys(perClient).length },
+    at_risk: atRisk,
+    per_client: Object.values(perClient).sort((a, b) => a.client_label.localeCompare(b.client_label)),
+  });
+}
+
 // GET/PUT /api/admin/mfa — read or flip the mfa_required enforcement flag (super admin).
 // Default off. Turning it ON needs no step-up (bootstrap); turning it OFF is itself a
 // sensitive action, so it requires a recent step-up once enforcement is on.
@@ -8374,6 +8419,7 @@ export default {
       if (path==="/api/quotes/access"          && method==="GET")  return handleQuoteAccess(request,env);
       if (path==="/api/quotes/calc"            && method==="POST") return handleQuoteCalc(request,env);
       if (path==="/api/admin/multisite"        && (method==="GET"||method==="PUT")) return handleMultisiteFlag(request,env);
+      if (path==="/api/admin/site-visibility/review" && method==="GET") return handleSiteVisibilityReview(request,env);
       if (path==="/api/admin/site-visibility"  && (method==="GET"||method==="PUT")) return handleSiteVisibilityPolicy(request,env);
       if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
       if (path==="/api/admin/grouping-flag"    && (method==="GET"||method==="PUT")) return handleGroupingFlag(request,env);
