@@ -20,6 +20,10 @@ async function r2(on: boolean) {
   await db().prepare("CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT, updated_by TEXT)").run();
   await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('multisite_r2',?)").bind(on ? "1" : "0").run();
 }
+async function setScopedRoles(csv: string) {
+  await db().prepare("INSERT OR REPLACE INTO app_config (key,value) VALUES ('site_scope_roles',?)").bind(csv).run();
+}
+const put = (p: string, b: unknown, t?: string) => SELF.fetch(`${BASE}${p}`, { method: "PUT", headers: hdr(t), body: JSON.stringify(b) });
 const review = async (id: string, t: string) => (await get(`/api/clients/${id}/site-access-review`, t)).json() as any;
 const byName = (r: any, name: string) => (r.users || []).find((u: any) => u.name === name);
 
@@ -51,7 +55,9 @@ beforeAll(async () => {
   await d.prepare("INSERT OR REPLACE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('uAdm','adm@sn.test','SEED:pw','client_admin','Anusha','ServiceNow','AN',1,'cR')").run();
   await d.prepare("INSERT OR REPLACE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('uSite','site@sn.test','SEED:pw','site_admin','Lava','ServiceNow','LA',1,'cR')").run();
   await d.prepare("INSERT OR REPLACE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('uUser','user@sn.test','SEED:pw','client_user','Keerthana','ServiceNow','KE',1,'cR')").run();
+  await d.prepare("INSERT OR REPLACE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('uApp','app@sn.test','SEED:pw','client_approver','Priya','ServiceNow','PR',1,'cR')").run();
   await d.prepare("INSERT OR REPLACE INTO user_sites (user_id,site_id) VALUES ('uSite','sR1')").run();
+  await d.prepare("INSERT OR REPLACE INTO user_sites (user_id,site_id) VALUES ('uApp','sR2')").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('uSU','su@sn.test','SEED:pw','super_admin','SU','SP','SU',1,NULL)").run();
   await d.prepare("INSERT OR IGNORE INTO users (id,email,password_hash,role,name,org,initials,active,client_id) VALUES ('uCLI','cli@sn.test','SEED:pw','client_admin','CLI','x','CL',1,'cR')").run();
   superTok = await login("su@sn.test", "pw");
@@ -68,22 +74,58 @@ describe("site access review", () => {
     expect(byName(r, "Keerthana").sees).toBe("all"); // client_user — but flag off
   });
 
-  it("with R2 ON, scopes site-restricted roles; admins still see all; unassigned sees nothing", async () => {
-    await r2(true);
+  it("with R2 ON (legacy scoped set), site_admin/client_user are scoped; admins & approvers see all", async () => {
+    await r2(true); await setScopedRoles("");         // empty → legacy default (client_user, site_admin)
     const r = await review("cR", superTok);
     expect(r.r2_enabled).toBe(true);
-    const adm = byName(r, "Anusha"), site = byName(r, "Lava"), usr = byName(r, "Keerthana");
-    expect(adm.restricted).toBe(false);
-    expect(adm.sees).toBe("all");
+    const adm = byName(r, "Anusha"), site = byName(r, "Lava"), usr = byName(r, "Keerthana"), app = byName(r, "Priya");
+    expect(adm.sees).toBe("all");                     // client_admin — never scopable
     expect(site.restricted).toBe(true);
     expect(site.sees).toBe("assigned");
     expect(site.assigned_site_labels).toContain("FW (SN-FW)");
     expect(usr.restricted).toBe(true);
-    expect(usr.sees).toBe("none");                   // restricted role, no site assigned
-    await r2(false);                                 // leave the flag off for other suites
+    expect(usr.sees).toBe("none");                    // client_user, no site assigned
+    expect(app.restricted).toBe(false);               // approver NOT scoped under legacy set
+    expect(app.sees).toBe("all");
+    await r2(false); await setScopedRoles("");
+  });
+
+  it("with a configured set that includes client_approver, approvers are scoped too", async () => {
+    await r2(true); await setScopedRoles("client_approver,site_admin,client_user");
+    const r = await review("cR", superTok);
+    const adm = byName(r, "Anusha"), app = byName(r, "Priya");
+    expect(adm.restricted).toBe(false);               // client_admin still always-all
+    expect(adm.sees).toBe("all");
+    expect(app.restricted).toBe(true);                // approver now scoped
+    expect(app.sees).toBe("assigned");
+    expect(app.assigned_site_labels).toContain("MoveWorks (SN-MW)");
+    await r2(false); await setScopedRoles("");
   });
 
   it("is forbidden to a client role", async () => {
     expect((await get("/api/clients/cR/site-access-review", cliTok)).status).toBe(403);
+  });
+});
+
+describe("site-visibility policy endpoint", () => {
+  it("GET returns the scopable roles and current policy; client role is 403", async () => {
+    await r2(false); await setScopedRoles("");
+    const r = await (await get("/api/admin/site-visibility", superTok)).json() as any;
+    expect(r.enabled).toBe(false);
+    expect(r.scopable_roles).toEqual(["client_approver", "site_admin", "client_user"]);
+    expect(r.scoped_roles.sort()).toEqual(["client_user", "site_admin"]); // legacy default
+    expect((await get("/api/admin/site-visibility", cliTok)).status).toBe(403);
+  });
+
+  it("PUT enables scoping and persists the chosen roles; it rejects non-scopable roles", async () => {
+    const ok = await put("/api/admin/site-visibility", { enabled: true, scoped_roles: ["client_approver", "site_admin", "client_user"] }, superTok);
+    expect(ok.status).toBe(200);
+    const after = await (await get("/api/admin/site-visibility", superTok)).json() as any;
+    expect(after.enabled).toBe(true);
+    expect(after.scoped_roles).toContain("client_approver");
+    // client_admin can never be scoped — the policy refuses it.
+    const bad = await put("/api/admin/site-visibility", { enabled: true, scoped_roles: ["client_admin"] }, superTok);
+    expect(bad.status).toBe(400);
+    await r2(false); await setScopedRoles("");         // restore for other suites
   });
 });

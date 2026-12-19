@@ -3981,6 +3981,31 @@ async function handleMultisiteFlag(request: Request, env: Env): Promise<Response
   return json({ enabled: await multisiteR1Enabled(env) });
 }
 
+// GET/PUT /api/admin/site-visibility — the tenant-wide site-visibility policy (super admin).
+// `enabled` is the Multi-Site R2 master switch; `scoped_roles` is which client roles are
+// limited to their assigned site(s) while it's on (a subset of SCOPABLE_CLIENT_ROLES — Client
+// Admin and internal roles always see all sites and can't be scoped). Turning scoping ON, or
+// widening the scoped set, restricts what users can see, so any change needs a recent step-up.
+// Always audited. Default: off, legacy scoped pair (client_user, site_admin).
+async function handleSiteVisibilityPolicy(request: Request, env: Env): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  if (request.method === "PUT") {
+    const su = await requireStepUp(env, user!); if (su) return su; // changing who-sees-what is sensitive
+    const body = await request.json().catch(() => ({})) as { enabled?: boolean; scoped_roles?: string[] };
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
+    if (!Array.isArray(body.scoped_roles)) return json({ error: "scoped_roles (array) is required" }, 400);
+    const bad = body.scoped_roles.filter(r => !SCOPABLE_CLIENT_ROLES.includes(String(r)));
+    if (bad.length) return json({ error: `These roles can't be site-scoped: ${bad.join(", ")}. Client Admin and internal roles always see all sites.`, code: "E_ROLE_NOT_SCOPABLE" }, 400);
+    const roles = SCOPABLE_CLIENT_ROLES.filter(r => body.scoped_roles!.includes(r)); // normalise order + dedupe
+    await setConfig(env, "site_scope_roles", roles.join(","), user!.sub);
+    await setConfig(env, "multisite_r2", body.enabled ? "1" : "0", user!.sub);
+    await audit(env, user, "UPDATE", "feature_flag", "site_visibility", undefined, `${body.enabled ? "on" : "off"} · scoped: ${roles.join(",") || "none"}`);
+  }
+  return json({ enabled: await multisiteR2Enabled(env), scoped_roles: [...await siteScopedRoles(env)], scopable_roles: SCOPABLE_CLIENT_ROLES });
+}
+
 // GET/PUT /api/admin/mfa — read or flip the mfa_required enforcement flag (super admin).
 // Default off. Turning it ON needs no step-up (bootstrap); turning it OFF is itself a
 // sensitive action, so it requires a recent step-up once enforcement is on.
@@ -8349,6 +8374,7 @@ export default {
       if (path==="/api/quotes/access"          && method==="GET")  return handleQuoteAccess(request,env);
       if (path==="/api/quotes/calc"            && method==="POST") return handleQuoteCalc(request,env);
       if (path==="/api/admin/multisite"        && (method==="GET"||method==="PUT")) return handleMultisiteFlag(request,env);
+      if (path==="/api/admin/site-visibility"  && (method==="GET"||method==="PUT")) return handleSiteVisibilityPolicy(request,env);
       if (path==="/api/admin/mfa"              && (method==="GET"||method==="PUT")) return handleMfaFlag(request,env);
       if (path==="/api/admin/grouping-flag"    && (method==="GET"||method==="PUT")) return handleGroupingFlag(request,env);
       if (path==="/api/admin/delivered-dc-flag"&& (method==="GET"||method==="PUT")) return handleDeliveredDcFlag(request,env);
@@ -14896,13 +14922,28 @@ async function ensureUserSitesBackfill(env: Env): Promise<void> {
 // approver) has an all-sites view of their own client per the PRD ("an all-sites view for
 // Client Admins"), so they are NOT site-restricted — only a regular client user is, and
 // the future Site Admin will be. Internal/ops roles are unrestricted too.
+// Legacy default: the roles scoped to their assigned site(s) before the policy became
+// configurable. Used only as the fallback when no site_scope_roles config is set.
 const SITE_RESTRICTED_ROLES = new Set(["client_user", "site_admin"]);
+// The client roles that MAY be scoped to a site. Client Admin and internal/ops roles are
+// never scopable — they always see every site (safety: an org always keeps a full-view role).
+const SCOPABLE_CLIENT_ROLES = ["client_approver", "site_admin", "client_user"];
+// The configured set of roles that are limited to their assigned site(s) when R2 is on.
+// Backed by the `site_scope_roles` config (CSV); defaults to the legacy pair. Sanitised so
+// only scopable roles can ever be in it (a stray client_admin in config can't lock out admins).
+async function siteScopedRoles(env: Env): Promise<Set<string>> {
+  const raw = (await getConfig(env, "site_scope_roles", "")).trim();
+  if (!raw) return new Set(SITE_RESTRICTED_ROLES);
+  const picked = raw.split(",").map(s => s.trim()).filter(r => SCOPABLE_CLIENT_ROLES.includes(r));
+  return new Set(picked);
+}
 
-// The site ids a user may act on, or null when unrestricted (internal/ops roles, and
-// client admins/approvers who see every site of their client). A site-restricted role is
-// limited to its assigned sites from the join table (+ backfill).
+// The site ids a user may act on, or null when unrestricted (internal/ops roles, client admins,
+// and any role not in the configured scoped set). A scoped role is limited to its assigned
+// sites from the join table (+ backfill).
 async function userSiteIds(env: Env, user: JWTPayload): Promise<string[] | null> {
-  if (!SITE_RESTRICTED_ROLES.has(String(user.role))) return null;
+  const scoped = await siteScopedRoles(env);
+  if (!scoped.has(String(user.role))) return null;
   await ensureUserSitesBackfill(env);
   const { results } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(user.sub).all();
   return (results as Array<{ site_id: string }>).map(r => String(r.site_id));
@@ -15071,6 +15112,7 @@ async function handleSiteAccessReview(request: Request, env: Env, path: string):
   const client = await env.DB.prepare("SELECT id, name, display_name FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
   if (!client) return json({ error: "Client not found" }, 404);
   const r2 = await multisiteR2Enabled(env);
+  const scopedSet = await siteScopedRoles(env);
   const { results: siteRows } = await env.DB.prepare(
     "SELECT id, display_name, site_code FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, display_name"
   ).bind(id).all() as { results: Array<{ id: string; display_name: string; site_code: string | null }> };
@@ -15083,7 +15125,7 @@ async function handleSiteAccessReview(request: Request, env: Env, path: string):
   ).bind(id).all() as { results: Array<{ id: string; name: string; role: string }> };
   const users = [] as Array<Record<string, unknown>>;
   for (const u of userRows) {
-    const restricted = SITE_RESTRICTED_ROLES.has(String(u.role));
+    const restricted = scopedSet.has(String(u.role));
     const { results: asg } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(u.id).all() as { results: Array<{ site_id: string }> };
     const siteIds = asg.map(a => String(a.site_id));
     // Effective visibility: unrestricted roles always see all; a restricted role sees all only
@@ -15096,6 +15138,8 @@ async function handleSiteAccessReview(request: Request, env: Env, path: string):
   }
   return json({
     r2_enabled: r2,
+    scoped_roles: [...scopedSet],
+    scopable_roles: SCOPABLE_CLIENT_ROLES,
     client: { id: client.id, name: client.name, display_name: client.display_name },
     sites: siteRows.map(s => ({ id: s.id, display_name: s.display_name, site_code: s.site_code, label: siteLabel(String(s.id)) })),
     users,
@@ -15488,7 +15532,9 @@ async function handleSiteUsers(request: Request, env: Env, path: string): Promis
   const siteId = path.split("/")[3]; // /api/sites/:id/users
   const site = await env.DB.prepare("SELECT id, client_id FROM client_locations WHERE id=?").bind(siteId).first() as { id?: string; client_id?: string } | null;
   if (!site?.id) return json({ error: "Site not found" }, 404);
-  const assignableRoles = [...SITE_RESTRICTED_ROLES];
+  // Any role that CAN be scoped to a site may be assigned to one (so a Client Approver can be
+  // pinned to their site once the policy scopes approvers). Client Admin / internal never appear.
+  const assignableRoles = [...SCOPABLE_CLIENT_ROLES];
   if (request.method === "PUT") {
     const su = await requireStepUp(env, user!); if (su) return su;
     const body = await request.json().catch(() => ({})) as { user_ids?: string[] };

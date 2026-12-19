@@ -936,6 +936,7 @@ const SETTINGS_NAV = [
   { id:'ca_promotion',  icon:'⬆', label:'Client Admin Promotion', desc:'Promote a Site Admin to Client Admin', superOnly:true },
   { id:'site_catalog',  icon:'🗂', label:'Site Catalogue Scope', desc:'Limit which items a site can order', superOnly:true },
   { id:'billing_entities', icon:'🧾', label:'Billing Entities', desc:'Central vs separate billing + unmapped-DC queue', superOnly:true },
+  { id:'site_visibility', icon:'👁', label:'Site Visibility', desc:'Which roles are limited to their assigned site', superOnly:true },
   { id:'tagging_review', icon:'🩺', label:'Data Health', desc:'Client / site / order tagging review across the ERP', superOnly:true },
   { id:'cleanup',       icon:'🧹', label:'Order Cleanup',     desc:'Delete test / old orders', superOnly:true },
 ];
@@ -1460,6 +1461,10 @@ async function settingsTab(tab, btn) {
     await renderBillingEntitiesTab(el);
   }
 
+  else if (tab === 'site_visibility') {
+    await renderSiteVisibilityTab(el);
+  }
+
   else if (tab === 'tagging_review') {
     await renderTaggingReviewTab(el);
   }
@@ -1853,6 +1858,64 @@ async function toggleDeliveredDc(dir) {
     showToast(res.enabled ? 'Delivered-DC editing is on' : 'Delivered-DC editing turned off', res.enabled ? 'success' : 'info');
     renderDeliveredDcTab(document.getElementById('settings-content'));
   } else if (res !== null) showToast((res && res.error) || 'Could not change the flag', 'error');
+}
+
+// Tenant-wide site-visibility policy (/api/admin/site-visibility). A master on/off plus a
+// checklist of which client roles are limited to their assigned site(s). Client Admin and
+// internal roles are never scopable — they always see every site. Reads scopable_roles from
+// the server so the matrix stays in sync with the backend policy.
+async function renderSiteVisibilityTab(el) {
+  if (APP.user?.role !== 'super_admin') {
+    el.innerHTML = `<div class="alert alert-warning">The site-visibility policy is restricted to super admins.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="loading-state"><div class="spinner"></div></div>`;
+  const r = await api('/admin/site-visibility').catch(() => null);
+  if (!r || r.error) { el.innerHTML = `<div class="alert alert-warning">Could not read the policy${r && r.error ? ': ' + h(r.error) : ''}.</div>`; return; }
+  const on = !!r.enabled;
+  const scoped = new Set(r.scoped_roles || []);
+  const roleLabel = (role) => (typeof ROLES !== 'undefined' && ROLES[role] && ROLES[role].label) || role;
+  const roleRows = (r.scopable_roles || []).map(role => `
+    <label style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;cursor:pointer">
+      <input type="checkbox" id="sv-role-${h(role)}" ${scoped.has(role) ? 'checked' : ''} style="width:16px;height:16px">
+      <div><div style="font-weight:600;font-size:.88rem">${h(roleLabel(role))}</div>
+        <div style="font-size:.72rem;color:var(--text-muted)">Limited to the site(s) assigned to the user</div></div>
+    </label>`).join('');
+  el.innerHTML = `<div class="card">
+    <div class="card-header"><span>Site Visibility</span>
+      ${on ? `<span class="badge badge-success">Scoping ON</span>` : `<span class="badge badge-warning">Scoping OFF</span>`}
+    </div>
+    <div class="card-body" style="display:grid;gap:16px;padding:20px">
+      <div style="font-size:.9rem;line-height:1.55">Controls who, within a client, sees that client's orders. <b>Client Admin</b> and internal/ops roles always see <b>all</b> of the client's sites. The roles ticked below are limited to the site(s) they're assigned — but only while scoping is <b>ON</b>.</div>
+      <label style="display:flex;align-items:center;gap:10px;padding:12px 14px;background:var(--bg);border-radius:10px;border:1px solid var(--border)">
+        <input type="checkbox" id="sv-enabled" ${on ? 'checked' : ''} style="width:18px;height:18px">
+        <div><div style="font-weight:700;font-size:.9rem">Enable site-scoped visibility (Multi-Site R2)</div>
+          <div style="font-size:.74rem;color:var(--text-muted)">Tenant-wide. While off, every user sees all of their client's orders regardless of the ticks below.</div></div>
+      </label>
+      <div>
+        <div style="font-size:.72rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text-muted);margin:0 2px 8px">Roles limited to their assigned site</div>
+        <div style="display:grid;gap:8px">${roleRows}</div>
+      </div>
+      <div class="alert alert-warning" style="font-size:.82rem;margin:0">A scoped user with <b>no site assigned</b> will see <b>nothing</b>. Assign each scoped user to their site first (Clients → Sites → 👤 on the site row), then enable scoping. Use the 👁 <b>Site access</b> button on a client's Sites screen to review the effect.</div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <button class="btn btn-primary" ${dataAct('saveSiteVisibility')}>Save policy</button>
+        <span style="font-size:.78rem;color:var(--text-muted)">Saving asks for your password (step-up). Every change is audited.</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function saveSiteVisibility() {
+  const enabled = !!(document.getElementById('sv-enabled') || {}).checked;
+  const boxes = Array.from(document.querySelectorAll('[id^="sv-role-"]'));
+  const scoped_roles = boxes.filter(b => b.checked).map(b => b.id.replace('sv-role-', ''));
+  if (enabled && scoped_roles.length && !confirm('Apply site-scoped visibility now? Scoped users with no site assigned will see no orders until you assign their site(s). Client Admins keep seeing all sites.')) return;
+  // PUT triggers a server step-up (403 STEP_UP_REQUIRED); api() prompts for the password and retries.
+  const res = await api('/admin/site-visibility', { method: 'PUT', body: JSON.stringify({ enabled, scoped_roles }) }).catch(() => null);
+  if (res && !res.error) {
+    showToast(res.enabled ? 'Site-scoped visibility saved (ON)' : 'Site-scoped visibility saved (OFF)', res.enabled ? 'success' : 'info');
+    renderSiteVisibilityTab(document.getElementById('settings-content'));
+  } else if (res !== null) showToast((res && res.error) || 'Could not save the policy', 'error');
 }
 
 // Reads/writes client_admin_promotion via /api/admin/client-admin-promotion-flag. When on, a
