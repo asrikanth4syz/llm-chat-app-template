@@ -15697,7 +15697,7 @@ async function handleListClientLocations(request: Request, env: Env, path: strin
     `SELECT cl.id, cl.display_name, cl.shipping_address, cl.contact_name, cl.contact_phone, cl.zoho_address_id,
             cl.site_code, cl.city, cl.is_default, cl.active, sa.approver_user_id
        FROM client_locations cl LEFT JOIN site_approvers sa ON sa.site_id = cl.id
-      WHERE cl.client_id=? ORDER BY cl.is_default DESC, cl.created_at ASC`
+      WHERE cl.client_id=? AND cl.active=1 ORDER BY cl.is_default DESC, cl.created_at ASC`
   ).bind(id).all();
   const { results: members } = await env.DB.prepare(
     "SELECT id, name, role FROM users WHERE client_id=? AND active=1 ORDER BY name COLLATE NOCASE"

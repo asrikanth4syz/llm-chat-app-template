@@ -371,10 +371,11 @@ async function renderMyOrders(el) {
   <div class="card">
     <div class="table-wrap">
       <table class="table">
-        <thead><tr><th>Order ID</th><th>Client</th><th>Amount</th><th>Status</th><th>Type</th><th>Date</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Order ID</th><th>Client</th><th>Site</th><th>Amount</th><th>Status</th><th>Type</th><th>Date</th><th>Actions</th></tr></thead>
         <tbody>${orders.length ? orders.map(o=>`<tr>
           <td><b>${o.id}</b></td>
           <td>${clientLabel(o.client_name, o.client_display_name)}</td>
+          <td>${(o.site_code||o.site_name) ? `<span title="${h(o.site_name||o.site_code||'')}">${h(o.site_code||o.site_name||'')}</span>` : '<span class="u-muted" title="Not tagged to a site">—</span>'}</td>
           <td>${fmt(o.grand_total)}</td>
           <td>${o.status==='CLOSED'&&(o.closed_at||o.updated_at)?`<div style="font-size:.68rem;color:var(--success);font-weight:600;margin-bottom:2px">✓ ${fmtDate(o.closed_at||o.updated_at)}</div>`:''}${statusBadge(o.status)}</td>
           <td>${orderTypeBadge(o.order_type||'Regular')}</td>
@@ -383,7 +384,7 @@ async function renderMyOrders(el) {
             <button class="btn btn-secondary btn-sm" ${dataAct('viewOrder', o.id)}>View</button>
             ${o.status==='DRAFT'||o.status==='SUBMITTED'?`<button class="btn btn-danger btn-sm" ${dataAct('cancelOrder', o.id)}>Cancel</button>`:''}
           </td>
-        </tr>`).join('') : '<tr><td colspan="7" class="u-empty">No orders found</td></tr>'}
+        </tr>`).join('') : '<tr><td colspan="8" class="u-empty">No orders found</td></tr>'}
         </tbody>
       </table>
     </div>

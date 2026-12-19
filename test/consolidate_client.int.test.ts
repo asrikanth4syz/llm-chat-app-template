@@ -107,6 +107,11 @@ describe("consolidate — execute + undo", () => {
     expect(sFW.client_id).toBe('cPV');
     const stray = await db().prepare("SELECT active FROM client_locations WHERE id='sPVstray'").first() as any;
     expect(stray.active).toBe(0);
+    // The Sites editor list must hide the deactivated stray (the user's "(removed) …" clutter).
+    const locs = await (await SELF.fetch(`${BASE}/api/clients/cPV/locations`, { headers: hdr(superTok) })).json() as any;
+    const locIds = (locs.locations || []).map((l: any) => l.id);
+    expect(locIds).not.toContain('sPVstray');
+    expect((locs.locations || []).every((l: any) => Number(l.active) === 1)).toBe(true);
     // Non-survivors retired; FW's user moved.
     const fwActive = await db().prepare("SELECT active FROM clients WHERE id='cFW'").first() as any;
     expect(fwActive.active).toBe(0);
