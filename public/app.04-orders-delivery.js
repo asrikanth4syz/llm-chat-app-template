@@ -375,7 +375,7 @@ async function renderMyOrders(el) {
         <tbody>${orders.length ? orders.map(o=>`<tr>
           <td><b>${o.id}</b></td>
           <td>${clientLabel(o.client_name, o.client_display_name)}</td>
-          <td>${(o.site_code||o.site_name) ? `<span title="${h(o.site_name||o.site_code||'')}">${h(o.site_code||o.site_name||'')}</span>` : '<span class="u-muted" title="Not tagged to a site">—</span>'}</td>
+          <td>${(o.site_code||o.site_name) ? `<span title="${h(o.site_name||o.site_code||'')}" style="display:inline-block;background:var(--navy-soft,#eef2fb);color:var(--navy);font-weight:700;font-size:.72rem;border-radius:999px;padding:1px 9px">📍 ${h(o.site_code||o.site_name||'')}</span>` : '<span class="u-muted" title="Not tagged to a site">—</span>'}</td>
           <td>${fmt(o.grand_total)}</td>
           <td>${o.status==='CLOSED'&&(o.closed_at||o.updated_at)?`<div style="font-size:.68rem;color:var(--success);font-weight:600;margin-bottom:2px">✓ ${fmtDate(o.closed_at||o.updated_at)}</div>`:''}${statusBadge(o.status)}</td>
           <td>${orderTypeBadge(o.order_type||'Regular')}</td>
@@ -3765,8 +3765,9 @@ function oqClientCell(o) {
   // Show the order's site under the client — after a consolidation many orders share one
   // client, so the site is the only thing that tells them apart. Prefer the code, else name.
   const site = (o.site_code || '').trim() || (o.site_name || '').trim();
+  // A light tinted pill — visible/scannable in a long list without the noise of a heavy fill.
   const siteLine = site
-    ? `<div class="u-muted" style="font-size:.72rem" title="${h((o.site_name || o.site_code || '').trim())}">📍 ${h(site)}</div>`
+    ? `<div style="margin-top:3px"><span title="${h((o.site_name || o.site_code || '').trim())}" style="display:inline-block;background:var(--navy-soft,#eef2fb);color:var(--navy);font-weight:700;font-size:.68rem;border-radius:999px;padding:1px 8px">📍 ${h(site)}</span></div>`
     : '';
   if (disp && disp !== legal) {
     return `<div style="font-weight:700;color:var(--navy)">${h(disp)}</div><div class="u-muted" style="font-size:.74rem">${h(legal)}</div>${siteLine}`;
