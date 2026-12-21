@@ -281,7 +281,7 @@ async function clientLocations(id) {
         <label style="font-size:.76rem;color:var(--text-muted)">Display name</label>
         <input type="text" id="cl-display" value="${h(d.display_name || '')}" placeholder="${h(d.name || '')}" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px">
         <button class="btn btn-secondary btn-sm" ${dataAct('clientSaveDisplay', id)}>Save</button>
-        ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-secondary btn-sm" ${dataAct('clientOrdersAudit', id)} title="See where this client's orders are tagged vs its sites">🔎 Orders audit</button><button class="btn btn-secondary btn-sm" ${dataAct('siteAccessReview', id)} title="See which users can view which sites' orders">👁 Site access</button><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id, (d.name||''))}>✎ Rename client</button>` : ''}
+        ${_clSuper() ? `<span style="flex:1"></span><button class="btn btn-secondary btn-sm" ${dataAct('clientOrdersAudit', id)} title="See where this client's orders are tagged vs its sites">🔎 Orders audit</button><button class="btn btn-secondary btn-sm" ${dataAct('siteAccessReview', id)} title="See which users can view which sites' orders">👁 Site access</button><button class="btn btn-secondary btn-sm" ${dataAct('accessConfig', id)} title="Set each user's role and the sites they're assigned to">⚙ Access config</button><button class="btn btn-sm" style="background:#fff7ed;color:#9a3412;border:1px solid #fed7aa" ${dataAct('clientRenameModal', id, (d.name||''))}>✎ Rename client</button>` : ''}
       </div>
     </div>
     ${overviewStrip}
@@ -366,6 +366,65 @@ async function siteAccessReview(id) {
      <div style="overflow:auto;max-height:360px;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:.84rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:6px 8px">User</th><th style="padding:6px 8px">Role</th><th style="padding:6px 8px">Sees</th><th style="padding:6px 8px">Assigned sites</th></tr></thead><tbody>${rows}</tbody></table></div>
      <div style="font-size:.76rem;color:var(--text-muted);margin-top:10px">To scope a user to one site: (1) set their role to a scopable one, (2) assign the site via the 👤 button on the site's row, (3) in <b>Settings → Site Visibility</b> tick their role and turn scoping on. A scoped user with no assignment sees nothing, so assign first.</div>`,
     `<button class="btn btn-secondary" ${dataAct('clientLocations', id)}>← Back to sites</button><button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+}
+// Per-client Access Configuration console: set each user's role + assigned sites in one place.
+// Client Admin is always all-sites (sites disabled); a site-scoped role needs >=1 site; the
+// client must keep >=1 Client Admin. Super admin only (the Save is step-up + audited server-side).
+async function accessConfig(id) {
+  openModal('Access configuration', `<div class="loading-state"><div class="spinner"></div><p>Loading users & sites…</p></div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`);
+  const r = await api('/clients/' + id + '/access-config').catch(() => null);
+  if (!r || r.error) { openModal('Access configuration', `<div class="u-muted">${h((r && r.error) || 'Could not load.')}</div>`, `<button class="btn btn-secondary" ${dataAct('closeModal')}>Close</button>`); return; }
+  APP._accessCfg = { clientId: id, sites: r.sites || [], scoped: r.scoped_roles || [], scopable: r.scopable_roles || [], users: r.users || [], roles: r.client_roles || [] };
+  const roleLabel = (role) => (typeof ROLES !== 'undefined' && ROLES[role] && ROLES[role].label) || role;
+  const sites = r.sites || [];
+  const siteName = (s) => `${h(s.display_name || s.id)}${s.site_code ? ' (' + h(s.site_code) + ')' : ''}`;
+  const rows = (r.users || []).map(u => {
+    const scopable = (r.scopable_roles || []).includes(u.role);
+    const roleOpts = (r.client_roles || []).map(role => `<option value="${h(role)}" ${role === u.role ? 'selected' : ''}>${h(roleLabel(role))}</option>`).join('');
+    const checks = sites.map(s => `<label style="display:inline-flex;align-items:center;gap:4px;font-size:.78rem;margin:0 8px 4px 0;font-weight:400">
+        <input type="checkbox" class="ac-site" data-uid="${h(u.id)}" value="${h(s.id)}" ${(u.site_ids || []).includes(s.id) ? 'checked' : ''} ${scopable ? '' : 'disabled'}> ${siteName(s)}</label>`).join('') || '<span class="u-muted" style="font-size:.76rem">No sites yet</span>';
+    return `<tr style="border-top:1px solid var(--border)">
+      <td style="padding:8px;vertical-align:top"><b>${h(u.name || u.id)}</b></td>
+      <td style="padding:8px;vertical-align:top"><select id="ac-role-${h(u.id)}" onchange="window.accessCfgRoleChanged && window.accessCfgRoleChanged('${h(u.id)}')" style="padding:5px 7px;border:1px solid var(--border);border-radius:6px;font-size:.82rem">${roleOpts}</select></td>
+      <td style="padding:8px;vertical-align:top">
+        <div id="ac-sites-${h(u.id)}">${checks}</div>
+        <div id="ac-note-${h(u.id)}" class="u-muted" style="font-size:.74rem;${scopable ? 'display:none' : ''}">✓ Sees all sites (role not site-scoped)</div>
+      </td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="3" style="padding:12px;text-align:center;color:var(--text-muted)">This client has no active users.</td></tr>';
+  const policyLine = r.r2_enabled
+    ? `<span style="color:var(--success-strong,#0C8E6D);font-weight:600">Scoping ON</span> — scoped roles: <b>${h((r.scoped_roles || []).map(roleLabel).join(', ') || 'none')}</b>.`
+    : `<span style="color:#b45309;font-weight:600">Scoping OFF</span> — site limits are saved but not enforced until you turn scoping on (Settings → Site Visibility).`;
+  openModal('Access configuration · ' + h(r.client?.display_name || r.client?.name || ''),
+    `<div style="font-size:.82rem;color:var(--text-muted);margin-bottom:10px">${policyLine} <b>Client Admin</b> always sees every site. A site-scoped role needs at least one site. The client must keep at least one Client Admin.</div>
+     <div style="overflow:auto;max-height:400px;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:.85rem"><thead><tr style="text-align:left;color:var(--text-muted);font-size:.72rem"><th style="padding:8px">User</th><th style="padding:8px">Role</th><th style="padding:8px">Assigned sites</th></tr></thead><tbody>${rows}</tbody></table></div>`,
+    `<button class="btn btn-secondary" ${dataAct('clientLocations', id)}>← Back to sites</button><button class="btn btn-primary" ${dataAct('accessConfigSave', id)}>Save configuration</button>`);
+}
+// Enable/disable a row's site checkboxes when its role changes (scopable roles only).
+function accessCfgRoleChanged(uid) {
+  const cfg = APP._accessCfg; if (!cfg) return;
+  const sel = document.getElementById('ac-role-' + uid); if (!sel) return;
+  const scopable = (cfg.scopable || []).includes(sel.value);
+  document.querySelectorAll('.ac-site[data-uid="' + uid + '"]').forEach(c => { c.disabled = !scopable; });
+  const note = document.getElementById('ac-note-' + uid);
+  if (note) note.style.display = scopable ? 'none' : '';
+}
+async function accessConfigSave(id) {
+  const cfg = APP._accessCfg; if (!cfg) return;
+  const users = (cfg.users || []).map(u => {
+    const role = (document.getElementById('ac-role-' + u.id) || {}).value || u.role;
+    const scopable = (cfg.scopable || []).includes(role);
+    const site_ids = scopable ? Array.from(document.querySelectorAll('.ac-site[data-uid="' + u.id + '"]:checked')).map(c => c.value) : [];
+    return { user_id: u.id, role, site_ids };
+  });
+  // Client-side mirrors of the server guards, for an instant, friendly message.
+  if (!users.some(u => u.role === 'client_admin')) { showToast('Keep at least one Client Admin for this client.', 'error'); return; }
+  const scoped = cfg.scoped || [];
+  const missing = users.find(u => scoped.includes(u.role) && u.site_ids.length === 0);
+  if (missing) { const nm = (cfg.users.find(x => x.id === missing.user_id) || {}).name || missing.user_id; showToast(`${nm} is a site-scoped role — assign at least one site.`, 'error'); return; }
+  const res = await api('/clients/' + id + '/access-config', { method: 'PUT', body: JSON.stringify({ users }) }).catch(() => null);
+  if (res && res.ok) { showToast(`Saved access for ${res.updated} user${res.updated === 1 ? '' : 's'}`, 'success'); accessConfig(id); }
+  else if (res !== null) showToast((res && res.error) || 'Could not save', 'error');
 }
 async function retagOrdersBucket(fromKey, selId) {
   const a = APP._ordAudit; if (!a) return;

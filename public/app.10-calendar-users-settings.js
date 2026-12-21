@@ -745,14 +745,17 @@ async function editUserModal(id) {
   // see). Only meaningful while Multi-Site R2 is on; harmless to set beforehand.
   // Only site-restricted roles get a site-access list; a client_admin has an all-sites
   // view of their client, so assigning sites wouldn't restrict them.
-  const SITE_RESTRICTED = ['client_user', 'site_admin'];
+  // Which roles are site-scoped is a configured policy (Settings → Site Visibility), so read it
+  // rather than hardcoding — otherwise scoping Client Approvers wouldn't offer them a site list.
+  const _pol = await api('/admin/site-visibility').catch(() => null);
+  const SITE_RESTRICTED = (_pol && Array.isArray(_pol.scoped_roles) && _pol.scoped_roles.length) ? _pol.scoped_roles : ['client_user', 'site_admin'];
   const curSites = SITE_RESTRICTED.includes(u.role) ? (((await api('/users/' + id + '/sites').catch(() => null)) || {}).site_ids || []) : [];
   const clientSites = SITE_RESTRICTED.includes(u.role) && u.client_id ? locations.filter(l => l.client_id === u.client_id) : [];
   const siteAccessBlock = clientSites.length ? `
      <div class="form-group" style="border-top:1px solid var(--border);padding-top:12px">
        <label>Site access <span style="font-weight:400;color:var(--text-muted);font-size:.76rem">(which sites this user may order to / see — applies when Multi-Site is on)</span></label>
        <div style="background:var(--bg-subtle,rgba(127,127,127,.08));border:1px solid var(--border);border-radius:6px;padding:7px 10px;margin-bottom:8px;font-size:.78rem;color:var(--text-muted);line-height:1.4">
-         Only <b>Client User</b> and <b>Site Admin</b> are restricted to the sites ticked here. Client Admins and Approvers always see every site of their company — no need to assign them.
+         Only site-scoped roles (per Settings → Site Visibility) are restricted to the sites ticked here. Client Admins always see every site of their company — no need to assign them.
        </div>
        <div style="display:flex;gap:6px;align-items:stretch;margin-bottom:6px">
          <input type="text" id="eu-site-filter" placeholder="Filter sites…" oninput="window.__euSiteFilter&&window.__euSiteFilter(this.value)"

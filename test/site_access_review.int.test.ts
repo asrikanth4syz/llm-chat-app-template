@@ -155,3 +155,43 @@ describe("site-visibility tenant review", () => {
     expect((r.at_risk || []).length).toBe(0);
   });
 });
+
+describe("access configuration console", () => {
+  it("GET returns the editable matrix; a client role is 403", async () => {
+    const r = await (await get("/api/clients/cR/access-config", superTok)).json() as any;
+    expect(r.client_admin_count).toBeGreaterThanOrEqual(1);
+    expect(r.client_roles).toContain("client_admin");
+    const site = (r.users || []).find((u: any) => u.id === "uSite");
+    expect(site.role).toBe("site_admin");
+    expect(site.site_ids).toContain("sR1");
+    expect((await get("/api/clients/cR/access-config", cliTok)).status).toBe(403); // client_admin is a client role, not internal
+  });
+
+  it("PUT applies role + site assignment changes", async () => {
+    const res = await put("/api/clients/cR/access-config", { users: [{ user_id: "uApp", role: "site_admin", site_ids: ["sR2"] }] }, superTok);
+    expect(res.status).toBe(200);
+    const row = await db().prepare("SELECT role FROM users WHERE id='uApp'").first() as any;
+    expect(row.role).toBe("site_admin");
+    const asg = await db().prepare("SELECT site_id FROM user_sites WHERE user_id='uApp'").all() as any;
+    expect(asg.results.map((x: any) => String(x.site_id))).toContain("sR2");
+  });
+
+  it("refuses removing the client's last Client Admin", async () => {
+    const res = await put("/api/clients/cR/access-config", { users: [
+      { user_id: "uAdm", role: "site_admin", site_ids: ["sR1"] },
+      { user_id: "uCLI", role: "site_admin", site_ids: ["sR1"] },
+    ] }, superTok);
+    expect(res.status).toBe(409);
+    expect((await res.json() as any).code).toBe("E_NO_CLIENT_ADMIN");
+  });
+
+  it("refuses a site-scoped role with no site assigned", async () => {
+    const res = await put("/api/clients/cR/access-config", { users: [{ user_id: "uUser", role: "site_admin", site_ids: [] }] }, superTok);
+    expect(res.status).toBe(400);
+    expect((await res.json() as any).code).toBe("E_SCOPED_NO_SITE");
+  });
+
+  it("PUT is forbidden to a client role", async () => {
+    expect((await put("/api/clients/cR/access-config", { users: [] }, cliTok)).status).toBe(403);
+  });
+});

@@ -3990,8 +3990,10 @@ async function handleMultisiteFlag(request: Request, env: Env): Promise<Response
 async function handleSiteVisibilityPolicy(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
-  if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
+  // Reading the policy is not sensitive — internal admins need it (the user form + access
+  // console read the scoped-role set). Changing it stays super-admin only.
   if (request.method === "PUT") {
+    if (user!.role !== "super_admin") return json({ error: "Forbidden" }, 403);
     const su = await requireStepUp(env, user!); if (su) return su; // changing who-sees-what is sensitive
     const body = await request.json().catch(() => ({})) as { enabled?: boolean; scoped_roles?: string[] };
     if (typeof body.enabled !== "boolean") return json({ error: "enabled (boolean) is required" }, 400);
@@ -4002,6 +4004,8 @@ async function handleSiteVisibilityPolicy(request: Request, env: Env): Promise<R
     await setConfig(env, "site_scope_roles", roles.join(","), user!.sub);
     await setConfig(env, "multisite_r2", body.enabled ? "1" : "0", user!.sub);
     await audit(env, user, "UPDATE", "feature_flag", "site_visibility", undefined, `${body.enabled ? "on" : "off"} · scoped: ${roles.join(",") || "none"}`);
+  } else if (!CLIENT_ADMIN_ROLES.includes(user!.role)) {
+    return json({ error: "Forbidden" }, 403);
   }
   return json({ enabled: await multisiteR2Enabled(env), scoped_roles: [...await siteScopedRoles(env)], scopable_roles: SCOPABLE_CLIENT_ROLES });
 }
@@ -8594,6 +8598,7 @@ export default {
       if (path.match(/^\/api\/clients\/[^/]+\/locations$/) && method==="GET")  return handleListClientLocations(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/sites-overview$/) && method==="GET")  return handleSitesOverview(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/site-access-review$/) && method==="GET")  return handleSiteAccessReview(request,env,path);
+      if (path.match(/^\/api\/clients\/[^/]+\/access-config$/) && (method==="GET"||method==="PUT")) return handleClientAccessConfig(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/orders-site-audit$/) && method==="GET")  return handleClientOrdersSiteAudit(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/retag-orders$/) && method==="POST") return handleRetagOrders(request,env,path);
       if (path.match(/^\/api\/clients\/[^/]+\/order-locations$/) && method==="GET") return handleOrderLocations(request,env,path);
@@ -15188,6 +15193,90 @@ async function handleSiteAccessReview(request: Request, env: Env, path: string):
     scopable_roles: SCOPABLE_CLIENT_ROLES,
     client: { id: client.id, name: client.name, display_name: client.display_name },
     sites: siteRows.map(s => ({ id: s.id, display_name: s.display_name, site_code: s.site_code, label: siteLabel(String(s.id)) })),
+    users,
+  });
+}
+
+// GET/PUT /api/clients/:id/access-config — the per-client Access Configuration console.
+// GET (internal admins): every active user with role + assigned sites, the client's sites, and
+// the configured scoped-role policy. PUT (super admin + step-up): apply role + site assignments
+// in one audited pass, enforcing (a) the client keeps >=1 Client Admin and (b) any user whose
+// resulting role is site-scoped has at least one site. Client Admin is always all-sites.
+async function handleClientAccessConfig(request: Request, env: Env, path: string): Promise<Response> {
+  const user = await getUser(request, env);
+  const denied = requireUser(user); if (denied) return denied;
+  if (!CLIENT_ADMIN_ROLES.includes(user!.role)) return json({ error: "Forbidden" }, 403);
+  await ensureClientLocationSchema(env); await ensureUserSitesSchema(env);
+  const id = path.split("/").slice(-2)[0]; // /api/clients/:id/access-config
+  const client = await env.DB.prepare("SELECT id, name, display_name FROM clients WHERE id=?").bind(id).first() as Record<string, unknown> | null;
+  if (!client) return json({ error: "Client not found" }, 404);
+  const scoped = await siteScopedRoles(env);
+  const { results: siteRows } = await env.DB.prepare(
+    "SELECT id, display_name, site_code FROM client_locations WHERE client_id=? AND active=1 ORDER BY is_default DESC, display_name"
+  ).bind(id).all() as { results: Array<{ id: string; display_name: string; site_code: string | null }> };
+  const siteIdSet = new Set(siteRows.map(s => String(s.id)));
+
+  if (request.method === "PUT") {
+    if (user!.role !== "super_admin") return json({ error: "Only a super admin may change access configuration." }, 403);
+    const su = await requireStepUp(env, user!); if (su) return su;
+    const body = await request.json().catch(() => ({})) as { users?: Array<{ user_id?: string; role?: string; site_ids?: string[] }> };
+    const changes = Array.isArray(body.users) ? body.users : [];
+    if (!changes.length) return json({ error: "No changes supplied." }, 400);
+    // Current active users of this client (id -> role), to validate the resulting invariants.
+    const { results: cur } = await env.DB.prepare("SELECT id, role FROM users WHERE client_id=? AND active=1").bind(id).all() as { results: Array<{ id: string; role: string }> };
+    const curRole = new Map(cur.map(u => [String(u.id), String(u.role)]));
+    const finalRole = new Map(curRole);
+    // Validate each change up front (reject the whole batch on any problem — no partial writes).
+    for (const c of changes) {
+      const uid2 = String(c.user_id || "");
+      if (!curRole.has(uid2)) return json({ error: `User ${uid2} is not an active member of this client.`, code: "E_NOT_MEMBER" }, 400);
+      const role = String(c.role || "");
+      if (!CLIENT_ROLES.includes(role)) return json({ error: `Invalid client role: ${role}.`, code: "E_BAD_ROLE" }, 400);
+      const sids = Array.isArray(c.site_ids) ? [...new Set(c.site_ids.map(String))] : [];
+      const stray = sids.filter(s => !siteIdSet.has(s));
+      if (stray.length) return json({ error: `Those sites don't belong to this client: ${stray.join(", ")}.`, code: "E_BAD_SITE" }, 400);
+      if (scoped.has(role) && sids.length === 0) return json({ error: `${role} is site-scoped, so it needs at least one site assigned. Assign a site or change the role.`, code: "E_SCOPED_NO_SITE", user_id: uid2 }, 400);
+      finalRole.set(uid2, role);
+    }
+    // Keep at least one Client Admin for the client.
+    if ([...finalRole.values()].filter(r => r === "client_admin").length < 1) {
+      return json({ error: "A client must keep at least one Client Admin. Make someone a Client Admin before removing the last one.", code: "E_NO_CLIENT_ADMIN" }, 409);
+    }
+    // Apply: role (+ org label) then replace the site assignments.
+    const label = String(client.name || "");
+    for (const c of changes) {
+      const uid2 = String(c.user_id), role = String(c.role);
+      const sids = Array.isArray(c.site_ids) ? [...new Set(c.site_ids.map(String))] : [];
+      if (curRole.get(uid2) !== role) {
+        await env.DB.prepare("UPDATE users SET role=?, org=COALESCE(NULLIF(org,''),?) WHERE id=? AND client_id=?").bind(role, label, uid2, id).run();
+      }
+      await env.DB.prepare("DELETE FROM user_sites WHERE user_id=?").bind(uid2).run();
+      // Store assignments only for roles that can be scoped; an all-sites role ignores them.
+      if (SCOPABLE_CLIENT_ROLES.includes(role)) {
+        for (const s of sids) await env.DB.prepare("INSERT OR IGNORE INTO user_sites (user_id, site_id) VALUES (?,?)").bind(uid2, s).run();
+      }
+      await audit(env, user, "ACCESS_CONFIG", "user", uid2, curRole.get(uid2) || "", `${role} · sites: ${SCOPABLE_CLIENT_ROLES.includes(role) ? (sids.join(",") || "none") : "all"}`);
+    }
+    return json({ ok: true, updated: changes.length });
+  }
+
+  // GET — the editable matrix.
+  const { results: userRows } = await env.DB.prepare(
+    "SELECT id, name, role FROM users WHERE client_id=? AND active=1 ORDER BY name COLLATE NOCASE"
+  ).bind(id).all() as { results: Array<{ id: string; name: string; role: string }> };
+  const users = [] as Array<Record<string, unknown>>;
+  for (const u of userRows) {
+    const { results: asg } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(u.id).all() as { results: Array<{ site_id: string }> };
+    users.push({ id: u.id, name: u.name, role: u.role, site_ids: asg.map(a => String(a.site_id)).filter(s => siteIdSet.has(s)) });
+  }
+  return json({
+    client: { id: client.id, name: client.name, display_name: client.display_name },
+    sites: siteRows.map(s => ({ id: s.id, display_name: s.display_name, site_code: s.site_code })),
+    client_roles: CLIENT_ROLES,
+    scoped_roles: [...scoped],
+    scopable_roles: SCOPABLE_CLIENT_ROLES,
+    r2_enabled: await multisiteR2Enabled(env),
+    client_admin_count: await activeClientAdminCount(env, id),
     users,
   });
 }
