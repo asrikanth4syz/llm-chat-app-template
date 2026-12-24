@@ -14989,6 +14989,21 @@ async function siteScopedRoles(env: Env): Promise<Set<string>> {
   return new Set(picked);
 }
 
+// Site assignments for many users in one pass: user_id -> site_id[]. Replaces per-user
+// "SELECT site_id FROM user_sites WHERE user_id=?" N+1 loops. Chunked to stay under the D1
+// bound-parameter cap.
+async function userSitesMap(env: Env, userIds: string[]): Promise<Record<string, string[]>> {
+  const map: Record<string, string[]> = {};
+  const ids = [...new Set(userIds.map(String))];
+  for (let i = 0; i < ids.length; i += 80) {
+    const slice = ids.slice(i, i + 80);
+    const ph = slice.map(() => "?").join(",");
+    const { results } = await env.DB.prepare(`SELECT user_id, site_id FROM user_sites WHERE user_id IN (${ph})`).bind(...slice).all() as { results: Array<{ user_id: string; site_id: string }> };
+    for (const r of results) { const k = String(r.user_id); (map[k] || (map[k] = [])).push(String(r.site_id)); }
+  }
+  return map;
+}
+
 // The site ids a user may act on, or null when unrestricted (internal/ops roles, client admins,
 // and any role not in the configured scoped set). A scoped role is limited to its assigned
 // sites from the join table (+ backfill).
@@ -15125,22 +15140,42 @@ async function handleSitesOverview(request: Request, env: Env, path: string): Pr
   ).bind(id).all();
   const locs = siteFilter ? (locsAll as Array<Record<string, unknown>>).filter(l => siteFilter!.has(String(l.id))) : locsAll;
   const term = ORDER_TERMINAL.map(() => "?").join(",");
+  // Aggregate all per-site metrics in a few GROUP BY queries instead of ~6 queries per site
+  // (N+1 → constant). Chunk the id list so a client with very many sites can't hit the D1
+  // bound-parameter cap.
+  const siteIds = (locs as Array<Record<string, unknown>>).map(l => String(l.id));
+  const openMap: Record<string, number> = {}, awaitMap: Record<string, number> = {},
+        totalMap: Record<string, number> = {}, spendMap: Record<string, number> = {},
+        usersMap: Record<string, number> = {};
+  const apMap: Record<string, { id: string | null; name: string | null }> = {};
+  const chunk = <T,>(a: T[], n: number): T[][] => { const o: T[][] = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
+  for (const ids of chunk(siteIds, 80)) {
+    const ph = ids.map(() => "?").join(",");
+    const { results: oagg } = await env.DB.prepare(
+      `SELECT location_id AS sid,
+              SUM(CASE WHEN status NOT IN (${term}) THEN 1 ELSE 0 END) AS open_n,
+              SUM(CASE WHEN status='PENDING_APPROVAL' THEN 1 ELSE 0 END) AS await_n,
+              COUNT(*) AS total_n,
+              COALESCE(SUM(CASE WHEN status!='CANCELLED' AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now') THEN grand_total ELSE 0 END),0) AS spend_mtd
+         FROM orders WHERE location_id IN (${ph}) GROUP BY location_id`
+    ).bind(...ORDER_TERMINAL, ...ids).all() as { results: Array<{ sid: string; open_n: number; await_n: number; total_n: number; spend_mtd: number }> };
+    for (const r of oagg) { const s = String(r.sid); openMap[s] = Number(r.open_n) || 0; awaitMap[s] = Number(r.await_n) || 0; totalMap[s] = Number(r.total_n) || 0; spendMap[s] = Number(r.spend_mtd) || 0; }
+    const { results: uagg } = await env.DB.prepare(`SELECT site_id AS sid, COUNT(*) AS n FROM user_sites WHERE site_id IN (${ph}) GROUP BY site_id`).bind(...ids).all() as { results: Array<{ sid: string; n: number }> };
+    for (const r of uagg) usersMap[String(r.sid)] = Number(r.n) || 0;
+    const { results: aagg } = await env.DB.prepare(`SELECT sa.site_id AS sid, sa.approver_user_id AS uid, u.name AS name FROM site_approvers sa LEFT JOIN users u ON u.id=sa.approver_user_id WHERE sa.site_id IN (${ph})`).bind(...ids).all() as { results: Array<{ sid: string; uid: string | null; name: string | null }> };
+    for (const r of aagg) apMap[String(r.sid)] = { id: r.uid || null, name: r.name || null };
+  }
   const sites = [] as Array<Record<string, unknown>>;
   let totOpen = 0, totAwait = 0, totSpend = 0;
   for (const l of locs as Array<Record<string, unknown>>) {
     const sid = String(l.id);
-    const open = await env.DB.prepare(`SELECT COUNT(*) AS n FROM orders WHERE location_id=? AND status NOT IN (${term})`).bind(sid, ...ORDER_TERMINAL).first() as { n?: number } | null;
-    const awaiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE location_id=? AND status='PENDING_APPROVAL'").bind(sid).first() as { n?: number } | null;
-    const total = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE location_id=?").bind(sid).first() as { n?: number } | null;
-    const spend = await env.DB.prepare("SELECT COALESCE(SUM(grand_total),0) AS s FROM orders WHERE location_id=? AND status NOT IN ('CANCELLED') AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now')").bind(sid).first() as { s?: number } | null;
-    const users = await env.DB.prepare("SELECT COUNT(*) AS n FROM user_sites WHERE site_id=?").bind(sid).first() as { n?: number } | null;
-    const ap = await env.DB.prepare("SELECT sa.approver_user_id, u.name FROM site_approvers sa LEFT JOIN users u ON u.id=sa.approver_user_id WHERE sa.site_id=?").bind(sid).first() as { approver_user_id?: string; name?: string } | null;
-    const openN = open?.n || 0, awaitN = awaiting?.n || 0, spendN = Number(spend?.s || 0);
+    const openN = openMap[sid] || 0, awaitN = awaitMap[sid] || 0, spendN = spendMap[sid] || 0;
+    const ap = apMap[sid] || { id: null, name: null };
     totOpen += openN; totAwait += awaitN; totSpend += spendN;
     sites.push({
       id: sid, display_name: l.display_name, site_code: l.site_code, city: l.city, is_default: l.is_default,
-      open_orders: openN, awaiting_approval: awaitN, total_orders: total?.n || 0, spend_mtd: spendN,
-      users: users?.n || 0, approver_user_id: ap?.approver_user_id || null, approver_name: ap?.name || null,
+      open_orders: openN, awaiting_approval: awaitN, total_orders: totalMap[sid] || 0, spend_mtd: spendN,
+      users: usersMap[sid] || 0, approver_user_id: ap.id, approver_name: ap.name,
     });
   }
   return json({
@@ -15174,11 +15209,12 @@ async function handleSiteAccessReview(request: Request, env: Env, path: string):
   const { results: userRows } = await env.DB.prepare(
     "SELECT id, name, role FROM users WHERE client_id=? AND active=1 ORDER BY name COLLATE NOCASE"
   ).bind(id).all() as { results: Array<{ id: string; name: string; role: string }> };
+  // Load every user's site assignments in one grouped query instead of one per user (N+1).
+  const asgMap = await userSitesMap(env, userRows.map(u => String(u.id)));
   const users = [] as Array<Record<string, unknown>>;
   for (const u of userRows) {
     const restricted = scopedSet.has(String(u.role));
-    const { results: asg } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(u.id).all() as { results: Array<{ site_id: string }> };
-    const siteIds = asg.map(a => String(a.site_id));
+    const siteIds = asgMap[String(u.id)] || [];
     // Effective visibility: unrestricted roles always see all; a restricted role sees all only
     // while R2 is off — once on, it sees its assigned sites (or NOTHING if assigned none).
     let sees: "all" | "assigned" | "none";
@@ -15264,11 +15300,11 @@ async function handleClientAccessConfig(request: Request, env: Env, path: string
   const { results: userRows } = await env.DB.prepare(
     "SELECT id, name, role FROM users WHERE client_id=? AND active=1 ORDER BY name COLLATE NOCASE"
   ).bind(id).all() as { results: Array<{ id: string; name: string; role: string }> };
-  const users = [] as Array<Record<string, unknown>>;
-  for (const u of userRows) {
-    const { results: asg } = await env.DB.prepare("SELECT site_id FROM user_sites WHERE user_id=?").bind(u.id).all() as { results: Array<{ site_id: string }> };
-    users.push({ id: u.id, name: u.name, role: u.role, site_ids: asg.map(a => String(a.site_id)).filter(s => siteIdSet.has(s)) });
-  }
+  const asgMap = await userSitesMap(env, userRows.map(u => String(u.id)));
+  const users = userRows.map(u => ({
+    id: u.id, name: u.name, role: u.role,
+    site_ids: (asgMap[String(u.id)] || []).filter(s => siteIdSet.has(s)),
+  }));
   return json({
     client: { id: client.id, name: client.name, display_name: client.display_name },
     sites: siteRows.map(s => ({ id: s.id, display_name: s.display_name, site_code: s.site_code })),
