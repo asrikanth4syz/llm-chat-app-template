@@ -1,13 +1,18 @@
-# Revalidate the app shell and its scripts on every load so a redeploy is
-# picked up immediately. `no-cache` still allows cheap ETag 304s — it just
-# forbids using a cached copy without checking with the server first. This
-# fixes "I deployed but the browser still runs the old JS" (the app*.js files
-# are not content-hashed, so without this the browser reuses stale copies).
-/index.html
-  Cache-Control: no-cache
+# The app shell must always be fresh so a redeploy is picked up immediately.
 /
   Cache-Control: no-cache
+/index.html
+  Cache-Control: no-cache
+# Deploy identity — must never be cached.
+/version.json
+  Cache-Control: no-cache
+
+# Scripts and styles are versioned with ?v=<commit-sha>, which CI re-stamps on
+# every deploy (deploy.yml rewrites every ?v= token in index.html to the sha).
+# A new deploy therefore changes each asset URL, so the cached copy is only ever
+# reused when the content is identical — safe to cache hard and skip revalidation.
+# This removes ~20+ per-visit 304 round-trips for the app*.js / app.css bundles.
 /*.js
-  Cache-Control: no-cache
+  Cache-Control: public, max-age=31536000, immutable
 /*.css
-  Cache-Control: no-cache
+  Cache-Control: public, max-age=31536000, immutable
