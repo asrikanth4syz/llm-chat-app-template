@@ -700,10 +700,6 @@ function initApp() {
   if (desired === 'quotations') APP._pendingQuotePage = 'quotations';
   if (hashPage && canAccessPage(hashPage)) navigate(hashPage, { tab: hashTab, fromHash: true });
   else navigate(startPage);
-  // First page is painting from its own (eager or just-loaded) module; now pull the
-  // rest of the feature modules in the background so later navigations and any
-  // cross-module handlers are instant. EAGER_MODULES=true loads them all at once.
-  __preloadModulesSoon();
   // Back/forward and manual hash edits re-route (idempotent: same listener ref).
   window.addEventListener('hashchange', onHashChange);
   loadServerCart();        // reconcile with the server-saved draft cart (cross-device)
@@ -1322,67 +1318,6 @@ const PAGE_MAP = {
   my_sites: 'renderMySites',
 };
 
-// ── Lazy module loading (Phase 1) ───────────────────────────────────────────
-// Each page's render fn lives in a feature module (app.NN-*.js). Only core + the
-// eager modules (app.02 dashboard, app.12 fulfilment — its boot listener) load up
-// front; the rest load on first navigation. window.__MODULES (defined in index.html
-// so CI stamps the ?v=) maps a module key → its versioned URL. PAGE_MODULE maps a
-// page → the module key that defines its render fn (generated from PAGE_MAP).
-// Rollback: set window.EAGER_MODULES = true in index.html to load everything at boot.
-const PAGE_MODULE = {
-  dashboard:'app.02-dashboard', place_order:'app.03-ordering', recurring:'app.21-recurring',
-  my_orders:'app.04-orders-delivery', track_delivery:'app.04-orders-delivery', orders:'app.04-orders-delivery',
-  order_view:'app.04-orders-delivery', client_order:'app.04-orders-delivery', dc_billing:'app.05-billing-inventory',
-  inventory:'app.05-billing-inventory', vendors:'app.06-vendors-procurement', procurement:'app.06-vendors-procurement',
-  dc_manager:'app.06-vendors-procurement', warehouse:'app.07-warehouse-delivery', delivery:'app.07-warehouse-delivery',
-  clients:'app.08-clients-desk-approvals', service_desk:'app.08-clients-desk-approvals', reports:'app.09-reports',
-  exec_bi:'app.09-reports', client_reports:'app.09-reports', approvals:'app.08-clients-desk-approvals',
-  users:'app.10-calendar-users-settings', settings:'app.10-calendar-users-settings', vendor_pos:'app.11-vendor-portal-features',
-  vendor_invoices:'app.11-vendor-portal-features', vendor_payments:'app.11-vendor-portal-features', delivery_routes:'app.11-vendor-portal-features',
-  dunning:'app.11-vendor-portal-features', import_data:'app.11-vendor-portal-features', templates:'app.11-vendor-portal-features',
-  sla_dashboard:'app.11-vendor-portal-features', approval_chains:'app.11-vendor-portal-features', fulfilment:'app.12-fulfilment-staff',
-  staff:'app.12-fulfilment-staff', porter_expenses:'app.12-fulfilment-staff', todays_schedule:'app.12-fulfilment-staff',
-  delivery_calendar:'app.10-calendar-users-settings', consolidated_orders:'app.12-fulfilment-staff', consolidated_report:'app.09-reports',
-  consolidated_due:'app.12-fulfilment-staff', client_budget:'app.02-dashboard', client_consumption:'app.09-reports',
-  my_inventory:'app.03-ordering', orders_inventory:'app.13-orders-inventory', alerts:'app.02-dashboard',
-  pipeline:'app.14-pipeline', next_actions:'app.14-pipeline', over_delivery_audit:'app.14-pipeline',
-  zones:'app.10-calendar-users-settings', catalog:'app.15-catalog', receivables:'app.16-finance',
-  payables:'app.16-finance', reminders:'app.16-finance', reconciliation:'app.16-finance',
-  finance_dashboard:'app.16-finance', finance_setup:'app.16-finance', my_statement:'app.16-finance',
-  my_invoices:'app.16-finance', sales_analytics:'app.17-sales-analytics', sales_details:'app.17-sales-analytics',
-  zoho_dc:'app.16-finance', smart_paste:'app.19-smart-paste', quotations:'app.20-quotes',
-  quote_admin:'app.20-quotes', my_sites:'app.03-ordering',
-};
-const __modPromise = {};
-function __loadMod(key) {
-  if (!key) return Promise.resolve();
-  if (__modPromise[key]) return __modPromise[key];
-  // Already on the page (an eager static <script data-mod>)?
-  if (document.querySelector('script[data-mod="' + key + '"]')) return (__modPromise[key] = Promise.resolve());
-  const url = (window.__MODULES || {})[key];
-  if (!url) return (__modPromise[key] = Promise.resolve());
-  __modPromise[key] = new Promise((resolve) => {
-    const s = document.createElement('script');
-    s.src = url; s.async = false; s.setAttribute('data-mod', key);
-    s.onload = () => resolve();
-    s.onerror = () => { console.error('[lazy] failed to load module', key, url); resolve(); };
-    document.head.appendChild(s);
-  });
-  return __modPromise[key];
-}
-function __loadAllRemaining() {
-  return Promise.all(Object.keys(window.__MODULES || {}).map(__loadMod)).then(() => { window.__allModulesLoaded = true; });
-}
-function __ensureModuleFor(page) { return __loadMod(PAGE_MODULE[page]); }
-// Once the app is interactive, quietly load the rest so later navigations and any
-// cross-module handlers are instant (and the load-on-miss fallbacks rarely fire).
-function __preloadModulesSoon() {
-  if (window.EAGER_MODULES) { __loadAllRemaining(); return; }
-  const go = () => __loadAllRemaining();
-  if ('requestIdleCallback' in window) requestIdleCallback(go, { timeout: 3000 });
-  else setTimeout(go, 1200);
-}
-
 // Phase 2: pages folded into a hub redirect to the hub on their tab, so every
 // existing shortcut / deep link (dashboard tiles, "Open Pipeline →", post-action
 // redirects) lands inside the merged surface instead of a bare standalone page.
@@ -1404,10 +1339,6 @@ function navigate(page, opts = {}) {
   Object.values(APP.charts).forEach(c => { try { c.destroy(); } catch(_) {} });
   APP.charts = {};
   APP.page = page;
-  // Guards a lazy render against a faster navigation: a slow module load must not
-  // paint a stale page over a newer one. Each navigate bumps the token; the async
-  // render only writes if its token is still current.
-  const navToken = (APP._navSeq = (APP._navSeq || 0) + 1);
   // Desired initial tab for a tabbed-hub page (Orders / Deliveries). The hub
   // renderer reads this (or the URL hash) to pick which tab to open with.
   APP._navTab = opts.tab || null;
@@ -1429,29 +1360,9 @@ function navigate(page, opts = {}) {
 
   // PAGE_MAP holds render-function names (not references) so the map can be built
   // in core before those functions load from later split files; resolve at nav time.
-  // The render fn lives in a feature module that may still be loading, so ensure
-  // the page's module first, then resolve + call. A fresher navigation wins.
-  const fnName = PAGE_MAP[page];
-  const render = () => {
-    if (APP._navSeq !== navToken) return true; // superseded — let the newer nav paint
-    const fn = window[fnName];
-    if (typeof fn === 'function') { fn(main); return true; }
-    return false;
-  };
-  __ensureModuleFor(page).then(() => {
-    if (APP._navSeq !== navToken) return;
-    try { if (render()) return; }
-    catch (err) {
-      console.error('[lazy] render threw; loading all modules then retrying', page, err);
-    }
-    // Render fn still missing (or threw) — the page may draw from several modules.
-    // Load everything, then try once more; only then fall back to notImplemented.
-    __loadAllRemaining().then(() => {
-      if (APP._navSeq !== navToken) return;
-      try { if (render()) return; } catch (e2) { console.error('[lazy] render failed after full load', page, e2); }
-      main.innerHTML = notImplemented(page);
-    });
-  });
+  const fn = window[PAGE_MAP[page]];
+  if (typeof fn === 'function') fn(main);
+  else main.innerHTML = notImplemented(page);
 
   ensureClientFAB();
   closeMobileSidebar();
@@ -1981,12 +1892,7 @@ function _dispatchAct(e) {
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const fn = window[el.dataset.act];
-  if (typeof fn !== 'function') {
-    // Handler not resolved yet — its module may still be lazy. Load everything
-    // once, then replay this event so the click isn't silently dropped.
-    if (window.__MODULES && !window.__allModulesLoaded && !el.__lzr) { el.__lzr = 1; __loadAllRemaining().then(() => _dispatchAct(e)); }
-    return;
-  }
+  if (typeof fn !== 'function') return;
   if (el.hasAttribute('data-prevent')) e.preventDefault();
   if (el.hasAttribute('data-stop')) e.stopPropagation();
   let args = [];
@@ -2041,11 +1947,7 @@ document.addEventListener('keydown', e => {
 // optional data-val (pass the element's value) and data-el (pass the element).
 function _runData(el, attr) {
   const fn = window[el.getAttribute(attr)];
-  if (typeof fn !== 'function') {
-    // Handler not resolved yet — load all modules once, then replay.
-    if (window.__MODULES && !window.__allModulesLoaded && !el.__lzr) { el.__lzr = 1; __loadAllRemaining().then(() => _runData(el, attr)); }
-    return;
-  }
+  if (typeof fn !== 'function') return;
   let args = [];
   if (el.dataset.args) { try { args = JSON.parse(el.dataset.args); } catch { /* ignore */ } }
   if (el.hasAttribute('data-val')) args.push(el.value);

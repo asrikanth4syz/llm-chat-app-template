@@ -1218,47 +1218,32 @@
 </div>
 
 <!-- app.js was split into ordered domain modules (classic scripts share one global
-     scope, so load order is preserved and inline onclick handlers keep working).
-     Only core + the default-page module (dashboard) + the fulfilment module (which
-     wires a boot-time listener) load eagerly; the other feature modules load on first
-     use (see __loadMod / PAGE_MODULE in app.01-core.js), with an idle preload pulling
-     the rest shortly after first paint. The manifest below maps each module key to its
-     versioned URL; CI (deploy.yml) stamps every ?v= to the commit sha, so lazy chunks
-     are cache-busted + immutable-cached like the eager ones.
-     Rollback: set window.EAGER_MODULES = true to load every module up front. -->
-<script>
-  window.EAGER_MODULES = false;
-  window.__MODULES = {
-    "app.01-core": "app.01-core.js?v=1",
-    "app.02-dashboard": "app.02-dashboard.js?v=1",
-    "app.03-ordering": "app.03-ordering.js?v=1",
-    "app.04-orders-delivery": "app.04-orders-delivery.js?v=1",
-    "app.05-billing-inventory": "app.05-billing-inventory.js?v=1",
-    "app.06-vendors-procurement": "app.06-vendors-procurement.js?v=1",
-    "app.07-warehouse-delivery": "app.07-warehouse-delivery.js?v=1",
-    "app.08-clients-desk-approvals": "app.08-clients-desk-approvals.js?v=1",
-    "app.09-reports": "app.09-reports.js?v=1",
-    "app.10-calendar-users-settings": "app.10-calendar-users-settings.js?v=1",
-    "app.11-vendor-portal-features": "app.11-vendor-portal-features.js?v=1",
-    "app.12-fulfilment-staff": "app.12-fulfilment-staff.js?v=1",
-    "app.13-orders-inventory": "app.13-orders-inventory.js?v=1",
-    "app.14-pipeline": "app.14-pipeline.js?v=1",
-    "app.15-catalog": "app.15-catalog.js?v=1",
-    "app.16-finance": "app.16-finance.js?v=1",
-    "app.17-sales-analytics": "app.17-sales-analytics.js?v=1",
-    "app.18-order-operator": "app.18-order-operator.js?v=1",
-    "app.19-smart-paste": "app.19-smart-paste.js?v=1",
-    "app.20-quotes": "app.20-quotes.js?v=1",
-    "app.21-recurring": "app.21-recurring.js?v=1",
-    "app.22-billing-tracker": "app.22-billing-tracker.js?v=1"
-  };
-</script>
-<script defer src="app.01-core.js?v=20261209a" data-mod="app.01-core"></script>
-<script defer src="app.02-dashboard.js?v=20261024c" data-mod="app.02-dashboard"></script>
-<script defer src="app.12-fulfilment-staff.js?v=20261008a" data-mod="app.12-fulfilment-staff"></script>
+     scope, so load order is preserved and inline onclick handlers keep working). -->
+<script defer src="app.01-core.js?v=20261209a"></script>
+<script defer src="app.02-dashboard.js?v=20261024c"></script>
+<script defer src="app.03-ordering.js?v=20261030a"></script>
 <script type="module" src="mo-status.js?v=20261025c"></script>
 <script type="module" src="order-recon.js?v=20261025d"></script>
 <script type="module" src="client-order.js?v=20261030b"></script>
+<script defer src="app.04-orders-delivery.js?v=20261112a"></script>
+<script defer src="app.05-billing-inventory.js?v=20261013a"></script>
+<script defer src="app.06-vendors-procurement.js?v=20261024a"></script>
+<script defer src="app.07-warehouse-delivery.js?v=20261028b"></script>
+<script defer src="app.08-clients-desk-approvals.js?v=20261031c"></script>
+<script defer src="app.09-reports.js?v=20261008c"></script>
+<script defer src="app.10-calendar-users-settings.js?v=20260927n"></script>
+<script defer src="app.11-vendor-portal-features.js?v=20261008a"></script>
+<script defer src="app.12-fulfilment-staff.js?v=20261008a"></script>
+<script defer src="app.13-orders-inventory.js?v=20260924a"></script>
+<script defer src="app.14-pipeline.js?v=20261024c"></script>
+<script defer src="app.15-catalog.js?v=20261013a"></script>
+<script defer src="app.16-finance.js?v=20261209a"></script>
+<script defer src="app.17-sales-analytics.js?v=20261209a"></script>
+<script defer src="app.18-order-operator.js?v=20261008a"></script>
+<script defer src="app.19-smart-paste.js?v=20261010a"></script>
+<script defer src="app.20-quotes.js?v=20261029a"></script>
+<script defer src="app.21-recurring.js?v=20261119a"></script>
+<script defer src="app.22-billing-tracker.js?v=20261129c"></script>
 
 <!-- Demo modal JS (self-contained, no conflicts with app.js) -->
 <script defer src="demo.js?v=1"></script>
