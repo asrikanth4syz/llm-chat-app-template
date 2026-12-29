@@ -2,7 +2,26 @@ import { describe, it, expect } from "vitest";
 import {
   hashPassword, verifyPassword, needsRehash,
   secureOtp, hashOtp, verifyOtp, ctEq,
+  configurePbkdf2, activePbkdf2Iters, PBKDF2_MAX_ITERS, PBKDF2_DEFAULT_ITERS,
 } from "../src/auth_crypto";
+
+describe("PBKDF2 iteration clamp (Cloudflare Workers caps at 100k)", () => {
+  it("never configures an active cost above the Workers ceiling", () => {
+    expect(PBKDF2_MAX_ITERS).toBe(100000);
+    expect(PBKDF2_DEFAULT_ITERS).toBeLessThanOrEqual(PBKDF2_MAX_ITERS);
+    configurePbkdf2("600000"); // the old prod value that threw "iteration counts above 100000…"
+    expect(activePbkdf2Iters()).toBe(100000);
+    configurePbkdf2(100000);
+    expect(activePbkdf2Iters()).toBe(100000);
+  });
+  it("new hashes carry an iteration count within the ceiling", async () => {
+    configurePbkdf2("600000");
+    const h = await hashPassword("a-sufficiently-long-password");
+    const iters = Number(h.split(":")[1]);
+    expect(iters).toBeLessThanOrEqual(100000);
+    expect(await verifyPassword("a-sufficiently-long-password", h)).toBe(true);
+  });
+});
 
 describe("password hashing", () => {
   it("round-trips a password in the v2 format", async () => {

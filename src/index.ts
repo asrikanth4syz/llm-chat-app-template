@@ -8346,7 +8346,7 @@ export default {
   },
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    configurePbkdf2(env.PBKDF2_ITERS); // prod default 600k; test/dev may lower it via env
+    configurePbkdf2(env.PBKDF2_ITERS); // clamped to the Workers 100k ceiling in configurePbkdf2
     if (request.method === "OPTIONS") return withSecurityHeaders(cors());
     // Public, token-gated gifting sample approval page (no login) — before static assets.
     if (url.pathname.startsWith("/gift-approve/")) return withSecurityHeaders(await handleGiftApprove(request, env, url));
@@ -8962,10 +8962,7 @@ export default {
       return withSecurityHeaders(await route());
     } catch (err) {
       console.error(err);
-      // TEMP DIAGNOSTIC (remove after): surface the real error so a blocked user can
-      // report the exact cause. Truncated; no stack. Revert to the plain message once
-      // the failing path is identified.
-      return withSecurityHeaders(json({ error: "Internal server error — " + String((err as Error)?.message || err).slice(0, 200) }, 500));
+      return withSecurityHeaders(json({ error: "Internal server error" }, 500));
     }
   },
 } satisfies ExportedHandler<Env>;

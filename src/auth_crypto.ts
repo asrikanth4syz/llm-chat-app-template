@@ -7,7 +7,13 @@
 // they still verify, and callers can upgrade them to the current parameters on
 // the next successful sign-in (see needsRehash).
 
-export const PBKDF2_DEFAULT_ITERS = 600000; // OWASP floor for PBKDF2-HMAC-SHA256 — the production cost
+// Cloudflare Workers HARD-CAPS PBKDF2 at 100,000 iterations: crypto.subtle.deriveBits
+// throws "Pbkdf2 failed: iteration counts above 100000 are not supported" for anything
+// higher (the local test workerd does not enforce this, so it only bites in production).
+// 100k is therefore the platform ceiling — OWASP would prefer 600k, but that is not
+// achievable here without a WASM KDF, which the per-request CPU budget rules out.
+export const PBKDF2_MAX_ITERS = 100000;     // Cloudflare Workers runtime limit — never exceed
+export const PBKDF2_DEFAULT_ITERS = 100000; // active cost for new hashes (== the platform max)
 export const PBKDF2_LEGACY = 100000;        // cost used by pre-v2 hashes
 const OTP_ITERS = 100000;                   // one-time codes: short-lived + attempt-capped, so a lighter cost is fine
 
@@ -18,7 +24,9 @@ const OTP_ITERS = 100000;                   // one-time codes: short-lived + att
 let PW_ITERS = PBKDF2_DEFAULT_ITERS;
 export function configurePbkdf2(iters?: number | string | null): void {
   const n = typeof iters === "string" ? parseInt(iters, 10) : iters;
-  if (n && n >= 1000) PW_ITERS = n;
+  // Clamp to the Workers ceiling: a configured value above it (e.g. the old 600000)
+  // would make crypto.subtle.deriveBits throw at hash time in production.
+  if (n && n >= 1000) PW_ITERS = Math.min(n, PBKDF2_MAX_ITERS);
 }
 export function activePbkdf2Iters(): number { return PW_ITERS; }
 
@@ -59,7 +67,9 @@ export async function verifyPassword(pw: string, stored: string): Promise<boolea
   let iters = PBKDF2_LEGACY, saltHex = "", hashHex = "";
   if (stored.startsWith("v2:")) {
     const p = stored.split(":");
-    iters = parseInt(p[1], 10) || PBKDF2_DEFAULT_ITERS;
+    // Clamp to the Workers ceiling so a stored count above it fails auth cleanly
+    // instead of throwing a 500 (such hashes can't have been created here anyway).
+    iters = Math.min(parseInt(p[1], 10) || PBKDF2_DEFAULT_ITERS, PBKDF2_MAX_ITERS);
     saltHex = p[2] || "";
     hashHex = p[3] || "";
   } else {

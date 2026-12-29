@@ -67,6 +67,6 @@
 		"MSG91_AUTH_KEY": "",
 		"OTP_EXPIRY_MINUTES": "5",
 		"OTP_ENABLED": "false",
-		"PBKDF2_ITERS": "600000"
+		"PBKDF2_ITERS": "100000"
 	}
 }
