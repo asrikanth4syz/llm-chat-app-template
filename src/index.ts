@@ -8962,7 +8962,10 @@ export default {
       return withSecurityHeaders(await route());
     } catch (err) {
       console.error(err);
-      return withSecurityHeaders(json({ error: "Internal server error" }, 500));
+      // TEMP DIAGNOSTIC (remove after): surface the real error so a blocked user can
+      // report the exact cause. Truncated; no stack. Revert to the plain message once
+      // the failing path is identified.
+      return withSecurityHeaders(json({ error: "Internal server error — " + String((err as Error)?.message || err).slice(0, 200) }, 500));
     }
   },
 } satisfies ExportedHandler<Env>;
