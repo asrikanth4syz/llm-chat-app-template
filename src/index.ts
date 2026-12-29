@@ -18557,11 +18557,23 @@ async function handleListUsers(request: Request, env: Env): Promise<Response> {
   return json(results);
 }
 
+// token_version (session revocation) and step_up_until (step-up re-auth) are NOT in
+// any migration — they are added only by the post-response self-heal (fixCategoryNames,
+// run via ctx.waitUntil AFTER the handler). A handler that WRITES token_version (an admin
+// password reset / role change / deactivate always does) therefore races a cold or
+// drifted prod schema and 500s with "no such column: token_version". Ensure both columns
+// synchronously before any such write. Idempotent; a no-op once the columns exist.
+async function ensureUserAuthColumns(env: Env): Promise<void> {
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0").run(); } catch { /* column already exists */ }
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN step_up_until TEXT").run(); } catch { /* column already exists */ }
+}
+
 async function handleCreateUser(request: Request, env: Env): Promise<Response> {
   const user = await getUser(request, env);
   const denied = requireUser(user); if (denied) return denied;
   if (user!.role !== "super_admin") return json({error:"Forbidden"}, 403);
   const body = await request.json() as Record<string,string>;
+  await ensureUserAuthColumns(env); // step-up (below) reads step_up_until; the insert path touches these too
   // H2: creating a privileged-role user is a sensitive action — require a recent step-up
   // re-auth (no-op unless mfa_required is on).
   if (MFA_REQUIRED_ROLES.has(String(body.role))) { const su = await requireStepUp(env, user!); if (su) return su; }
@@ -18620,6 +18632,7 @@ async function handlePatchUser(request: Request, env: Env, path: string): Promis
   const id = path.split("/").pop()!;
   const body = await request.json() as {active?:number;role?:string;password?:string;name?:string;email?:string;org?:string;client_id?:string;location_id?:string;vendor_id?:string};
   await ensureClientLocationSchema(env);
+  await ensureUserAuthColumns(env); // this handler writes token_version — guarantee it exists
   // Item 1: never leave a client with zero active Client Admins. Flag-gated, so current
   // behaviour is the instant fallback when client_admin_promotion is off.
   if (await clientAdminPromotionEnabled(env)) {
@@ -18699,7 +18712,12 @@ async function handlePatchUser(request: Request, env: Env, path: string): Promis
     await env.DB.prepare(`UPDATE users SET ${updates.join(",")} WHERE id=?`).bind(...vals).run();
   } catch (e) {
     if (String(e).includes("UNIQUE")) return json({error:"Email already in use by another user"}, 409);
-    throw e;
+    // Belt-and-suspenders: if the write hit a missing self-healed column (e.g.
+    // token_version on a drifted prod schema), add it and retry once.
+    if (/no such column/i.test(String(e))) {
+      await ensureUserAuthColumns(env);
+      await env.DB.prepare(`UPDATE users SET ${updates.join(",")} WHERE id=?`).bind(...vals).run();
+    } else { throw e; }
   }
   await audit(env, user, "UPDATE", "user", id, undefined, JSON.stringify({active:body.active,role:body.role,name:body.name,email:body.email,org:body.org,password_reset:!!body.password}));
   return json({id});
