@@ -139,9 +139,27 @@ forward to `main` (a clean fast-forward — don't rewind/force-push `main`).
 
 ## Gotchas learned the hard way
 
-- **Lazy-loading the SPA modules broke prod** (Dec 2026): splitting the 22 scripts
-  to load on demand caused an out-of-order top-level reference after login. Reverted.
-  The classic-script shared-global architecture assumes fixed, full, in-order load.
+- **Lazy-loading the SPA modules is NOT viable without a refactor** (proven Dec 2026,
+  twice). The 22 modules are a dense **bidirectional dependency mesh**, not a layered
+  DAG: there is no self-contained subset to load first.
+  - `h()` — the HTML-escape helper used ~30× in **core** (`buildNav`, `statusBadge`,
+    `pageHeader`, `tileHtml`) — is defined in **`app.03-ordering.js`**, so core-alone
+    throws `h is not defined` at boot.
+  - The default page **dashboard (`app.02`)** calls into `app.08`, `app.09`, `app.14`,
+    `app.16`, `app.17` at render time (all higher-index), so even "prefix" loading
+    (load 02…N in order) can't avoid pulling essentially everything on the first paint.
+  - The boot entry point (`DOMContentLoaded → tryAutoLogin()`) also lived in a feature
+    module (`app.12`), not core.
+  - A differential harness (every module prefix must execute cleanly + boot each role
+    and navigate every page, lazy vs fully-eager) is the right gate — it caught both
+    the top-level-order break and the render-time `h` break. Pre-login smoke alone does
+    **not** catch these; you must test a **logged-in** session.
+  - Prerequisite before any future attempt: extract a shared **foundation layer**
+    (pure helpers like `h`/formatters, the boot trigger, and the cross-module render
+    entry points) into core so a real dependency DAG exists. Until then: keep all 22
+    scripts eager + `defer`d (the shipped state). `defer` already makes them
+    non-blocking; the only unachieved win is skipping unused modules, which the mesh
+    prevents safely.
 - **README.md is the stale upstream template** ("LLM Chat Application Template") —
   not SmartPantry. Use `docs/FEATURES.md` as the real overview; consider replacing
   the README.
