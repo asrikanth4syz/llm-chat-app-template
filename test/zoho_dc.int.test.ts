@@ -188,3 +188,36 @@ describe("Zoho Delivery Challans register", () => {
     expect(body.missing_secrets.length).toBeGreaterThan(0);
   });
 });
+
+describe("invoiced-status filter (server-side pending)", () => {
+  const nums = (b: any) => b.rows.map((r: any) => r.dc_number).sort();
+  it("invoiced=open returns Not + Partial (pending) only", async () => {
+    const b = await (await get(`${LIST}?invoiced=open`, finTok)).json() as any;
+    expect(nums(b)).toEqual(["DC-00049", "DC-00050"]); // z3 partial + z2 not_invoiced
+    expect(b.total_matched).toBe(2);
+  });
+  it("invoiced=not returns Not-invoiced only", async () => {
+    const b = await (await get(`${LIST}?invoiced=not`, finTok)).json() as any;
+    expect(nums(b)).toEqual(["DC-00050"]);
+  });
+  it("invoiced=part returns Partially-invoiced only", async () => {
+    const b = await (await get(`${LIST}?invoiced=part`, finTok)).json() as any;
+    expect(nums(b)).toEqual(["DC-00049"]);
+  });
+  it("invoiced=inv returns Invoiced only", async () => {
+    const b = await (await get(`${LIST}?invoiced=inv`, finTok)).json() as any;
+    expect(nums(b)).toEqual(["DC-00044", "DC-00051"]);
+  });
+  it("combines with month (pending in a given month)", async () => {
+    const b = await (await get(`${LIST}?invoiced=open&month=2026-11`, finTok)).json() as any;
+    expect(nums(b)).toEqual(["DC-00049", "DC-00050"]);
+  });
+  it("openx excludes rows flagged deleted-in-Zoho", async () => {
+    await db().prepare("UPDATE zoho_delivery_challans SET missing_in_zoho=1 WHERE zoho_dc_id='z2'").run().catch(() => {});
+    const open = await (await get(`${LIST}?invoiced=open`, finTok)).json() as any;
+    const openx = await (await get(`${LIST}?invoiced=openx`, finTok)).json() as any;
+    expect(nums(open)).toContain("DC-00050");   // z2 still counts as pending
+    expect(nums(openx)).not.toContain("DC-00050"); // but excluded once flagged deleted
+    await db().prepare("UPDATE zoho_delivery_challans SET missing_in_zoho=0 WHERE zoho_dc_id='z2'").run().catch(() => {});
+  });
+});

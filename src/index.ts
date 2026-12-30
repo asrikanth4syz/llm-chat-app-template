@@ -2882,6 +2882,17 @@ async function handleZohoDCList(request: Request, env: Env): Promise<Response> {
   if (months.length === 1) { where.push("z.ym = ?"); binds.push(months[0]); }
   else if (months.length > 1) { where.push(`z.ym IN (${months.map(() => "?").join(",")})`); binds.push(...months); }
   if (q) { where.push("(LOWER(z.dc_number) LIKE ? OR LOWER(z.customer_name) LIKE ? OR LOWER(z.invoice_numbers) LIKE ?)"); binds.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+  // Invoiced-status filter, applied server-side so "pending" (Not / Partial) is complete
+  // across ALL history instead of only within the newest-N row window. Keys mirror the
+  // register's chips and the client's _zdcInvKey mapping (invoiced / partially_invoiced /
+  // else → not). Literal SQL only (no binds) so the bind array stays aligned.
+  const inv = (url.searchParams.get("invoiced") || "").trim().toLowerCase();
+  const INV = "LOWER(COALESCE(z.invoiced_status,''))";
+  if (inv === "inv")        where.push(`${INV} = 'invoiced'`);
+  else if (inv === "part")  where.push(`${INV} = 'partially_invoiced'`);
+  else if (inv === "not")   where.push(`${INV} NOT IN ('invoiced','partially_invoiced')`);
+  else if (inv === "open")  where.push(`${INV} <> 'invoiced'`);                                    // Not + Partial (pending)
+  else if (inv === "openx") where.push(`${INV} <> 'invoiced' AND COALESCE(z.missing_in_zoho,0) = 0`); // pending, excl. deleted-in-Zoho
   // The display name comes from the SmartPantry client record: match the Zoho contact
   // id first, then fall back to the legal name (clients.name) for clients that were
   // never linked by Zoho id. This keeps the column populated across the board.

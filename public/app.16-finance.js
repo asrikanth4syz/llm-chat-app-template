@@ -1710,6 +1710,9 @@ function _zdcQuery() {
   if (_ZDC.cust && _ZDC.cust !== 'all') p.set('customer', _ZDC.cust);
   if (_ZDC.months.length) p.set('month', _ZDC.months.join(','));
   const q = (_ZDC.q || '').trim(); if (q) p.set('q', q);
+  // Invoiced-status is filtered server-side too, so "pending" (Not + Partial) is complete
+  // across all history, not just within the newest-N row window the server returns.
+  if (_ZDC.inv && _ZDC.inv !== 'all') p.set('invoiced', _ZDC.inv);
   const s = p.toString(); return s ? ('?' + s) : '';
 }
 async function _zdcLoad() {
@@ -1744,7 +1747,15 @@ async function zdcLoadShown(auto) {
 }
 let _zdcQT = null;
 function zdcSearch(v) { _ZDC.q = v || ''; if (_zdcQT) clearTimeout(_zdcQT); _zdcQT = setTimeout(_zdcLoad, 320); }
-function zdcSetInv(k) { _ZDC.inv = k; _zdcPaint(); }
+// Changing the invoiced filter reloads from the server (so the chip reaches every
+// matching challan, not just those in the already-loaded window), then repaints the
+// whole surface so the chip's active state and the table both update.
+async function zdcSetInv(k) {
+  _ZDC.inv = k;
+  const data = await api('/integrations/zoho-inventory/delivery-challans' + _zdcQuery());
+  if (data) _ZDC.data = data;
+  _zdcPaint();
+}
 const _ZDC_CATEGORIES = ['Pantry', 'Stationary', 'Water', 'Fruit', 'Detox'];
 function _zdcCatSelect(r) {
   const cur = r.category || '';
