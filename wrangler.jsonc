@@ -51,8 +51,12 @@
 	//   { "binding": "DOCS", "bucket_name": "smart-pantry-docs" }
 	// ],
 	"vars": {
-		"JWT_SECRET": "smart-pantry-dev-secret-change-in-prod",
-		"APP_ENV": "development",
+		// JWT_SECRET is a Worker SECRET, not a var — a plaintext var is re-applied on every
+		// `wrangler deploy` (see the Zoho note below), so shipping it here would force the
+		// signing key to a public value and let anyone forge tokens. Set it once with
+		//   wrangler secret put JWT_SECRET      (use `openssl rand -base64 48`)
+		// The auth layer fails closed (503 / 401) until a strong secret is present.
+		"APP_ENV": "production",
 		"EMAIL_FROM": "noreply@smartpantry.4syz.com",
 		"MAILCHANNELS_ENABLED": "false",
 		// Zoho credentials are Worker SECRETS, not vars. They are intentionally NOT

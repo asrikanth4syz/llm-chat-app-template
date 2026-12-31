@@ -1,5 +1,5 @@
 import { Env, JWTPayload } from "./types";
-import { hashPassword, verifyPassword, needsRehash, secureOtp, hashOtp, verifyOtp, configurePbkdf2 } from "./auth_crypto";
+import { hashPassword, verifyPassword, needsRehash, secureOtp, hashOtp, verifyOtp, configurePbkdf2, ctEq } from "./auth_crypto";
 import { validatePassword } from "./auth_policy";
 import {
   periodWindow, nextPeriodStart, floorMinimum, validateBudgetAmount, changeDelta,
@@ -34,7 +34,17 @@ import { accountLabel, clientDisplayLabel } from "./client_account";
 import { planClientSync, zohoAddrText, zohoAddrId, resolveLocationId, type ZohoContact, type ClientRow, type ExistingLocation } from "./client_sync";
 
 // ── JWT ──────────────────────────────────────────────────────────────
+// A JWT secret we must never sign or verify with: unset, or the public placeholder
+// that shipped in wrangler config (now compromised, so treated as invalid). This makes
+// the auth layer FAIL CLOSED — with no strong secret set, no token is issued or accepted,
+// rather than silently signing everything with a guessable key.
+const WEAK_JWT_SECRETS = new Set(["", "smart-pantry-dev-secret-change-in-prod", "change-in-prod", "secret"]);
+export function jwtSecretUsable(secret: string | undefined | null): boolean {
+  return !!secret && secret.length >= 16 && !WEAK_JWT_SECRETS.has(secret);
+}
+
 async function signJWT(payload: object, secret: string): Promise<string> {
+  if (!jwtSecretUsable(secret)) throw new Error("JWT_SECRET is not configured with a strong value");
   const enc = (o: object) =>
     btoa(JSON.stringify(o)).replace(/=/g,"").replace(/\+/g,"-").replace(/\//g,"_");
   const data = `${enc({alg:"HS256",typ:"JWT"})}.${enc(payload)}`;
@@ -47,6 +57,7 @@ async function signJWT(payload: object, secret: string): Promise<string> {
 
 async function verifyJWT(token: string, secret: string): Promise<JWTPayload | null> {
   try {
+    if (!jwtSecretUsable(secret)) return null; // fail closed: never accept tokens signed with a weak/unset secret
     const [h, p, s] = token.split(".");
     const data = `${h}.${p}`;
     const key = await crypto.subtle.importKey("raw",
@@ -3822,9 +3833,11 @@ async function handleZohoInvConnect(request: Request, env: Env): Promise<Respons
 
 // Inbound: Zoho pushes stock changes → update our inventory stock levels.
 async function handleZohoInvWebhook(request: Request, env: Env): Promise<Response> {
-  const secret = request.headers.get("X-Zoho-Webhook-Secret");
-  if (env.ZOHO_INVENTORY_WEBHOOK_SECRET && secret !== env.ZOHO_INVENTORY_WEBHOOK_SECRET) {
-    return json({error:"Invalid webhook secret"}, 401);
+  const secret = request.headers.get("X-Zoho-Webhook-Secret") || "";
+  // Fail closed: the webhook writes production data, so it is rejected unless a secret is
+  // configured AND matches (constant-time). An unset secret no longer means "open".
+  if (!env.ZOHO_INVENTORY_WEBHOOK_SECRET || !ctEq(secret, env.ZOHO_INVENTORY_WEBHOOK_SECRET)) {
+    return json({error:"Invalid or unconfigured webhook secret"}, 401);
   }
   const body = await request.json() as { items?: Array<{sku:string; stock:number}> };
   const items = Array.isArray(body.items) ? body.items : [];
@@ -9140,6 +9153,12 @@ async function handleOTPVerify(request: Request, env: Env): Promise<Response> {
 }
 
 async function issueToken(row: Record<string,string>, env: Env): Promise<Response> {
+  // Fail closed: refuse to mint tokens unless a strong JWT_SECRET is configured, so a
+  // missing/placeholder secret surfaces as a clear 503 instead of a forgeable token.
+  if (!jwtSecretUsable(env.JWT_SECRET)) {
+    console.error("Refusing to issue a token: JWT_SECRET is unset or a known weak value");
+    return json({ error: "Server authentication is not configured. An administrator must set a strong JWT_SECRET." }, 503);
+  }
   // Self-heal a client-side account left with no client_id (the earlier site_admin bug):
   // derive it from their assigned site / email domain and persist it, so the token — and
   // everything that reads it (My Sites, My Statement, scoping) — is correct from this login on.
@@ -21547,9 +21566,10 @@ async function handleArHold(request: Request, env: Env, path: string): Promise<R
 }
 
 async function handleZohoWebhook(request: Request, env: Env): Promise<Response> {
-  const secret = request.headers.get("X-Zoho-Webhook-Secret");
-  if (env.ZOHO_BOOKS_WEBHOOK_SECRET && secret !== env.ZOHO_BOOKS_WEBHOOK_SECRET) {
-    return json({error:"Invalid webhook secret"}, 401);
+  const secret = request.headers.get("X-Zoho-Webhook-Secret") || "";
+  // Fail closed (constant-time): reject unless a Books webhook secret is configured and matches.
+  if (!env.ZOHO_BOOKS_WEBHOOK_SECRET || !ctEq(secret, env.ZOHO_BOOKS_WEBHOOK_SECRET)) {
+    return json({error:"Invalid or unconfigured webhook secret"}, 401);
   }
   const body = await request.json() as Record<string,unknown>;
   const event = body.event_type as string;

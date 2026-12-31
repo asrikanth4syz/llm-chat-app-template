@@ -16,6 +16,19 @@ import { gmailGetToken, gmailSend } from "../src/index";
 // Slice 1, Group 5 — dunning engine.
 import { buildStatement, sendStatement, runReminderPass, REMINDER_RULE_SEED } from "../src/index";
 import { hashStr } from "../src/index";
+import { jwtSecretUsable } from "../src/index";
+
+describe("JWT secret fail-closed guard", () => {
+  it("rejects unset / short / known-placeholder secrets", () => {
+    expect(jwtSecretUsable(undefined)).toBe(false);
+    expect(jwtSecretUsable("")).toBe(false);
+    expect(jwtSecretUsable("smart-pantry-dev-secret-change-in-prod")).toBe(false); // the compromised placeholder
+    expect(jwtSecretUsable("short")).toBe(false);
+  });
+  it("accepts a strong secret", () => {
+    expect(jwtSecretUsable("test-only-strong-jwt-secret-7f3c9a21b84e6d05-not-used-in-prod")).toBe(true);
+  });
+});
 import { recomputeArBalances, resolveEffectiveDue, computeArKpis, _arLedger, indianFYRange } from "../src/index";
 // P3.2 — Payables (AP).
 import { mapBooksBill, mapBooksVendorPayment, runBooksBackfillStep, runInvoiceTaxBackfillStep } from "../src/index";
@@ -4080,14 +4093,20 @@ describe("finance-ar/3.B webhook routes customer payment to AR, not purchase_ord
     // An AR invoice AND a same-id purchase_order (the exact collision the old bug hit).
     await db.prepare("INSERT OR REPLACE INTO ar_invoices (id,zoho_invoice_id,number,client_id,due_date,total,balance,currency_code,status) VALUES ('INV-W','INV-W','INV-W','c1','2026-06-30',50000,50000,'INR','open')").run();
     await db.prepare("INSERT OR REPLACE INTO purchase_orders (id,vendor_id,status) VALUES ('INV-W','v1','OPEN')").run();
-    const res = await post("/api/integrations/zoho/webhook", { event_type: "invoice.payment_received", data: { invoice_number: "INV-W" } });
+    const res = await SELF.fetch(`${BASE}/api/integrations/zoho/webhook`, { method: "POST", headers: { "Content-Type": "application/json", "X-Zoho-Webhook-Secret": "test-books-webhook-secret" }, body: JSON.stringify({ event_type: "invoice.payment_received", data: { invoice_number: "INV-W" } }) });
     expect(res.status).toBe(200);
     const po = await db.prepare("SELECT status FROM purchase_orders WHERE id='INV-W'").first() as { status: string };
     expect(po.status).toBe("OPEN"); // NOT flipped to PAID — the AP row is untouched
   });
   it("an unknown invoice is a safe no-op", async () => {
-    const res = await post("/api/integrations/zoho/webhook", { event_type: "invoice.payment_received", data: { invoice_number: "does-not-exist" } });
+    const res = await SELF.fetch(`${BASE}/api/integrations/zoho/webhook`, { method: "POST", headers: { "Content-Type": "application/json", "X-Zoho-Webhook-Secret": "test-books-webhook-secret" }, body: JSON.stringify({ event_type: "invoice.payment_received", data: { invoice_number: "does-not-exist" } }) });
     expect(res.status).toBe(200);
+  });
+  it("rejects the Books webhook when the secret is missing or wrong (fail closed)", async () => {
+    const noSecret = await SELF.fetch(`${BASE}/api/integrations/zoho/webhook`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ event_type: "invoice.payment_received", data: {} }) });
+    expect(noSecret.status).toBe(401);
+    const wrong = await SELF.fetch(`${BASE}/api/integrations/zoho/webhook`, { method: "POST", headers: { "Content-Type": "application/json", "X-Zoho-Webhook-Secret": "nope" }, body: JSON.stringify({ event_type: "invoice.payment_received", data: {} }) });
+    expect(wrong.status).toBe(401);
   });
 });
 
